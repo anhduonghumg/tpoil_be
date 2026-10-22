@@ -305,6 +305,7 @@ export class PurchaseTermMapper {
 
             supplierCustomerId: order.supplierCustomerId,
             supplierName: order.supplier?.name || null,
+            supplierCode: order.supplier?.code || null,
 
             supplierLocationId: defaultWarehouse?.id ?? null,
             supplierLocationName: defaultWarehouse?.name || null,
@@ -425,6 +426,12 @@ export class PurchaseTermMapper {
                     tankQty: this.n(receiptLine?.tankQty),
                     temporaryWithdrawQty: this.n(receiptLine?.temporaryWithdrawQty),
                     billToTankLossQty: this.n(receiptLine?.billToTankLossQty),
+                    billQtyV15: this.n(receiptLine?.billQtyV15),
+                    tankQtyV15: this.n(receiptLine?.tankQtyV15),
+                    billToTankLossQtyV15: this.n(receiptLine?.billToTankLossQtyV15),
+                    billDate: receiptLine?.billDate ?? null,
+                    tankDate: receiptLine?.tankDate ?? null,
+                    factoryBarrelQty: this.n(receiptLine?.factoryBarrelQty),
                     receiptDocumentTemplate: x.receiptDocumentTemplate,
                     sourceFileName: x.sourceFileName,
                     sourceFileUrl: x.sourceFileUrl,
@@ -461,6 +468,7 @@ export class PurchaseTermMapper {
             })),
 
             logisticsCosts: (order.termLogisticsCosts ?? []).map((cost: any) => this.toLogisticsCost(cost)),
+            charter: this.toCharterSummary(order.shipCharterOrders ?? []),
             termOrderDocuments: (order.termOrderDocuments ?? []).map((doc: any) => ({
                 id: doc.id,
                 documentNo: doc.documentNo,
@@ -474,6 +482,8 @@ export class PurchaseTermMapper {
                 amountVnd: this.n(doc.amountVnd),
                 vatRate: this.n(doc.vatRate),
                 totalAmountVnd: this.n(doc.totalAmountVnd),
+                deliveryLocation: doc.deliveryLocation ?? null,
+                deliveryMode: doc.deliveryMode ?? null,
                 createdAt: doc.createdAt,
                 updatedAt: doc.updatedAt,
             })),
@@ -488,6 +498,9 @@ export class PurchaseTermMapper {
                 paymentDeadline: request.paymentDeadline,
                 status: request.status,
                 note: request.note,
+                // Lý do ngân hàng trả lại / giám đốc từ chối, để mua hàng biết cần sửa gì trước khi gửi lại.
+                returnedReason: request.returnedReason ?? null,
+                approvalNote: request.approvalNote ?? null,
                 batchItems: (request.batchItems ?? []).map((item: any) => ({
                     id: item.id,
                     batchId: item.batchId,
@@ -584,6 +597,36 @@ export class PurchaseTermMapper {
         }
     }
 
+    /**
+     * Tóm tắt thuê tàu cho mua hàng: mỗi chuyến (lệnh thuê tàu) một dòng kèm tổng tiền bảo hiểm và
+     * giám định do vận hành đăng ký. Bảng giá và Bảng sếp lấy tổng này làm mặc định.
+     */
+    private static toCharterSummary(orders: any[]) {
+        const sum = (rows: any[] | undefined, field: string) =>
+            (rows ?? []).reduce((total: number, row: any) => total + Number(row[field] ?? 0), 0)
+        const voyages = orders.map((order) => ({
+            id: order.id,
+            charterOrderNo: order.charterOrderNo,
+            status: order.status,
+            ownerName: order.owner?.name ?? null,
+            vesselName: order.vessel?.name ?? null,
+            laycanFrom: order.laycanFrom,
+            laycanTo: order.laycanTo,
+            freightRateVndPerLiter: this.n(order.freightRateVndPerLiter),
+            insuranceCount: order.insurances?.length ?? 0,
+            insuranceVnd: sum(order.insurances, 'premiumAmount'),
+            inspectionCount: order.inspections?.length ?? 0,
+            inspectionVnd: sum(order.inspections, 'feeAmount'),
+        }))
+        return {
+            voyages,
+            insuranceCount: voyages.reduce((total, item) => total + item.insuranceCount, 0),
+            insuranceVnd: voyages.reduce((total, item) => total + item.insuranceVnd, 0),
+            inspectionCount: voyages.reduce((total, item) => total + item.inspectionCount, 0),
+            inspectionVnd: voyages.reduce((total, item) => total + item.inspectionVnd, 0),
+        }
+    }
+
     private static toPricingRun(run: any) {
         return {
             id: run.id,
@@ -611,6 +654,25 @@ export class PurchaseTermMapper {
 
                 mopsAvgUsdPerBbl: this.n(stage.mopsAvgUsdPerBbl),
                 premiumUsdPerBbl: this.n(stage.premiumUsdPerBbl),
+                specialConsumptionTaxUsdPerBbl: this.n(stage.specialConsumptionTaxUsdPerBbl),
+
+                billBarrelQty: this.n(stage.billBarrelQty),
+                tankQtyLiter: this.n(stage.tankQtyLiter),
+                insuranceRate: this.n(stage.insuranceRate),
+                transportLossRate: this.n(stage.transportLossRate),
+                inspectionFeeVnd: this.n(stage.inspectionFeeVnd),
+                transportFeeVnd: this.n(stage.transportFeeVnd),
+                storageFeeVnd: this.n(stage.storageFeeVnd),
+                envTaxVndPerLiter: this.n(stage.envTaxVndPerLiter),
+                extraCostVndPerLiter: this.n(stage.extraCostVndPerLiter),
+                retailPriceVndPerLiter: this.n(stage.retailPriceVndPerLiter),
+                inputSnapshot: stage.inputSnapshot ?? null,
+                resultSnapshot: stage.resultSnapshot ?? null,
+                priceDays: (stage.priceDays ?? []).map((day: any) => ({
+                    id: day.id,
+                    quoteDate: day.quoteDate,
+                    priceUsdPerBbl: this.n(day.priceUsdPerBbl),
+                })),
 
                 unitUsdPerBbl: this.n(stage.unitUsdPerBbl),
                 amountUsd: this.n(stage.amountUsd),

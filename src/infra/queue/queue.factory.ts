@@ -5,7 +5,7 @@ import type IORedis from 'ioredis'
 import { QUEUE_CONN } from './queue.tokens'
 import { createRedisConnection } from '../redis/redis.connection'
 
-export type JobProfile = 'default' | 'pdf_parse'
+export type JobProfile = 'default' | 'pdf_parse' | 'invoice_publish'
 
 @Injectable()
 export class QueueFactory implements OnModuleDestroy {
@@ -55,6 +55,9 @@ export class QueueFactory implements OnModuleDestroy {
     }
 
     jobOpts(profile: JobProfile = 'default'): JobsOptions {
+        if (profile === 'invoice_publish') {
+            return { ...this.defaultJobOpts(), attempts: 8, backoff: { type: 'exponential', delay: 15_000 } }
+        }
         if (profile === 'pdf_parse') {
             return {
                 attempts: 2,

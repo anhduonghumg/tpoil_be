@@ -52,13 +52,28 @@ export class PurchaseTermReceiptsService {
         const billQty = Number(dto.billQty ?? fallbackBillQty ?? tankQty)
         const temporaryWithdrawQty = Number(dto.temporaryWithdrawQty ?? dto.standardQtyV15 ?? tankQty)
         const billToTankLossQty = Number(dto.billToTankLossQty ?? Math.max(billQty - tankQty, 0))
+        const billQtyV15 = this.toNumber(dto.billQtyV15) ?? null
+        const tankQtyV15 = this.toNumber(dto.tankQtyV15) ?? null
+        const billToTankLossQtyV15 =
+            this.toNumber(dto.billToTankLossQtyV15) ??
+            (billQtyV15 !== null && tankQtyV15 !== null ? Math.max(billQtyV15 - tankQtyV15, 0) : null)
 
         return {
             billQty,
             tankQty,
             temporaryWithdrawQty,
             billToTankLossQty,
+            billQtyV15,
+            tankQtyV15,
+            billToTankLossQtyV15,
+            billDate: this.toDateOnly(dto.billDate) ?? null,
+            tankDate: this.toDateOnly(dto.tankDate) ?? null,
+            factoryBarrelQty: this.toNumber(dto.factoryBarrelQty) ?? null,
         }
+    }
+
+    private decimalOrNull(value: number | null) {
+        return value === null ? null : new Prisma.Decimal(value)
     }
 
     private normalizeReceiptTemplate(value?: string | null): TermReceiptDocumentTemplate | null {
@@ -147,7 +162,8 @@ export class PurchaseTermReceiptsService {
         }
 
         const tankQty = actualM3 !== undefined ? Math.round(actualM3 * 1000) : undefined
-        const temporaryWithdrawQty = v15M3 !== undefined ? Math.round(v15M3 * 1000) : tankQty
+        const v15Qty = v15M3 !== undefined ? Math.round(v15M3 * 1000) : undefined
+        const temporaryWithdrawQty = v15Qty ?? tankQty
         const billQty = tankQty
 
         return {
@@ -155,6 +171,9 @@ export class PurchaseTermReceiptsService {
             tankQty,
             temporaryWithdrawQty,
             billToTankLossQty: billQty !== undefined && tankQty !== undefined ? Math.max(billQty - tankQty, 0) : undefined,
+            billQtyV15: v15Qty,
+            tankQtyV15: v15Qty,
+            billToTankLossQtyV15: v15Qty !== undefined ? 0 : undefined,
         }
     }
 
@@ -176,6 +195,9 @@ export class PurchaseTermReceiptsService {
             tankQty,
             temporaryWithdrawQty,
             billToTankLossQty: billQty !== undefined && tankQty !== undefined ? Math.max(billQty - tankQty, 0) : undefined,
+            billQtyV15: v15Liter,
+            tankQtyV15: v15Liter,
+            billToTankLossQtyV15: v15Liter !== undefined ? 0 : undefined,
         }
     }
 
@@ -242,6 +264,12 @@ export class PurchaseTermReceiptsService {
             tankQty: line?.tankQty ?? null,
             temporaryWithdrawQty: line?.temporaryWithdrawQty ?? null,
             billToTankLossQty: line?.billToTankLossQty ?? null,
+            billQtyV15: line?.billQtyV15 ?? null,
+            tankQtyV15: line?.tankQtyV15 ?? null,
+            billToTankLossQtyV15: line?.billToTankLossQtyV15 ?? null,
+            billDate: line?.billDate ?? null,
+            tankDate: line?.tankDate ?? null,
+            factoryBarrelQty: line?.factoryBarrelQty ?? null,
         }
     }
 
@@ -340,6 +368,12 @@ export class PurchaseTermReceiptsService {
                             tankQty: new Prisma.Decimal(termQty.tankQty),
                             temporaryWithdrawQty: new Prisma.Decimal(termQty.temporaryWithdrawQty),
                             billToTankLossQty: new Prisma.Decimal(termQty.billToTankLossQty),
+                            billQtyV15: this.decimalOrNull(termQty.billQtyV15),
+                            tankQtyV15: this.decimalOrNull(termQty.tankQtyV15),
+                            billToTankLossQtyV15: this.decimalOrNull(termQty.billToTankLossQtyV15),
+                            billDate: termQty.billDate,
+                            tankDate: termQty.tankDate,
+                            factoryBarrelQty: this.decimalOrNull(termQty.factoryBarrelQty),
                         },
                     },
                 },
@@ -387,8 +421,25 @@ export class PurchaseTermReceiptsService {
     async update(id: string, dto: UpdateTermGoodsReceiptDto) {
         const current = await this.findById(id)
 
-        if (current.status !== GoodsReceiptStatus.DRAFT) {
-            throw new BadRequestException('TERM_GOODS_RECEIPT_NOT_IN_DRAFT')
+        if (current.status === GoodsReceiptStatus.VOID) {
+            throw new BadRequestException('TERM_GOODS_RECEIPT_ALREADY_VOID')
+        }
+
+        // Phiếu đã xác nhận đã ghi tồn kho theo lượng lên bồn (thực tế) và rút tạm tính (V15):
+        // chỉ cho sửa các thông tin ghi nhận khác, muốn đổi hai số này thì hủy phiếu và lập lại.
+        const isConfirmed = current.status === GoodsReceiptStatus.CONFIRMED
+        if (isConfirmed) {
+            const changed = (next: number | undefined, prev: unknown) =>
+                next !== undefined && next !== null && Number(next) !== Number(prev ?? 0)
+            if (
+                changed(dto.tankQty ?? dto.qty, current.tankQty ?? current.qty) ||
+                changed(dto.temporaryWithdrawQty ?? dto.standardQtyV15, current.temporaryWithdrawQty ?? current.standardQtyV15) ||
+                (dto.productId && dto.productId !== current.productId) ||
+                (dto.supplierLocationId && dto.supplierLocationId !== current.supplierLocationId) ||
+                (dto.receiptDate && dto.receiptDate !== current.receiptDate.toISOString().slice(0, 10))
+            ) {
+                throw new BadRequestException('TERM_GOODS_RECEIPT_CONFIRMED_INVENTORY_QTY_LOCKED')
+            }
         }
 
         const usedInPostedRun = await this.isUsedInPostedPricing(id)
@@ -425,6 +476,12 @@ export class PurchaseTermReceiptsService {
                 tankQty: dto.tankQty ?? this.toNumber(current.tankQty ?? current.qty),
                 temporaryWithdrawQty: dto.temporaryWithdrawQty ?? this.toNumber(current.temporaryWithdrawQty ?? current.standardQtyV15),
                 billToTankLossQty: dto.billToTankLossQty ?? this.toNumber(current.billToTankLossQty),
+                billQtyV15: dto.billQtyV15 ?? this.toNumber(current.billQtyV15),
+                tankQtyV15: dto.tankQtyV15 ?? this.toNumber(current.tankQtyV15),
+                billToTankLossQtyV15: dto.billToTankLossQtyV15 ?? this.toNumber(current.billToTankLossQtyV15),
+                billDate: dto.billDate ?? current.billDate?.toISOString().slice(0, 10),
+                tankDate: dto.tankDate ?? current.tankDate?.toISOString().slice(0, 10),
+                factoryBarrelQty: dto.factoryBarrelQty ?? this.toNumber(current.factoryBarrelQty),
             },
             current.purchaseOrderLine?.orderedQty,
         )
@@ -487,6 +544,12 @@ export class PurchaseTermReceiptsService {
                     tankQty: new Prisma.Decimal(termQty.tankQty),
                     temporaryWithdrawQty: new Prisma.Decimal(termQty.temporaryWithdrawQty),
                     billToTankLossQty: new Prisma.Decimal(termQty.billToTankLossQty),
+                    billQtyV15: this.decimalOrNull(termQty.billQtyV15),
+                    tankQtyV15: this.decimalOrNull(termQty.tankQtyV15),
+                    billToTankLossQtyV15: this.decimalOrNull(termQty.billToTankLossQtyV15),
+                    billDate: termQty.billDate,
+                    tankDate: termQty.tankDate,
+                    factoryBarrelQty: this.decimalOrNull(termQty.factoryBarrelQty),
                 },
             })
         })

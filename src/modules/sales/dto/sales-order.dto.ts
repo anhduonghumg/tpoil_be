@@ -1,5 +1,6 @@
 import { Transform, Type } from 'class-transformer'
 import {
+    ArrayMaxSize,
     ArrayMinSize,
     IsArray,
     IsBoolean,
@@ -87,6 +88,12 @@ export class SalesOrderLineDto {
     @IsOptional()
     @IsString()
     driverName?: string
+
+    /** Số "Đơn 1/2/3…" khách ghi trong tin nhắn, giữ để đối chiếu với khách. */
+    @IsOptional()
+    @IsString()
+    @MaxLength(50)
+    customerOrderRef?: string
 
     /** Cước vận chuyển thu khách trên đơn vị hàng của riêng dòng này. */
     @IsOptional()
@@ -317,6 +324,35 @@ export class PrintSalesOrdersDto {
     @IsOptional()
     @IsEnum(SalesOrderKind)
     kind?: SalesOrderKind
+}
+
+/** Gộp các đơn nháp cùng khách, cùng ngày thành một đơn. */
+export class MergeSalesOrdersDto {
+    @IsArray()
+    @ArrayMinSize(2)
+    @ArrayMaxSize(100)
+    @IsUUID(undefined, { each: true })
+    ids!: string[]
+}
+
+/** Tách các dòng đã chọn của một đơn nháp sang một đơn nháp mới. */
+export class SplitSalesOrderDto {
+    @IsArray()
+    @ArrayMinSize(1)
+    @IsUUID(undefined, { each: true })
+    lineIds!: string[]
+}
+
+/**
+ * Gửi duyệt nhiều đơn nháp. Màn hình chia thành từng lượt nhỏ để có tiến độ và không
+ * giữ một request quá lâu; mỗi đơn vẫn là một giao dịch riêng.
+ */
+export class SubmitSalesOrdersDto {
+    @IsArray()
+    @ArrayMinSize(1)
+    @ArrayMaxSize(50)
+    @IsUUID(undefined, { each: true })
+    ids!: string[]
 }
 
 export class CancelSalesOrderDto {

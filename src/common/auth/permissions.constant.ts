@@ -89,6 +89,8 @@ export const PERMISSIONS = {
         approvePrice: 'sales.approve_price',
         approveCredit: 'sales.approve_credit',
         approveException: 'sales.approve_exception',
+        /** Cho phép bán vượt: lấy hàng đơn lô khách chưa rút để bán cho đơn khác, bù sau. */
+        oversell: 'sales.oversell',
         deliveryConfirm: 'sales.delivery.confirm',
         deliveryReturn: 'sales.delivery.return',
         deliveryVoid: 'sales.delivery.void',

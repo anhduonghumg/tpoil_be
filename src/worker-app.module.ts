@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common'
+import { SalesInvoicesWorkerModule } from './modules/sales/sales-invoices.worker.module'
 import { PrismaModule } from './infra/prisma/prisma.module'
 import { QueueModule } from './infra/queue/queue.module'
 import { AppLoggingModule } from './infra/logging/logging.module'
@@ -17,6 +18,7 @@ import { NotificationsModule } from './modules/notifications/notifications.modul
 
 @Module({
     imports: [
+        SalesInvoicesWorkerModule,
         PrismaModule,
         QueueModule,
         AppLoggingModule,

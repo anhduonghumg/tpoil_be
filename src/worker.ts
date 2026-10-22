@@ -15,7 +15,6 @@ async function bootstrap() {
     app.enableShutdownHooks()
 
     logger.log('--- WORKER READY ---')
-    console.log('[BOOT][WORKER] REDIS_URL=', process.env.REDIS_URL)
 }
 
 bootstrap().catch((e) => {

@@ -3,6 +3,7 @@ import {
     ConflictException,
     Injectable,
     NotFoundException,
+    ForbiddenException,
 } from '@nestjs/common'
 import {
     PaymentTermType,
@@ -20,13 +21,18 @@ import {
     SupplierInvoiceStatus,
 } from '@prisma/client'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
-import { MisaClientService, isRetryableMisaError, vatRateName } from 'src/infra/misa/misa-client.service'
+import {
+    MisaAdjustmentReference,
+    MisaClientService,
+    isRetryableMisaError,
+    vatRateName,
+} from 'src/infra/misa/misa-client.service'
 import { NotificationOutboxService } from 'src/modules/notifications/notification-outbox.service'
 import { SALES_NOTIFICATION_EVENTS } from 'src/modules/notifications/notification-events'
 import { PERMISSIONS } from 'src/common/auth/permissions.constant'
 import { SalesWorkflowEventsService } from './sales-workflow-events.service'
 import { ReceivablesService } from './receivables.service'
-import { ScopedActor } from './sales-warehouse-scope.service'
+import { ScopedActor, SalesWarehouseScopeService } from './sales-warehouse-scope.service'
 import { SalesOrderChecksService } from './sales-order-checks.service'
 import {
     CancelSalesInvoiceDto,
@@ -35,9 +41,12 @@ import {
     ListUnissuedSalesInvoicesQueryDto,
     IssueSalesInvoiceDto,
     UpdateInvoiceProviderConfigDto,
+    ReviewInvoiceChangeDto,
 } from './dto/sales-invoice.dto'
-import { createHash } from 'crypto'
+import { createHash, randomUUID } from 'crypto'
+import { filterUnissuedInvoices, invoiceColumnWhere } from './invoice-list-filters'
 import { AccountingInventoryService } from 'src/modules/inventory/accounting-inventory.service'
+import { accountingSnapshot, applyInvoiceAccountingEdits, invoiceSourceFingerprint } from './invoice-accounting-edits'
 
 /**
  * Đơn lô xuất hóa đơn cả lô được lập từ lúc đơn đã duyệt cho tới khi rút xong — trong
@@ -91,7 +100,21 @@ const detailInclude = Prisma.validator<Prisma.SalesInvoiceInclude>()({
             dueDate: true,
         },
     },
-    corrections: { select: { id: true, invoiceNoInternal: true, documentType: true, status: true } },
+    corrections: {
+        select: {
+            id: true,
+            invoiceNoInternal: true,
+            misaInvoiceNo: true,
+            documentType: true,
+            adjustmentDirection: true,
+            status: true,
+            grandTotal: true,
+        },
+    },
+    originalInvoice: {
+        select: { id: true, invoiceNoInternal: true, misaInvoiceNo: true, invoiceDate: true, grandTotal: true },
+    },
+    salesOrderAdjustment: { select: { id: true, adjustmentNo: true, reason: true } },
 })
 
 type InvoiceDraftLine = {
@@ -201,6 +224,10 @@ export class SalesInvoicesService {
         const netUnitPrices = new Set<string>()
         const paymentUnitPrices = new Set<string>()
         const taxRateNames = new Set<string>()
+        const estimatedLines: Array<{
+            productCode: string | null; qty: string; discountUnitPrice: string;
+            netUnitPrice: string; paymentUnitPrice: string; taxRateName: string; lineTotal: string;
+        }> = []
         const total = lines.reduce((sum, line) => {
             const netUnitPrice = new Prisma.Decimal(line.unitPrice)
                 .minus(line.discountAmount)
@@ -215,6 +242,15 @@ export class SalesInvoicesService {
             netUnitPrices.add(netUnitPrice.toString())
             paymentUnitPrices.add(paymentUnitPrice.toString())
             taxRateNames.add(taxRateName ?? (taxRate == null ? 'KCT' : `${taxRate.mul(100).toString()}%`))
+            estimatedLines.push({
+                productCode: line.productCode,
+                qty: line.qty.toString(),
+                discountUnitPrice: line.discountAmount.toString(),
+                netUnitPrice: netUnitPrice.toString(),
+                paymentUnitPrice: paymentUnitPrice.toString(),
+                taxRateName: taxRateName ?? (taxRate == null ? 'KCT' : `${taxRate.mul(100).toString()}%`),
+                lineTotal: net.plus(tax).toString(),
+            })
             return sum.plus(net).plus(tax)
         }, new Prisma.Decimal(0))
         return {
@@ -237,6 +273,7 @@ export class SalesInvoicesService {
             estimatedPaymentUnitPrices: [...paymentUnitPrices],
             estimatedTaxRateNames: [...taxRateNames],
             estimatedGrandTotal: total.toString(),
+            estimatedLines,
         }
     }
 
@@ -689,6 +726,11 @@ export class SalesInvoicesService {
                                 vatRate: VAT_RATE_SELECT,
                             },
                         },
+                        // Hàng khách đã trả lại (kho đã nhận) không còn là hàng bán.
+                        returnLines: {
+                            where: { salesReturn: { status: 'POSTED' } },
+                            select: { actualQty: true },
+                        },
                     },
                 },
             },
@@ -758,7 +800,11 @@ export class SalesInvoicesService {
 
         for (const delivery of deliveries) {
             for (const line of delivery.lines) {
-                const qty = new Prisma.Decimal(line.actualQty ?? 0)
+                const returnedQty = line.returnLines.reduce(
+                    (sum, row) => sum.plus(row.actualQty ?? 0),
+                    new Prisma.Decimal(0),
+                )
+                const qty = new Prisma.Decimal(line.actualQty ?? 0).minus(returnedQty)
                 if (!qty.greaterThan(0)) continue
                 const orderLine = line.orderLine
                 const unitPrice = new Prisma.Decimal(orderLine.unitPrice).plus(
@@ -889,6 +935,8 @@ export class SalesInvoicesService {
         }
     }
 
+    async providerFingerprint() { return this.misa.providerFingerprint() }
+
     /**
      * Lưu cấu hình của MỘT môi trường. Lưu không đồng nghĩa với dùng: muốn đổi nơi hóa đơn
      * bay tới phải bấm chuyển riêng, để không ai vừa sửa vài chữ đã vô tình bắn sang MISA thật.
@@ -1013,9 +1061,52 @@ export class SalesInvoicesService {
     }
 
 
+    async misaPreview(source: InvoiceSourceDto) {
+        // Rebuild and revalidate edits/fingerprint without creating a draft or notifications.
+        const preview = await this.preview(source)
+        return this.misa.previewUrl({
+            transactionId: randomUUID(),
+            invoiceDate: new Date().toISOString().slice(0, 10),
+            buyerName: preview.buyer.name,
+            buyerTaxCode: preview.buyer.taxCode,
+            buyerAddress: preview.buyer.address,
+            buyerEmail: preview.buyer.email,
+            currency: preview.currency,
+            ...preview.totals,
+            lines: preview.lines,
+        })
+    }
+
+    async draftMisaPreview(id: string) {
+        const invoice = await this.prisma.salesInvoice.findUnique({ where: { id }, include: {
+            ...detailInclude,
+            originalInvoice: { select: { invoiceNoInternal: true, misaInvoiceNo: true, misaTemplateNo: true, misaSerial: true, invoiceDate: true } },
+        } })
+        if (!invoice) throw new NotFoundException('SALES_INVOICE_NOT_FOUND')
+        if (invoice.status !== SalesInvoiceStatus.DRAFT && invoice.status !== SalesInvoiceStatus.ISSUE_FAILED) {
+            throw new BadRequestException('Chỉ xem trước hóa đơn nháp hoặc phát hành lỗi. Hóa đơn đã phát hành dùng chức năng xem hóa đơn.')
+        }
+        let adjustment: MisaAdjustmentReference | undefined
+        if (invoice.documentType === SalesInvoiceDocumentType.ADJUSTMENT) {
+            const original = invoice.originalInvoice
+            if (!original) throw new BadRequestException('Không tìm thấy hóa đơn gốc.')
+            adjustment = {
+                direction: invoice.adjustmentDirection!,
+                originalInvoiceNo: original.misaInvoiceNo ?? original.invoiceNoInternal,
+                originalTemplateNo: original.misaTemplateNo ?? '', originalSerial: original.misaSerial ?? '',
+                originalInvoiceDate: original.invoiceDate.toISOString().slice(0, 10), note: invoice.note ?? '',
+            }
+        }
+        return this.misa.previewUrl({ ...this.misaRequestFor(invoice), adjustment })
+    }
+
     async preview(source: InvoiceSourceDto) {
-        const draft = await this.buildDraft(this.prisma, source)
+        const original = await this.buildDraft(this.prisma, source)
+        const sourceFingerprint = invoiceSourceFingerprint(original)
+        const draft = { ...original, ...applyInvoiceAccountingEdits(original, source, sourceFingerprint) }
         return {
+            sourceFingerprint,
+            changed: draft.changed,
             buyer: {
                 name: draft.order.customer.name,
                 taxCode: draft.order.customer.taxCode,
@@ -1051,7 +1142,9 @@ export class SalesInvoicesService {
      */
     async createDraft(source: InvoiceSourceDto, actor: ScopedActor) {
         const invoiceId = await this.prisma.$transaction(async (tx) => {
-            const draft = await this.buildDraft(tx, source)
+            const sourceId = source.withdrawalRequestId ?? source.salesOrderId
+            if (!sourceId || (!!source.withdrawalRequestId === !!source.salesOrderId)) throw new BadRequestException('Chọn đúng một chứng từ nguồn.')
+            await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext(${`invoice-source:${sourceId}`}))`
             const existing = await tx.salesInvoice.findFirst({
                 where: {
                     documentType: SalesInvoiceDocumentType.ORIGINAL,
@@ -1062,7 +1155,18 @@ export class SalesInvoicesService {
                 },
                 select: { id: true },
             })
-            if (existing) return existing.id
+            if (existing) {
+                if (!source.requestId && !source.lineEdits && !source.expectedFingerprint) return existing.id
+                const creation = await tx.salesWorkflowEvent.findFirst({
+                    where: { entityType: 'SALES_INVOICE', entityId: existing.id, eventType: 'CREATE' },
+                })
+                if (source.requestId && (creation?.metadata as any)?.requestId === source.requestId) return existing.id
+                throw new ConflictException({ code: 'INVOICE_ALREADY_EXISTS', message: 'Chứng từ đã có hóa đơn. Tải lại danh sách để mở đúng bản đang lưu.' })
+            }
+
+            const original = await this.buildDraft(tx, source)
+            const fingerprint = invoiceSourceFingerprint(original)
+            const draft = { ...original, ...applyInvoiceAccountingEdits(original, source, fingerprint, true) }
 
             const invoiceDate = new Date()
             const paymentTermDays =
@@ -1119,7 +1223,7 @@ export class SalesInvoicesService {
                         })),
                     },
                 },
-                select: { id: true },
+                select: { id: true, invoiceNoInternal: true },
             })
             await this.events.record(tx, {
                 entityType: 'SALES_INVOICE',
@@ -1127,10 +1231,453 @@ export class SalesInvoicesService {
                 eventType: 'CREATE',
                 toStatus: SalesInvoiceStatus.DRAFT,
                 actorId: actor.userId,
+                metadata: { requestId: source.requestId ?? null },
             })
+            if (draft.changed) {
+                const change = await tx.salesWorkflowEvent.create({ data: {
+                    entityType: 'SALES_INVOICE', entityId: invoice.id, eventType: 'ACCOUNTING_EDITED',
+                    actorId: actor.userId, reason: source.changeReason!.trim(),
+                    metadata: { before: accountingSnapshot(original.lines), after: accountingSnapshot(draft.lines), sourceFingerprint: fingerprint },
+                } })
+                const audience = await this.accountingChangeAudience(tx, invoice.id)
+                await this.notificationOutbox.emit({
+                    eventType: 'sales.invoice.accounting_changed', aggregateType: 'SALES_INVOICE', aggregateId: invoice.id,
+                    dedupeKey: `invoice-accounting-change:${change.id}`,
+                    payload: { entityType: 'SALES_INVOICE', entityId: invoice.id, changeId: change.id,
+                        invoiceNo: invoice.invoiceNoInternal, reasonSummary: source.changeReason!.trim(),
+                        recipientUserIds: audience.userIds, recipientPermissionCodes: [PERMISSIONS.sales.approveOrder],
+                    },
+                }, tx)
+            }
             return invoice.id
         })
         return this.detail(invoiceId)
+    }
+
+    /**
+     * Hóa đơn điều chỉnh nháp cho một phiếu điều chỉnh đơn bán (DCBH) đã duyệt.
+     *
+     * Số trên hóa đơn = (hóa đơn lẽ ra phải có theo đơn hiện tại) − (đã xuất hóa đơn: gốc +
+     * các hóa đơn điều chỉnh đã phát hành). Mỗi dòng đơn tách tối đa hai phần:
+     *   - chỉnh đơn giá trên lượng đã xuất hóa đơn:  q0 × (p1 − p0)
+     *   - chỉnh lượng theo giá mới:                  (q1 − q0) × p1
+     * Phần tăng và phần giảm đi hai hóa đơn riêng, vì số tiền trên hóa đơn luôn dương.
+     *
+     * Không còn chênh lệch (ví dụ đã được hóa đơn điều chỉnh của phiếu khác bao luôn) thì
+     * đánh dấu phiếu đã xong phần hóa đơn và trả về danh sách rỗng.
+     */
+    async createAdjustmentDrafts(salesOrderAdjustmentId: string, actor: ScopedActor) {
+        const result = await this.prisma.$transaction(async (tx) => {
+            const adjustment = await tx.salesOrderAdjustment.findUnique({
+                where: { id: salesOrderAdjustmentId },
+                include: { salesOrder: { select: { id: true, orderNo: true } } },
+            })
+            if (!adjustment) throw new NotFoundException('SALES_ORDER_ADJUSTMENT_NOT_FOUND')
+            await tx.$queryRaw`SELECT "id" FROM "SalesOrder" WHERE "id" = ${adjustment.salesOrderId}::uuid FOR UPDATE`
+            if (adjustment.status !== 'APPROVED' || !adjustment.requiresInvoiceCorrection) {
+                throw new BadRequestException({
+                    code: 'SALES_ADJUSTMENT_NO_INVOICE_CORRECTION',
+                    message: 'Chỉ lập hóa đơn điều chỉnh cho phiếu đã duyệt có yêu cầu "Điều chỉnh HĐ".',
+                })
+            }
+            // Hóa đơn đi theo hàng thật: phần xuất bổ sung / nhập trả chưa xong thì chưa biết
+            // số thực tế để điều chỉnh.
+            if (adjustment.requiresWarehouseCorrection && !adjustment.warehouseCorrectedAt) {
+                throw new BadRequestException({
+                    code: 'SALES_ADJUSTMENT_WAREHOUSE_PENDING',
+                    message: 'Kho chưa xong phần xuất bổ sung / nhập trả của phiếu — hóa đơn điều chỉnh lập sau khi kho xác nhận, theo số thực tế.',
+                })
+            }
+            const live = await tx.salesInvoice.findMany({
+                where: { salesOrderAdjustmentId, status: { not: SalesInvoiceStatus.CANCELLED } },
+                select: { id: true },
+            })
+            if (live.length) return { invoiceIds: live.map((row) => row.id), corrected: false }
+            if (adjustment.invoiceCorrectedAt) return { invoiceIds: [], corrected: true }
+
+            const originals = await tx.salesInvoice.findMany({
+                where: {
+                    documentType: SalesInvoiceDocumentType.ORIGINAL,
+                    status: SalesInvoiceStatus.ISSUED,
+                    OR: [
+                        { salesOrderId: adjustment.salesOrderId },
+                        { withdrawalRequest: { salesOrderId: adjustment.salesOrderId } },
+                    ],
+                },
+                include: {
+                    lines: true,
+                    corrections: {
+                        where: { status: { not: SalesInvoiceStatus.CANCELLED } },
+                        include: { lines: true },
+                    },
+                },
+            })
+            if (originals.length !== 1) {
+                throw new BadRequestException({
+                    code: 'SALES_ADJUSTMENT_INVOICE_ORIGINAL_AMBIGUOUS',
+                    message: originals.length
+                        ? `Đơn ${adjustment.salesOrder.orderNo} có ${originals.length} hóa đơn gốc (theo từng lần rút) — chưa hỗ trợ tự lập hóa đơn điều chỉnh, lập trực tiếp trên meInvoice.`
+                        : `Đơn ${adjustment.salesOrder.orderNo} chưa có hóa đơn gốc đã phát hành để điều chỉnh.`,
+                })
+            }
+            const original = originals[0]
+            const pendingCorrection = original.corrections.find(
+                (row) => row.status !== SalesInvoiceStatus.ISSUED,
+            )
+            if (pendingCorrection) {
+                throw new ConflictException({
+                    code: 'SALES_INVOICE_CORRECTION_PENDING',
+                    message: `Hóa đơn gốc đang có hóa đơn điều chỉnh ${pendingCorrection.invoiceNoInternal} chưa phát hành — phát hành hoặc hủy nó trước.`,
+                })
+            }
+
+            // Đã xuất hóa đơn tới đâu, theo từng dòng đơn.
+            type Invoiced = { qty: Prisma.Decimal; net: Prisma.Decimal; tax: Prisma.Decimal; sample: (typeof original.lines)[number] }
+            const invoiced = new Map<string, Invoiced>()
+            const addInvoiced = (line: (typeof original.lines)[number], sign: number, countsQty: boolean) => {
+                const current = invoiced.get(line.salesOrderLineId) ?? {
+                    qty: new Prisma.Decimal(0),
+                    net: new Prisma.Decimal(0),
+                    tax: new Prisma.Decimal(0),
+                    sample: line,
+                }
+                if (countsQty) current.qty = current.qty.plus(new Prisma.Decimal(line.qty).mul(sign))
+                current.net = current.net.plus(new Prisma.Decimal(line.netAmount).mul(sign))
+                current.tax = current.tax.plus(new Prisma.Decimal(line.taxAmount).mul(sign))
+                invoiced.set(line.salesOrderLineId, current)
+            }
+            for (const line of original.lines) addInvoiced(line, 1, true)
+            for (const correction of original.corrections) {
+                if (correction.documentType !== SalesInvoiceDocumentType.ADJUSTMENT) {
+                    throw new BadRequestException({
+                        code: 'SALES_INVOICE_REPLACEMENT_UNSUPPORTED',
+                        message: 'Hóa đơn gốc đã có hóa đơn thay thế — chưa hỗ trợ điều chỉnh tiếp.',
+                    })
+                }
+                const sign = correction.adjustmentDirection === 'DECREASE' ? -1 : 1
+                for (const line of correction.lines) addInvoiced(line, sign, line.adjustsQty)
+            }
+
+            // Hóa đơn lẽ ra phải có nếu lập lại hôm nay từ đơn đã điều chỉnh.
+            const target = await this.buildDraft(tx, {
+                salesOrderId: original.withdrawalRequestId ? undefined : original.salesOrderId!,
+                withdrawalRequestId: original.withdrawalRequestId ?? undefined,
+            })
+            const targetByLine = new Map<string, { qty: Prisma.Decimal; net: Prisma.Decimal; tax: Prisma.Decimal; line: InvoiceDraftLine }>()
+            for (const line of target.lines) {
+                const current = targetByLine.get(line.salesOrderLineId) ?? {
+                    qty: new Prisma.Decimal(0),
+                    net: new Prisma.Decimal(0),
+                    tax: new Prisma.Decimal(0),
+                    line,
+                }
+                current.qty = current.qty.plus(line.qty)
+                current.net = current.net.plus(line.netAmount)
+                current.tax = current.tax.plus(line.taxAmount)
+                targetByLine.set(line.salesOrderLineId, current)
+            }
+
+            type Part = {
+                salesOrderLineId: string
+                productId: string
+                description: string
+                uom: string
+                qty: Prisma.Decimal
+                unitPrice: Prisma.Decimal
+                taxRate: Prisma.Decimal | null
+                taxRateName: string | null
+                /** Có dấu: dương = tăng, âm = giảm. */
+                net: Prisma.Decimal
+                adjustsQty: boolean
+            }
+            const parts: Part[] = []
+            const lineIds = new Set([...invoiced.keys(), ...targetByLine.keys()])
+            for (const lineId of lineIds) {
+                const done = invoiced.get(lineId)
+                const want = targetByLine.get(lineId)
+                const q0 = done?.qty ?? new Prisma.Decimal(0)
+                const n0 = done?.net ?? new Prisma.Decimal(0)
+                const q1 = want?.qty ?? new Prisma.Decimal(0)
+                const n1 = want?.net ?? new Prisma.Decimal(0)
+                const base = want?.line ?? done!.sample
+                const p1 = q1.greaterThan(0) ? n1.div(q1) : q0.greaterThan(0) ? n0.div(q0) : new Prisma.Decimal(0)
+                const p0 = q0.greaterThan(0) ? n0.div(q0) : p1
+                const taxRate = base.taxRate == null ? null : new Prisma.Decimal(base.taxRate)
+                const common = {
+                    salesOrderLineId: lineId,
+                    productId: base.productId,
+                    uom: base.uom,
+                    taxRate,
+                    taxRateName: base.taxRateName,
+                }
+                const priceNet = q0.mul(p1).minus(n0).toDecimalPlaces(4)
+                if (q0.greaterThan(0) && !priceNet.isZero()) {
+                    parts.push({
+                        ...common,
+                        description: `${base.description} (điều chỉnh đơn giá)`,
+                        qty: q0,
+                        unitPrice: p1.minus(p0).abs().toDecimalPlaces(8),
+                        net: priceNet,
+                        adjustsQty: false,
+                    })
+                }
+                const qtyDelta = q1.minus(q0)
+                const qtyNet = n1.minus(n0).minus(priceNet).toDecimalPlaces(4)
+                if (!qtyDelta.isZero() && !qtyNet.isZero()) {
+                    parts.push({
+                        ...common,
+                        description: `${base.description} (điều chỉnh số lượng)`,
+                        qty: qtyDelta.abs(),
+                        unitPrice: p1.toDecimalPlaces(8),
+                        net: qtyNet,
+                        adjustsQty: true,
+                    })
+                }
+                // Thuế suất đổi thì phần chênh thuế không còn bằng tiền chênh × thuế suất —
+                // việc đó là của hóa đơn thay thế, không phải điều chỉnh.
+                const t0 = done?.tax ?? new Prisma.Decimal(0)
+                const t1 = want?.tax ?? new Prisma.Decimal(0)
+                const expectedTaxDelta = n1.minus(n0).mul(taxRate ?? 0)
+                if (t1.minus(t0).minus(expectedTaxDelta).abs().greaterThan(1)) {
+                    throw new BadRequestException({
+                        code: 'SALES_ADJUSTMENT_TAX_RATE_CHANGED',
+                        message: `Dòng "${base.description}" đổi thuế suất so với hóa đơn gốc — cần hóa đơn thay thế, không lập điều chỉnh được.`,
+                    })
+                }
+            }
+
+            if (!parts.length) {
+                // Chênh lệch đã được hóa đơn khác bao hết: phần hóa đơn của phiếu coi như xong.
+                await tx.salesOrderAdjustment.update({
+                    where: { id: salesOrderAdjustmentId },
+                    data: {
+                        invoiceCorrectedAt: new Date(),
+                        ...(!adjustment.requiresWarehouseCorrection || adjustment.warehouseCorrectedAt
+                            ? { appliedAt: new Date() }
+                            : {}),
+                    },
+                })
+                return { invoiceIds: [], corrected: true }
+            }
+
+            const invoiceIds: string[] = []
+            const invoiceDate = new Date()
+            for (const direction of ['INCREASE', 'DECREASE'] as const) {
+                const own = parts.filter((part) =>
+                    direction === 'INCREASE' ? part.net.greaterThan(0) : part.net.lessThan(0),
+                )
+                if (!own.length) continue
+                const lines = own.map((part, index) => {
+                    const netAmount = part.net.abs()
+                    const taxAmount = part.taxRate ? netAmount.mul(part.taxRate).toDecimalPlaces(4) : new Prisma.Decimal(0)
+                    return {
+                        lineNo: index + 1,
+                        salesOrderLineId: part.salesOrderLineId,
+                        salesDeliveryLineId: null,
+                        productId: part.productId,
+                        description: part.description,
+                        uom: part.uom,
+                        qty: part.qty,
+                        unitPrice: part.unitPrice,
+                        discountAmount: new Prisma.Decimal(0),
+                        taxRate: part.taxRate,
+                        taxRateName: part.taxRateName,
+                        netAmount,
+                        taxAmount,
+                        lineTotal: netAmount.plus(taxAmount),
+                        adjustsQty: part.adjustsQty,
+                    }
+                })
+                const subtotal = lines.reduce((sum, line) => sum.plus(line.netAmount), new Prisma.Decimal(0))
+                const taxTotal = lines.reduce((sum, line) => sum.plus(line.taxAmount), new Prisma.Decimal(0))
+                const originalNo = original.misaInvoiceNo ?? original.invoiceNoInternal
+                const invoice = await tx.salesInvoice.create({
+                    data: {
+                        invoiceNoInternal: await this.nextInvoiceNo(tx, invoiceDate),
+                        salesOrderId: original.salesOrderId,
+                        withdrawalRequestId: original.withdrawalRequestId,
+                        documentType: SalesInvoiceDocumentType.ADJUSTMENT,
+                        originalInvoiceId: original.id,
+                        salesOrderAdjustmentId,
+                        adjustmentDirection: direction,
+                        status: SalesInvoiceStatus.DRAFT,
+                        legalEntityId: original.legalEntityId,
+                        customerPartyId: original.customerPartyId,
+                        accountantEmployeeId: original.accountantEmployeeId,
+                        buyerName: original.buyerName,
+                        buyerTaxCode: original.buyerTaxCode,
+                        buyerAddress: original.buyerAddress,
+                        buyerEmail: original.buyerEmail,
+                        currency: original.currency,
+                        subtotal,
+                        discountTotal: 0,
+                        taxTotal,
+                        grandTotal: subtotal.plus(taxTotal),
+                        invoiceDate,
+                        paymentTermDays: original.paymentTermDays,
+                        dueDate: original.dueDate,
+                        note: `Điều chỉnh ${direction === 'INCREASE' ? 'tăng' : 'giảm'} cho hóa đơn số ${originalNo} theo phiếu ${adjustment.adjustmentNo}. Lý do: ${adjustment.reason}`,
+                        createdById: actor.userId,
+                        lines: { create: lines },
+                    },
+                    select: { id: true },
+                })
+                await this.events.record(tx, {
+                    entityType: 'SALES_INVOICE',
+                    entityId: invoice.id,
+                    eventType: 'CREATE_ADJUSTMENT',
+                    toStatus: SalesInvoiceStatus.DRAFT,
+                    actorId: actor.userId,
+                    metadata: {
+                        originalInvoiceId: original.id,
+                        salesOrderAdjustmentId,
+                        direction,
+                    },
+                })
+                invoiceIds.push(invoice.id)
+            }
+            return { invoiceIds, corrected: false }
+        })
+        return {
+            corrected: result.corrected,
+            invoices: await Promise.all(result.invoiceIds.map((id) => this.detail(id))),
+        }
+    }
+
+    /**
+     * Khoản phải thu mà hóa đơn điều chỉnh giảm được trừ vào: của hóa đơn gốc và của các
+     * hóa đơn điều chỉnh tăng đã phát hành cho nó. Đợt đến hạn muộn nhất trừ trước.
+     */
+    private async creditTargets(db: Prisma.TransactionClient | PrismaService, originalInvoiceId: string) {
+        return db.receivableOpenItem.findMany({
+            where: {
+                status: { not: 'VOIDED' },
+                outstandingAmount: { gt: 0 },
+                salesInvoice: {
+                    status: SalesInvoiceStatus.ISSUED,
+                    OR: [
+                        { id: originalInvoiceId },
+                        { originalInvoiceId, adjustmentDirection: 'INCREASE' },
+                    ],
+                },
+            },
+            orderBy: [{ dueDate: { sort: 'desc', nulls: 'last' } }, { installmentNo: 'desc' }],
+        })
+    }
+
+    /**
+     * Hóa đơn giảm chỉ trừ được vào phần khách CHƯA trả. Khách đã trả đủ thì phải đảo bớt
+     * khoản thu (tiền quay về chưa phân bổ) rồi mới phát hành — hệ thống chưa có số dư
+     * trả trước cho khách để đẩy phần dư vào.
+     */
+    private async assertCreditFits(
+        db: Prisma.TransactionClient | PrismaService,
+        originalInvoiceId: string,
+        amount: Prisma.Decimal,
+    ) {
+        const items = await this.creditTargets(db, originalInvoiceId)
+        const outstanding = items.reduce((sum, item) => sum.plus(item.outstandingAmount), new Prisma.Decimal(0))
+        if (outstanding.lessThan(amount)) {
+            throw new BadRequestException({
+                code: 'SALES_ADJUSTMENT_CREDIT_EXCEEDS_OUTSTANDING',
+                message: `Hóa đơn giảm ${amount.toString()} nhưng công nợ còn phải thu của hóa đơn gốc chỉ còn ${outstanding.toString()}. Đảo bớt khoản thu của khách ở màn công nợ rồi phát hành lại.`,
+            })
+        }
+    }
+
+    /** Ghi giảm công nợ cho hóa đơn điều chỉnh giảm — bút CREDIT_NOTE, không sửa sổ cũ. */
+    private async applyAdjustmentCredit(
+        tx: Prisma.TransactionClient,
+        invoice: { id: string; originalInvoiceId: string; grandTotal: Prisma.Decimal },
+        effectiveAt: Date,
+    ) {
+        await this.assertCreditFits(tx, invoice.originalInvoiceId, invoice.grandTotal)
+        let remaining = new Prisma.Decimal(invoice.grandTotal)
+        for (const target of await this.creditTargets(tx, invoice.originalInvoiceId)) {
+            if (!remaining.greaterThan(0)) break
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'receivable:' + target.id}))`
+            const item = await tx.receivableOpenItem.findUniqueOrThrow({ where: { id: target.id } })
+            const take = Prisma.Decimal.min(remaining, item.outstandingAmount)
+            if (!take.greaterThan(0)) continue
+            await tx.receivableLedgerEntry.create({
+                data: {
+                    openItemId: item.id,
+                    type: 'CREDIT_NOTE',
+                    amountDelta: take.negated(),
+                    idempotencyKey: `receivable-adjustment:${invoice.id}:${item.id}`,
+                    effectiveAt,
+                },
+            })
+            const outstandingAmount = new Prisma.Decimal(item.outstandingAmount).minus(take)
+            await tx.receivableOpenItem.update({
+                where: { id: item.id },
+                data: {
+                    outstandingAmount,
+                    status: outstandingAmount.isZero() ? 'SETTLED' : 'PARTIALLY_SETTLED',
+                    version: { increment: 1 },
+                },
+            })
+            remaining = remaining.minus(take)
+        }
+    }
+
+    /** Hủy hóa đơn điều chỉnh giảm: đảo từng bút CREDIT_NOTE, trả lại công nợ. */
+    private async reverseAdjustmentCredit(tx: Prisma.TransactionClient, invoiceId: string) {
+        const entries = await tx.receivableLedgerEntry.findMany({
+            where: { idempotencyKey: { startsWith: `receivable-adjustment:${invoiceId}:` } },
+        })
+        for (const entry of entries) {
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'receivable:' + entry.openItemId}))`
+            const item = await tx.receivableOpenItem.findUniqueOrThrow({ where: { id: entry.openItemId } })
+            const giveBack = new Prisma.Decimal(entry.amountDelta).negated()
+            await tx.receivableLedgerEntry.create({
+                data: {
+                    openItemId: item.id,
+                    type: 'REVERSAL',
+                    amountDelta: giveBack,
+                    reversalOfId: entry.id,
+                    idempotencyKey: `receivable-adjustment-cancel:${entry.id}`,
+                    effectiveAt: new Date(),
+                },
+            })
+            const outstandingAmount = new Prisma.Decimal(item.outstandingAmount).plus(giveBack)
+            await tx.receivableOpenItem.update({
+                where: { id: item.id },
+                data: {
+                    outstandingAmount,
+                    status: outstandingAmount.greaterThanOrEqualTo(item.originalAmount) ? 'OPEN' : 'PARTIALLY_SETTLED',
+                    version: { increment: 1 },
+                },
+            })
+        }
+    }
+
+    /** Hóa đơn điều chỉnh vừa phát hành/hủy: cập nhật phần "Điều chỉnh HĐ" của phiếu DCBH. */
+    private async syncAdjustmentInvoiceState(tx: Prisma.TransactionClient, salesOrderAdjustmentId: string) {
+        const adjustment = await tx.salesOrderAdjustment.findUniqueOrThrow({
+            where: { id: salesOrderAdjustmentId },
+            include: {
+                invoices: {
+                    where: { status: { not: SalesInvoiceStatus.CANCELLED } },
+                    select: { status: true },
+                },
+            },
+        })
+        const done =
+            adjustment.invoices.length > 0 &&
+            adjustment.invoices.every((row) => row.status === SalesInvoiceStatus.ISSUED)
+        const now = new Date()
+        await tx.salesOrderAdjustment.update({
+            where: { id: salesOrderAdjustmentId },
+            data: {
+                invoiceCorrectedAt: done ? (adjustment.invoiceCorrectedAt ?? now) : null,
+                // Phiếu "Đã áp dụng" khi xong cả hóa đơn lẫn phần kho (nếu có).
+                appliedAt:
+                    done && (!adjustment.requiresWarehouseCorrection || adjustment.warehouseCorrectedAt)
+                        ? (adjustment.appliedAt ?? now)
+                        : null,
+            },
+        })
     }
 
     /**
@@ -1279,7 +1826,21 @@ export class SalesInvoicesService {
     async issue(invoiceId: string, actor: ScopedActor, dto: IssueSalesInvoiceDto = {}) {
         const invoice = await this.prisma.salesInvoice.findUnique({
             where: { id: invoiceId },
-            include: { lines: { orderBy: { lineNo: 'asc' } } },
+            include: {
+                lines: { orderBy: { lineNo: 'asc' } },
+                originalInvoice: {
+                    select: {
+                        id: true,
+                        status: true,
+                        invoiceNoInternal: true,
+                        misaInvoiceNo: true,
+                        misaTemplateNo: true,
+                        misaSerial: true,
+                        invoiceDate: true,
+                        issuedAt: true,
+                    },
+                },
+            },
         })
         if (!invoice) throw new NotFoundException('SALES_INVOICE_NOT_FOUND')
         if (invoice.status === SalesInvoiceStatus.ISSUED) return this.detail(invoiceId)
@@ -1291,7 +1852,33 @@ export class SalesInvoicesService {
         }
 
         // Kiểm trước khi động vào MISA: đã gửi đi rồi thì không rút lại được nữa.
-        await this.confirmDayTradePurchaseInvoice(invoice, actor, dto)
+        let adjustmentReference: MisaAdjustmentReference | undefined
+        if (invoice.documentType === SalesInvoiceDocumentType.ADJUSTMENT) {
+            const original = invoice.originalInvoice
+            if (!original || original.status !== SalesInvoiceStatus.ISSUED) {
+                throw new BadRequestException({
+                    code: 'SALES_INVOICE_ORIGINAL_NOT_ISSUED',
+                    message: 'Hóa đơn gốc không còn ở trạng thái đã phát hành — không phát hành điều chỉnh được.',
+                })
+            }
+            if (invoice.adjustmentDirection === 'DECREASE') {
+                await this.assertCreditFits(this.prisma, original.id, invoice.grandTotal)
+            }
+            adjustmentReference = {
+                direction: invoice.adjustmentDirection!,
+                originalInvoiceNo: original.misaInvoiceNo ?? original.invoiceNoInternal,
+                originalTemplateNo: original.misaTemplateNo ?? '',
+                originalSerial: original.misaSerial ?? '',
+                // Đúng ngày đã gửi làm InvDate khi phát hành hóa đơn gốc (misaRequestFor).
+                originalInvoiceDate: original.invoiceDate.toISOString().slice(0, 10),
+                note: invoice.note ?? '',
+            }
+        } else {
+            await this.confirmDayTradePurchaseInvoice(invoice, actor, dto)
+            // Read-only allocation validation BEFORE MISA. Edited quantities must
+            // have enough traceable stock for the eventual accounting posting.
+            await this.prisma.$transaction(tx => this.accountingInventory.postSalesInvoice(tx, { salesInvoiceId: invoiceId, validateOnly: true }))
+        }
 
         const attempt =
             (await this.prisma.salesInvoiceIssuance.count({
@@ -1299,10 +1886,14 @@ export class SalesInvoicesService {
             })) + 1
         const transactionKey = invoice.invoiceNoInternal
 
-        await this.prisma.salesInvoice.update({
-            where: { id: invoiceId },
+        const claim = await this.prisma.salesInvoice.updateMany({
+            where: { id: invoiceId, version: invoice.version, OR: [
+                { status: { in: [SalesInvoiceStatus.DRAFT, SalesInvoiceStatus.ISSUE_FAILED] } },
+                { status: SalesInvoiceStatus.PENDING_ISSUE, updatedAt: { lt: new Date(Date.now() - 5 * 60_000) } },
+            ] },
             data: { status: SalesInvoiceStatus.PENDING_ISSUE, version: { increment: 1 } },
         })
+        if (claim.count !== 1) throw new ConflictException({ code: 'INVOICE_ISSUE_IN_PROGRESS', message: 'Hóa đơn đang được phát hành hoặc đã thay đổi. Tải lại trạng thái trước khi thử tiếp.' })
 
         // Recovery first: a previous attempt may have reached MISA before we crashed.
         if (attempt > 1) {
@@ -1345,7 +1936,7 @@ export class SalesInvoicesService {
             }
         }
 
-        const request = this.misaRequestFor(invoice)
+        const request = { ...this.misaRequestFor(invoice), adjustment: adjustmentReference, expectedProviderFingerprint: dto.expectedProviderFingerprint }
 
         // Log before the call so a crash mid-flight is visible in the audit trail.
         const log = await this.prisma.salesInvoiceIssuance.create({
@@ -1470,6 +2061,47 @@ export class SalesInvoicesService {
                     version: { increment: 1 },
                 },
             })
+
+            if (invoice.documentType === SalesInvoiceDocumentType.ADJUSTMENT) {
+                // Hóa đơn điều chỉnh không ghi sổ kho-kế toán (postSalesInvoice): bút đó
+                // tính theo lượng xuất và lô, còn điều chỉnh chủ yếu là chênh tiền.
+                if (invoice.adjustmentDirection === 'DECREASE') {
+                    await this.applyAdjustmentCredit(
+                        tx,
+                        { id: invoice.id, originalInvoiceId: invoice.originalInvoiceId!, grandTotal: invoice.grandTotal },
+                        issuedAt,
+                    )
+                } else {
+                    await this.receivables.openItemForOrder(tx, {
+                        salesInvoiceId: invoiceId,
+                        installmentNo: 1,
+                        amount: invoice.grandTotal,
+                        currency: invoice.currency,
+                        legalEntityId: invoice.legalEntityId,
+                        customerPartyId: invoice.customerPartyId,
+                        dueDate: invoice.dueDate,
+                        note: `Hóa đơn điều chỉnh tăng ${invoice.invoiceNoInternal}`,
+                        actorId: actor.userId,
+                        effectiveAt: issuedAt,
+                    })
+                }
+                if (invoice.salesOrderAdjustmentId) {
+                    await this.syncAdjustmentInvoiceState(tx, invoice.salesOrderAdjustmentId)
+                }
+                await this.events.record(tx, {
+                    entityType: 'SALES_INVOICE',
+                    entityId: invoiceId,
+                    eventType,
+                    toStatus: SalesInvoiceStatus.ISSUED,
+                    actorId: actor.userId,
+                    metadata: {
+                        misaInvoiceNo: misaResult.invoiceNo ?? null,
+                        documentType: invoice.documentType,
+                        adjustmentDirection: invoice.adjustmentDirection,
+                    },
+                })
+                return
+            }
 
             // Mỗi đợt trong lịch thanh toán trở thành một khoản phải thu riêng. Với hóa đơn
             // rút từng phần, tỷ lệ vẫn được áp trên đúng giá trị của hóa đơn lần rút đó.
@@ -1646,6 +2278,29 @@ export class SalesInvoicesService {
         if (!invoice) throw new NotFoundException('SALES_INVOICE_NOT_FOUND')
         if (invoice.status === SalesInvoiceStatus.CANCELLED) return this.detail(invoiceId)
 
+        // Kiểm trước khi gọi MISA hủy — hủy bên MISA rồi mới phát hiện thì không quay lại được.
+        const liveCorrection = await this.prisma.salesInvoice.findFirst({
+            where: { originalInvoiceId: invoiceId, status: { not: SalesInvoiceStatus.CANCELLED } },
+            select: { invoiceNoInternal: true },
+        })
+        if (liveCorrection) {
+            throw new BadRequestException({
+                code: 'SALES_INVOICE_HAS_CORRECTION',
+                message: `Hóa đơn đang có hóa đơn điều chỉnh ${liveCorrection.invoiceNoInternal} — hủy hóa đơn điều chỉnh trước.`,
+            })
+        }
+        // Hủy mà vẫn để tiền khách nằm trên khoản phải thu đã bị hủy thì số tiền đó bị treo,
+        // không phân bổ lại được. Bắt đảo ghi nhận khoản thu trước (tiền về chưa phân bổ).
+        const paidAllocations = await this.prisma.receivableAllocation.count({
+            where: { status: 'ACTIVE', openItem: { salesInvoiceId: invoiceId } },
+        })
+        if (paidAllocations) {
+            throw new BadRequestException({
+                code: 'SALES_INVOICE_HAS_RECEIPTS',
+                message: 'Hóa đơn đã có tiền khách thanh toán phân bổ vào. Đảo ghi nhận các khoản thu đó ở màn công nợ trước rồi mới hủy.',
+            })
+        }
+
         if (invoice.status === SalesInvoiceStatus.ISSUED) {
             const attempt =
                 (await this.prisma.salesInvoiceIssuance.count({
@@ -1720,8 +2375,17 @@ export class SalesInvoicesService {
                     data: { outstandingAmount: 0, status: 'VOIDED', version: { increment: 1 } },
                 })
             }
-            // The order is billable again.
-            if (invoice.salesOrderId) {
+            if (invoice.documentType === SalesInvoiceDocumentType.ADJUSTMENT) {
+                // Hóa đơn giảm đã trừ vào công nợ hóa đơn gốc: trả lại phần đã trừ. Hóa đơn
+                // tăng thì khoản phải thu riêng của nó đã được hủy ngay ở trên.
+                if (invoice.status === SalesInvoiceStatus.ISSUED && invoice.adjustmentDirection === 'DECREASE') {
+                    await this.reverseAdjustmentCredit(tx, invoiceId)
+                }
+                if (invoice.salesOrderAdjustmentId) {
+                    await this.syncAdjustmentInvoiceState(tx, invoice.salesOrderAdjustmentId)
+                }
+            } else if (invoice.salesOrderId) {
+                // The order is billable again.
                 await tx.salesOrder.updateMany({
                     where: { id: invoice.salesOrderId, status: SalesOrderStatus.COMPLETED },
                     data: { status: SalesOrderStatus.AWAITING_INVOICE, version: { increment: 1 } },
@@ -1784,6 +2448,7 @@ export class SalesInvoicesService {
                     }
         const where: Prisma.SalesInvoiceWhereInput = {
             ...visibility,
+            AND: invoiceColumnWhere(query),
             customerPartyId: query.customerPartyId ?? undefined,
             accountantEmployeeId: query.accountantEmployeeId ?? undefined,
             salesOrderId: query.salesOrderId ?? undefined,
@@ -2079,7 +2744,8 @@ export class SalesInvoicesService {
 
         // Cảnh báo thuần hiển thị cho kế toán ngay trên danh sách, không chặn gì. Bán rồi
         // thì luật buộc phải xuất hóa đơn; chốt chặn tín dụng thuộc về bước duyệt đơn.
-        const pageItems = items.slice((page - 1) * limit, page * limit)
+        const filteredItems = filterUnissuedInvoices(items, query)
+        const pageItems = filteredItems.slice((page - 1) * limit, page * limit)
         const itemsWithCreditWarnings = await Promise.all(
             pageItems.map(async (item) => {
                 const assessment = await this.invoiceCreditAssessment({
@@ -2101,7 +2767,86 @@ export class SalesInvoicesService {
                 }
             }),
         )
-        return { items: itemsWithCreditWarnings, total: items.length, page, limit }
+        return { items: itemsWithCreditWarnings, total: filteredItems.length, page, limit }
+    }
+
+    private async accountingChangeAudience(tx: Prisma.TransactionClient, id: string) {
+        const orderInclude = { lines: { select: { issueWarehouseId: true, receivingWarehouseId: true } }, salesOwner: { select: { userId: true } } } as const
+        const invoice = await tx.salesInvoice.findUniqueOrThrow({ where: { id }, include: {
+            salesOrder: { include: orderInclude },
+            withdrawalRequest: { include: { lines: { select: { warehouseId: true } }, salesOrder: { include: orderInclude } } },
+            lines: { select: { deliveryLine: { select: { delivery: { select: { warehouseId: true } } } } } },
+        } })
+        const order = invoice.salesOrder ?? invoice.withdrawalRequest?.salesOrder
+        // The assigned salesperson may differ from the accountant who entered the order.
+        const owners = order?.salesOwner?.userId ? [order.salesOwner.userId] : [order?.createdById, order?.submittedById, invoice.withdrawalRequest?.createdById, invoice.withdrawalRequest?.submittedById].filter((value): value is string => !!value)
+        const warehouses = [...new Set([
+            ...(order?.lines ?? []).flatMap(line => [line.issueWarehouseId, line.receivingWarehouseId]),
+            ...(invoice.withdrawalRequest?.lines ?? []).map(line => line.warehouseId),
+            ...invoice.lines.map(line => line.deliveryLine?.delivery.warehouseId),
+        ].filter((value): value is string => !!value))]
+        const scope = new SalesWarehouseScopeService(this.prisma)
+        const warehouseUsers = (await Promise.all(warehouses.map(warehouse => scope.usersForWarehouse(warehouse, [PERMISSIONS.sales.deliveryConfirm, PERMISSIONS.operations.warehouseManage])))).flat()
+        return { invoice, owners, warehouseUsers, userIds: [...new Set([...owners, ...warehouseUsers])] }
+    }
+
+    private async accountingChangeHistory(tx: Pick<Prisma.TransactionClient, 'salesWorkflowEvent'>, id: string) {
+        const history = await tx.salesWorkflowEvent.findMany({ where: {
+            entityType: 'SALES_INVOICE', entityId: id,
+            eventType: { in: ['ACCOUNTING_EDITED', 'ACCOUNTING_CONFIRMED', 'ACCOUNTING_REJECTED'] },
+        }, orderBy: [{ occurredAt: 'asc' }, { id: 'asc' }] })
+        const change = history.find(event => event.eventType === 'ACCOUNTING_EDITED')
+        if (!change) return null
+        const decision = history.filter(event => event.eventType !== 'ACCOUNTING_EDITED' && (event.metadata as any)?.changeId === change.id).at(-1)
+        return { id: change.id, reason: change.reason, actorId: change.actorId, occurredAt: change.occurredAt,
+            ...(change.metadata as Prisma.JsonObject),
+            status: decision?.eventType === 'ACCOUNTING_REJECTED' ? 'REJECTED' : decision ? 'CONFIRMED' : 'PENDING',
+            decisionId: decision?.id ?? null, decisionReason: decision?.reason ?? null, history,
+        }
+    }
+
+    async accountingChange(id: string, actor: ScopedActor) {
+        return this.prisma.$transaction(async tx => {
+            const audience = await this.accountingChangeAudience(tx, id)
+            const manager = actor.permissions?.some(permission => [PERMISSIONS.sales.approveOrder, 'system.rbac.admin'].includes(permission)) ?? false
+            const accountant = actor.permissions?.some(permission => permission === PERMISSIONS.sales.invoiceView || permission === PERMISSIONS.sales.invoiceIssue) ?? false
+            const owner = !!actor.userId && audience.owners.includes(actor.userId)
+            const warehouse = !!actor.userId && audience.warehouseUsers.includes(actor.userId)
+            if (!manager && !accountant && !owner && !warehouse) throw new ForbiddenException('Bạn không phụ trách chứng từ này.')
+            const change = await this.accountingChangeHistory(tx, id)
+            return { invoiceId: id, invoiceNo: audience.invoice.misaInvoiceNo ?? audience.invoice.invoiceNoInternal,
+                invoiceStatus: audience.invoice.status, sourceNo: audience.invoice.salesOrder?.orderNo ?? audience.invoice.withdrawalRequest?.requestNo,
+                canConfirm: manager || owner, canReject: manager, change }
+        })
+    }
+
+    async reviewAccountingChange(id: string, dto: ReviewInvoiceChangeDto, actor: ScopedActor) {
+        await this.prisma.$transaction(async tx => {
+            await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext(${`invoice-review:${id}`}))`
+            const audience = await this.accountingChangeAudience(tx, id)
+            const manager = actor.permissions?.some(permission => [PERMISSIONS.sales.approveOrder, 'system.rbac.admin'].includes(permission)) ?? false
+            const owner = !!actor.userId && audience.owners.includes(actor.userId)
+            if (!actor.userId || (!manager && !owner) || (dto.decision === 'REJECTED' && !manager)) throw new ForbiddenException('Bạn không có quyền xác nhận/từ chối thay đổi này.')
+            const change = await this.accountingChangeHistory(tx, id)
+            if (!change || change.id !== dto.changeId || change.decisionId !== (dto.previousDecisionId ?? null)) throw new ConflictException('Trạng thái xác nhận đã thay đổi. Tải lại để kiểm tra.')
+            if (audience.invoice.status === SalesInvoiceStatus.CANCELLED) throw new BadRequestException('Hóa đơn đã hủy; không xác nhận thay đổi.')
+            if (change.status === 'REJECTED' || (change.status === 'CONFIRMED' && dto.decision === 'CONFIRMED')) throw new ConflictException('Thay đổi này đã được xử lý.')
+            if (dto.decision === 'REJECTED' && !dto.reason?.trim()) throw new BadRequestException('Nhập lý do từ chối xác nhận.')
+            const decision = await tx.salesWorkflowEvent.create({ data: {
+                entityType: 'SALES_INVOICE', entityId: id, eventType: dto.decision === 'REJECTED' ? 'ACCOUNTING_REJECTED' : 'ACCOUNTING_CONFIRMED',
+                actorId: actor.userId, reason: dto.reason?.trim() ?? null, metadata: { changeId: change.id },
+            } })
+            await this.notificationOutbox.emit({ eventType: 'sales.invoice.accounting_reviewed', aggregateType: 'SALES_INVOICE', aggregateId: id,
+                dedupeKey: `invoice-accounting-review:${decision.id}`, payload: {
+                    entityType: 'SALES_INVOICE', entityId: id, changeId: change.id,
+                    invoiceNo: audience.invoice.misaInvoiceNo ?? audience.invoice.invoiceNoInternal,
+                    reasonSummary: dto.reason?.trim() ?? 'Đã xác nhận lại thông tin',
+                    decisionLabel: dto.decision === 'REJECTED' ? 'Từ chối xác nhận' : 'Đã xác nhận',
+                    recipientUserIds: [...new Set([...audience.userIds, audience.invoice.createdById].filter((value): value is string => !!value))],
+                    recipientPermissionCodes: [PERMISSIONS.sales.approveOrder],
+                } }, tx)
+        })
+        return this.accountingChange(id, actor)
     }
 
     async detail(id: string) {
@@ -2110,6 +2855,6 @@ export class SalesInvoicesService {
             include: detailInclude,
         })
         if (!invoice) throw new NotFoundException('SALES_INVOICE_NOT_FOUND')
-        return invoice
+        return { ...invoice, accountingChange: await this.accountingChangeHistory(this.prisma, id) }
     }
 }

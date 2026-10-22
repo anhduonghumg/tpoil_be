@@ -30,6 +30,8 @@ export class PriceBulletinsController {
      */
     @Get(':id/notice.png')
     @Header('Content-Type', 'image/png')
+    // Ảnh dựng lại mỗi lần theo dữ liệu hiện tại của bảng giá — không để trình duyệt giữ bản cũ.
+    @Header('Cache-Control', 'no-store')
     async noticePng(@Param('id') id: string, @Res() res: Response) {
         const { buffer, data } = await this.print.renderNoticePng(id)
         res.setHeader(
@@ -42,6 +44,7 @@ export class PriceBulletinsController {
     /** Quyết định điều chỉnh giá, bản A4 để in ra ký và đóng dấu. */
     @Get(':id/decision.pdf')
     @Header('Content-Type', 'application/pdf')
+    @Header('Cache-Control', 'no-store')
     async decisionPdf(@Param('id') id: string, @Res() res: Response) {
         const { buffer, data } = await this.print.renderDecisionPdf(id)
         res.setHeader(

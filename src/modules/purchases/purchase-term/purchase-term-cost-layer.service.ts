@@ -100,7 +100,8 @@ export class PurchaseTermCostLayerService {
         const results: any[] = []
         for (const item of dto.items) {
             const qtyNeeded = new Prisma.Decimal(item.qty)
-            if (!qtyNeeded.isPositive()) throw new BadRequestException('TERM_COST_CONSUME_QTY_INVALID')
+            // Decimal coi 0 là số dương nên phải so sánh tường minh với 0.
+            if (!qtyNeeded.greaterThan(0)) throw new BadRequestException('TERM_COST_CONSUME_QTY_INVALID')
             const deliveryLine = deliveryLineById.get(item.salesDeliveryLineId)
             if (!deliveryLine) throw new BadRequestException('COST_DELIVERY_LINE_NOT_FOUND')
             if (deliveryLine.orderLine.productId !== item.productId) {
@@ -125,13 +126,13 @@ export class PurchaseTermCostLayerService {
             let totalCost = new Prisma.Decimal(0)
 
             for (const layer of layers) {
-                if (!remaining.isPositive()) break
+                if (!remaining.greaterThan(0)) break
                 const stockQty = layer.lot.stockBalances.reduce(
                     (sum, stock) => sum.plus(stock.actualQty),
                     new Prisma.Decimal(0),
                 )
                 const usableQty = Prisma.Decimal.min(layer.remainingActualQty, stockQty)
-                if (!usableQty.isPositive()) continue
+                if (!usableQty.greaterThan(0)) continue
                 const consumeQty = Prisma.Decimal.min(remaining, usableQty)
                 const unitCost = layer.remainingActualQty.isZero()
                     ? new Prisma.Decimal(0)
@@ -151,7 +152,7 @@ export class PurchaseTermCostLayerService {
                 totalCost = totalCost.plus(consumeCost)
                 remaining = remaining.minus(consumeQty)
             }
-            if (remaining.isPositive()) throw new BadRequestException('TERM_COST_LAYER_NOT_ENOUGH_QTY')
+            if (remaining.greaterThan(0)) throw new BadRequestException('TERM_COST_LAYER_NOT_ENOUGH_QTY')
             results.push({
                 salesDeliveryLineId: item.salesDeliveryLineId,
                 productId: item.productId,
@@ -423,6 +424,85 @@ export class PurchaseTermCostLayerService {
             })
         }
         return preview
+    }
+
+    /**
+     * Hàng bán bị trả lại một phần: đưa lượng trả về đúng lớp giá vốn của lô, ĐÚNG đơn giá
+     * vốn lúc xuất (lấy từ các bút SALES_ISSUE của chính dòng xuất đó), không theo giá hiện
+     * tại của lớp. Bút RETURN gắn về dòng xuất gốc để truy vết.
+     */
+    async returnConsumeInTx(
+        tx: Prisma.TransactionClient,
+        rows: Array<{
+            salesReturnLineId: string
+            salesDeliveryLineId: string
+            inventoryLotId: string
+            ownerPartyId: string
+            actualQty: Prisma.Decimal
+        }>,
+        effectiveAt: Date,
+    ) {
+        for (const row of rows) {
+            const qty = new Prisma.Decimal(row.actualQty)
+            if (!qty.greaterThan(0)) continue
+            const layer = await tx.inventoryCostLayer.findUnique({
+                where: {
+                    inventoryLotId_ownerPartyId: {
+                        inventoryLotId: row.inventoryLotId,
+                        ownerPartyId: row.ownerPartyId,
+                    },
+                },
+            })
+            if (!layer) {
+                throw new BadRequestException({
+                    code: 'COST_LAYER_NOT_FOUND_FOR_RETURN',
+                    message: 'Không tìm thấy lớp giá vốn của lô đã xuất để nhận hàng trả.',
+                    inventoryLotId: row.inventoryLotId,
+                })
+            }
+            const issued = await tx.costLayerEntry.findMany({
+                where: {
+                    costLayerId: layer.id,
+                    salesDeliveryLineId: row.salesDeliveryLineId,
+                    type: CostLayerEntryType.SALES_ISSUE,
+                    reversedBy: null,
+                },
+                select: { actualQtyDelta: true, valueDelta: true },
+            })
+            const issuedQty = issued.reduce((sum, entry) => sum.plus(entry.actualQtyDelta.negated()), new Prisma.Decimal(0))
+            const issuedValue = issued.reduce((sum, entry) => sum.plus(entry.valueDelta.negated()), new Prisma.Decimal(0))
+            if (!issuedQty.greaterThan(0)) {
+                throw new BadRequestException({
+                    code: 'COST_RETURN_WITHOUT_ISSUE',
+                    message: 'Lô này không có giá vốn xuất bán của dòng xuất gốc để nhận hàng trả.',
+                    inventoryLotId: row.inventoryLotId,
+                })
+            }
+            const value = qty.mul(issuedValue).div(issuedQty).toDecimalPlaces(4)
+            const idempotencyKey = `cost-sales-return:${row.salesReturnLineId}:${layer.id}`
+            const existing = await tx.costLayerEntry.findUnique({ where: { idempotencyKey } })
+            if (existing) continue
+            await tx.costLayerEntry.create({
+                data: {
+                    costLayerId: layer.id,
+                    type: CostLayerEntryType.RETURN,
+                    actualQtyDelta: qty,
+                    valueDelta: value,
+                    salesDeliveryLineId: row.salesDeliveryLineId,
+                    idempotencyKey,
+                    effectiveAt,
+                },
+            })
+            await tx.inventoryCostLayer.update({
+                where: { id: layer.id },
+                data: {
+                    remainingActualQty: layer.remainingActualQty.plus(qty),
+                    remainingValue: layer.remainingValue.plus(value),
+                    status: CostLayerStatus.OPEN,
+                    version: { increment: 1 },
+                },
+            })
+        }
     }
 
     /** Append-only reversal of a delivery line's cost consumption (correction, spec §9). */

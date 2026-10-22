@@ -47,6 +47,7 @@ import { CommodityPriceQuotesModule } from './modules/commodity-price-quotes/com
 import { VcbFxRatesModule } from './modules/vcb-fx-rates/vcb-fx-rates.module'
 import { EnvironmentTaxesModule } from './modules/environment-taxes/environment-taxes.module'
 import { OperationsModule } from './modules/operations/operations.module'
+import { DailyReconciliationModule } from './modules/stock-reconciliation/daily-reconciliation.module'
 import { VatRatesModule } from './modules/vat-rates/vat-rates.module'
 import { NotificationsModule } from './modules/notifications/notifications.module'
 import { OpeningBalancesModule } from './modules/opening-balances/opening-balances.module'
@@ -82,6 +83,7 @@ import { OpeningBalancesModule } from './modules/opening-balances/opening-balanc
         VcbFxRatesModule,
         EnvironmentTaxesModule,
         OperationsModule,
+        DailyReconciliationModule,
         VatRatesModule,
         NotificationsModule,
         OpeningBalancesModule,

@@ -1,13 +1,20 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common'
+import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common'
 import {
     Prisma,
     SalesApprovalStatus,
     SalesInvoiceStatus,
+    SalesOrderKind,
     SalesOrderStatus,
 } from '@prisma/client'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { SalesActor } from './sales-order-workflow.service'
 import { SalesReservationService } from './sales-reservation.service'
+import { SalesOrderStatusService } from './sales-order-status.service'
+import { SalesLotService } from './sales-lot.service'
+import { assertNotMaker } from './sales-maker-checker'
+import { SalesDeliveriesService } from './sales-deliveries.service'
+import { SalesInvoicesService } from './sales-invoices.service'
+import { SalesReturnsService } from './sales-returns.service'
 import { SalesWorkflowEventsService } from './sales-workflow-events.service'
 import { NotificationOutboxService } from 'src/modules/notifications/notification-outbox.service'
 import { SALES_NOTIFICATION_EVENTS } from 'src/modules/notifications/notification-events'
@@ -27,6 +34,31 @@ const adjustmentInclude = Prisma.validator<Prisma.SalesOrderAdjustmentInclude>()
             customer: { select: { id: true, code: true, name: true } },
         },
     },
+    deliveries: {
+        orderBy: { createdAt: 'asc' },
+        select: { id: true, deliveryNo: true, status: true, warehouse: { select: { name: true } } },
+    },
+    returns: {
+        orderBy: { createdAt: 'asc' },
+        select: {
+            id: true,
+            returnNo: true,
+            status: true,
+            warehouse: { select: { name: true } },
+            lines: { select: { requestedActualQty: true, actualQty: true } },
+        },
+    },
+    invoices: {
+        orderBy: { createdAt: 'asc' },
+        select: {
+            id: true,
+            invoiceNoInternal: true,
+            misaInvoiceNo: true,
+            status: true,
+            adjustmentDirection: true,
+            grandTotal: true,
+        },
+    },
     lines: {
         orderBy: { orderLine: { lineNo: 'asc' } },
         include: {
@@ -41,11 +73,33 @@ const adjustmentInclude = Prisma.validator<Prisma.SalesOrderAdjustmentInclude>()
     },
 })
 
+/** Đơn ở các trạng thái này không còn hiệu lực để tạo/duyệt đơn điều chỉnh. */
+const INACTIVE_ORDER_STATUSES: SalesOrderStatus[] = [
+    SalesOrderStatus.DRAFT,
+    SalesOrderStatus.PENDING_REVIEW,
+    SalesOrderStatus.REJECTED,
+    SalesOrderStatus.CANCELLED,
+]
+
+/** Đơn ở các trạng thái này đã giữ đủ hàng và kho đã (hoặc đang) có lệnh xuất. */
+const FULLY_HELD_STATUSES: SalesOrderStatus[] = [
+    SalesOrderStatus.RESERVED,
+    SalesOrderStatus.WAREHOUSE_PROCESSING,
+    SalesOrderStatus.PARTIALLY_DELIVERED,
+]
+
 @Injectable()
 export class SalesOrderAdjustmentsService {
+    private readonly logger = new Logger(SalesOrderAdjustmentsService.name)
+
     constructor(
         private readonly prisma: PrismaService,
         private readonly reservations: SalesReservationService,
+        private readonly orderStatus: SalesOrderStatusService,
+        private readonly lots: SalesLotService,
+        private readonly deliveries: SalesDeliveriesService,
+        private readonly invoices: SalesInvoicesService,
+        private readonly returns: SalesReturnsService,
         private readonly events: SalesWorkflowEventsService,
         private readonly notificationOutbox: NotificationOutboxService,
     ) {}
@@ -91,6 +145,8 @@ export class SalesOrderAdjustmentsService {
         }
 
         const id = await this.prisma.$transaction(async (tx) => {
+            // Khóa đầu đơn để hai người không cùng tạo được hai phiếu chờ duyệt.
+            await tx.$queryRaw`SELECT "id" FROM "SalesOrder" WHERE "id" = ${dto.salesOrderId}::uuid FOR UPDATE`
             const order = await tx.salesOrder.findUnique({
                 where: { id: dto.salesOrderId },
                 include: {
@@ -99,7 +155,7 @@ export class SalesOrderAdjustmentsService {
                 },
             })
             if (!order) throw new NotFoundException('SALES_ORDER_NOT_FOUND')
-            if (!order.approvedAt || ['DRAFT', 'PENDING_REVIEW', 'REJECTED', 'CANCELLED'].includes(order.status)) {
+            if (!order.approvedAt || INACTIVE_ORDER_STATUSES.includes(order.status)) {
                 throw new BadRequestException({
                     code: 'SALES_ADJUSTMENT_ORDER_NOT_APPROVED',
                     message: 'Chỉ tạo đơn điều chỉnh cho đơn bán đã được duyệt và còn hiệu lực.',
@@ -146,12 +202,31 @@ export class SalesOrderAdjustmentsService {
                     unitPriceChanged,
                 }
             })
+            // Dòng đã xuất mà giảm: chỉ giảm được tới phần đã xuất còn chưa trả lại — báo ngay
+            // khi lập phiếu, đừng để tới lúc duyệt mới vỡ.
+            if (order.kind !== SalesOrderKind.LOT) {
+                for (const line of lines) {
+                    if (!line.quantityChanged || !line.adjustedQty.lessThan(line.previousQty)) continue
+                    const returnable = await this.returns.returnableQty(tx, line.salesOrderLineId)
+                    if (!returnable.greaterThan(0)) continue
+                    const decrease = line.previousQty.minus(line.adjustedQty)
+                    if (decrease.greaterThan(returnable)) {
+                        const orderLine = order.lines.find((row) => row.id === line.salesOrderLineId)!
+                        throw new BadRequestException({
+                            code: 'SALES_ADJUSTMENT_RETURN_EXCEEDS_ISSUED',
+                            message: `Dòng ${orderLine.lineNo}: giảm ${decrease} nhưng chỉ còn ${returnable} đã xuất có thể nhận trả.`,
+                        })
+                    }
+                }
+            }
             const created = await tx.salesOrderAdjustment.create({
                 data: {
                     adjustmentNo: await this.nextNo(tx, new Date()),
                     salesOrderId: order.id,
                     reason,
                     requestedById: actor.userId,
+                    supplementaryVehiclePlate: dto.supplementaryVehiclePlate?.trim() || null,
+                    supplementaryDriverName: dto.supplementaryDriverName?.trim() || null,
                     lines: { create: lines },
                 },
                 select: { id: true, adjustmentNo: true },
@@ -193,7 +268,30 @@ export class SalesOrderAdjustmentsService {
     }
 
     async approve(id: string, dto: DecideSalesOrderAdjustmentDto, actor: SalesActor) {
-        await this.prisma.$transaction(async (tx) => {
+        const outcome = await this.prisma.$transaction(async (tx) => {
+            const head = await tx.salesOrderAdjustment.findUnique({
+                where: { id },
+                select: { salesOrderId: true, requestedById: true },
+            })
+            if (!head) throw new NotFoundException('SALES_ORDER_ADJUSTMENT_NOT_FOUND')
+            // Chỉ chặn DUYỆT. Người lập vẫn được từ chối phiếu của mình — đó là cách rút lại
+            // một phiếu lập nhầm, vì phiếu điều chỉnh không có thao tác thu hồi riêng.
+            assertNotMaker(actor, [head.requestedById], 'phiếu điều chỉnh')
+            // Khóa đầu đơn để việc duyệt điều chỉnh không chạy song song với trả về chờ
+            // duyệt, huỷ đơn hay một lần duyệt điều chỉnh khác của cùng đơn.
+            await tx.$queryRaw`SELECT "id" FROM "SalesOrder" WHERE "id" = ${head.salesOrderId}::uuid FOR UPDATE`
+            const now = new Date()
+            const claimed = await tx.salesOrderAdjustment.updateMany({
+                where: { id, status: SalesApprovalStatus.PENDING },
+                data: {
+                    status: SalesApprovalStatus.APPROVED,
+                    decidedById: actor.userId,
+                    decidedAt: now,
+                    decisionNote: dto.note?.trim() || null,
+                },
+            })
+            if (!claimed.count) throw new ConflictException('SALES_ORDER_ADJUSTMENT_NOT_PENDING')
+
             const adjustment = await tx.salesOrderAdjustment.findUnique({
                 where: { id },
                 include: {
@@ -220,24 +318,30 @@ export class SalesOrderAdjustmentsService {
                 },
             })
             if (!adjustment) throw new NotFoundException('SALES_ORDER_ADJUSTMENT_NOT_FOUND')
-            if (adjustment.status !== SalesApprovalStatus.PENDING) {
-                throw new ConflictException('SALES_ORDER_ADJUSTMENT_NOT_PENDING')
+            // Phiếu tạo lúc đơn còn hiệu lực, nhưng tới lúc duyệt đơn có thể đã bị huỷ
+            // hoặc trả về chờ duyệt — khi đó không được áp thay đổi hay giữ hàng lại.
+            const order = adjustment.salesOrder
+            if (!order.approvedAt || INACTIVE_ORDER_STATUSES.includes(order.status)) {
+                throw new BadRequestException({
+                    code: 'SALES_ADJUSTMENT_ORDER_NOT_APPROVED',
+                    message: `Đơn ${order.orderNo} đang ở trạng thái ${order.status} — không thể duyệt đơn điều chỉnh.`,
+                })
             }
 
+            // Dòng nào đã xuất thật (lệnh xuất cấp đơn đã ghi nhận). Đơn lô xuất theo phiếu rút,
+            // đổi tổng lô không đụng tới lệnh xuất nào nên luôn đi đường "chưa xuất".
+            const postedDeliveryLines =
+                order.kind === SalesOrderKind.LOT
+                    ? []
+                    : adjustment.salesOrder.deliveries.flatMap((delivery) =>
+                          delivery.lines.map((line) => ({ delivery, line })),
+                      )
             const postedQtyByLine = new Map<string, Prisma.Decimal>()
-            const postedDeliveries = [
-                ...adjustment.salesOrder.deliveries,
-                ...adjustment.salesOrder.withdrawals.flatMap((withdrawal) => withdrawal.deliveries),
-            ]
-            for (const delivery of postedDeliveries) {
-                for (const line of delivery.lines) {
-                    postedQtyByLine.set(
-                        line.salesOrderLineId,
-                        (postedQtyByLine.get(line.salesOrderLineId) ?? new Prisma.Decimal(0)).plus(
-                            line.actualQty ?? 0,
-                        ),
-                    )
-                }
+            for (const { line } of postedDeliveryLines) {
+                postedQtyByLine.set(
+                    line.salesOrderLineId,
+                    (postedQtyByLine.get(line.salesOrderLineId) ?? new Prisma.Decimal(0)).plus(line.actualQty ?? 0),
+                )
             }
             const invoices = [
                 ...adjustment.salesOrder.invoices,
@@ -248,15 +352,66 @@ export class SalesOrderAdjustmentsService {
             )
             let requiresWarehouseCorrection = false
             let changedReservationQty = false
+            // Hàng đã xuất rồi mới đổi lượng: tăng → lệnh xuất bổ sung; giảm → phiếu nhập trả.
+            const supplementaryLines: Array<{
+                salesOrderLineId: string
+                lineNo: number
+                qty: Prisma.Decimal
+                v15Qty: Prisma.Decimal | null
+            }> = []
+            const returnLines: Array<{ salesOrderLineId: string; lineNo: number; qty: Prisma.Decimal }> = []
 
             for (const line of adjustment.lines) {
                 const postedQty = postedQtyByLine.get(line.salesOrderLineId) ?? new Prisma.Decimal(0)
-                const quantityNeedsWarehouse = line.quantityChanged && postedQty.greaterThan(0)
-                requiresWarehouseCorrection ||= quantityNeedsWarehouse
+                const afterIssue = line.quantityChanged && postedQty.greaterThan(0)
 
                 const data: Prisma.SalesOrderLineUpdateInput = {}
                 if (line.unitPriceChanged) data.unitPrice = line.adjustedUnitPrice
-                if (line.quantityChanged && !quantityNeedsWarehouse) {
+                if (afterIssue) {
+                    // So với lượng đặt HIỆN TẠI (phiếu khác có thể đã đổi từ lúc lập phiếu này).
+                    const currentQty = new Prisma.Decimal(line.orderLine.orderedActualQty)
+                    const delta = new Prisma.Decimal(line.adjustedQty).minus(currentQty)
+                    if (delta.greaterThan(0)) {
+                        // Cam kết tăng ngay khi duyệt; hàng được giữ riêng cho lệnh bổ sung.
+                        data.orderedActualQty = line.adjustedQty
+                        data.orderedV15Qty = line.orderLine.orderedV15Qty
+                            ? new Prisma.Decimal(line.orderLine.orderedV15Qty).mul(line.adjustedQty).div(currentQty)
+                            : null
+                        supplementaryLines.push({
+                            salesOrderLineId: line.salesOrderLineId,
+                            lineNo: line.orderLine.lineNo,
+                            qty: delta,
+                            v15Qty: line.orderLine.orderedV15Qty
+                                ? new Prisma.Decimal(line.orderLine.orderedV15Qty).mul(delta).div(currentQty)
+                                : null,
+                        })
+                        requiresWarehouseCorrection = true
+                    } else if (delta.lessThan(0)) {
+                        // Lượng đặt chỉ giảm khi kho xác nhận số thực nhận (xem SalesReturnsService).
+                        returnLines.push({
+                            salesOrderLineId: line.salesOrderLineId,
+                            lineNo: line.orderLine.lineNo,
+                            qty: delta.negated(),
+                        })
+                        requiresWarehouseCorrection = true
+                    }
+                } else if (line.quantityChanged) {
+                    if (order.kind === SalesOrderKind.LOT) {
+                        // Lượng lô không được nhỏ hơn phần đã xuất, đã điều chỉnh giảm và
+                        // phần đang giữ cho các phiếu rút đã duyệt nhưng kho chưa xuất.
+                        const balance = await this.lots.balanceForLine(tx, line.salesOrderLineId)
+                        const committed = balance
+                            ? new Prisma.Decimal(balance.issuedQty)
+                                  .plus(balance.adjustedQty)
+                                  .plus(balance.heldQty)
+                            : new Prisma.Decimal(0)
+                        if (new Prisma.Decimal(line.adjustedQty).lessThan(committed)) {
+                            throw new BadRequestException({
+                                code: 'SALES_ADJUSTMENT_BELOW_LOT_COMMITTED',
+                                message: `Dòng ${line.orderLine.lineNo}: số lượng mới ${line.adjustedQty} nhỏ hơn lượng đã rút/đang giữ ${committed}.`,
+                            })
+                        }
+                    }
                     const oldQty = new Prisma.Decimal(line.orderLine.orderedActualQty)
                     data.orderedActualQty = line.adjustedQty
                     data.orderedV15Qty = line.orderLine.orderedV15Qty
@@ -264,21 +419,96 @@ export class SalesOrderAdjustmentsService {
                               .mul(line.adjustedQty)
                               .div(oldQty)
                         : null
-                    await this.reservations.resizeOrderLine(tx, {
-                        salesOrderLineId: line.salesOrderLineId,
-                        targetQty: new Prisma.Decimal(line.adjustedQty),
-                        adjustmentId: adjustment.id,
-                        actor,
-                    })
-                    await tx.salesLotPosition.updateMany({
-                        where: { salesOrderLineId: line.salesOrderLineId },
-                        data: { totalQty: line.adjustedQty, version: { increment: 1 } },
-                    })
+                    if (order.kind === SalesOrderKind.LOT) {
+                        // Đơn lô: đổi tổng lô trước, rồi chỉ nhả phần giữ của đơn lô vượt quá
+                        // lượng còn phải phục vụ — không đụng hàng đang giữ cho các lần rút.
+                        await tx.salesLotPosition.updateMany({
+                            where: { salesOrderLineId: line.salesOrderLineId },
+                            data: { totalQty: line.adjustedQty, version: { increment: 1 } },
+                        })
+                        await this.reservations.trimLotMaster(tx, {
+                            salesOrderLineId: line.salesOrderLineId,
+                            idempotencyPrefix: `sales-adjustment:${adjustment.id}`,
+                            actor,
+                            reason: 'Giảm lượng giữ theo đơn điều chỉnh đã duyệt',
+                        })
+                    } else {
+                        await this.reservations.resizeOrderLine(tx, {
+                            salesOrderLineId: line.salesOrderLineId,
+                            targetQty: new Prisma.Decimal(line.adjustedQty),
+                            adjustmentId: adjustment.id,
+                            actor,
+                        })
+                    }
                     changedReservationQty = true
                 }
                 if (Object.keys(data).length) {
                     await tx.salesOrderLine.update({ where: { id: line.salesOrderLineId }, data })
                 }
+            }
+
+            // Phần tăng sau xuất: giữ đúng lượng tăng tại kho đã xuất, rồi tạo lệnh xuất bổ sung
+            // (mỗi kho một lệnh). Giữ trước reserveOrder để phần này không bị giữ trùng.
+            if (supplementaryLines.length) {
+                const byWarehouse = new Map<
+                    string,
+                    { source: (typeof postedDeliveryLines)[number]; lines: Array<(typeof supplementaryLines)[number] & { ownerPartyId: string }> }
+                >()
+                for (const request of supplementaryLines) {
+                    const source = postedDeliveryLines
+                        .filter(({ line }) => line.salesOrderLineId === request.salesOrderLineId)
+                        .sort(
+                            (a, b) =>
+                                (b.delivery.deliveredAt?.getTime() ?? 0) - (a.delivery.deliveredAt?.getTime() ?? 0),
+                        )[0]
+                    const reserved = await this.reservations.reserveForSupplementary(tx, {
+                        salesOrderId: adjustment.salesOrderId,
+                        salesOrderLineId: request.salesOrderLineId,
+                        warehouseId: source.delivery.warehouseId,
+                        ownerPartyId: source.line.ownerPartyId,
+                        qty: request.qty,
+                        v15Qty: request.v15Qty,
+                        idempotencyPrefix: `sales-adjustment:${adjustment.id}:supplementary:${request.salesOrderLineId}`,
+                        actor,
+                    })
+                    if (reserved.shortageQty.greaterThan(0)) {
+                        throw new BadRequestException({
+                            code: 'SALES_ADJUSTMENT_STOCK_INSUFFICIENT',
+                            message: `Dòng ${request.lineNo}: không đủ tồn tại kho đã xuất để xuất bổ sung ${request.qty} (thiếu ${reserved.shortageQty}).`,
+                        })
+                    }
+                    const group = byWarehouse.get(source.delivery.warehouseId) ?? { source, lines: [] }
+                    group.lines.push({ ...request, ownerPartyId: source.line.ownerPartyId })
+                    byWarehouse.set(source.delivery.warehouseId, group)
+                }
+                for (const [warehouseId, group] of byWarehouse) {
+                    await this.deliveries.createSupplementary(tx, {
+                        salesOrderId: adjustment.salesOrderId,
+                        salesOrderAdjustmentId: adjustment.id,
+                        adjustmentNo: adjustment.adjustmentNo,
+                        warehouseId,
+                        vehiclePlate: adjustment.supplementaryVehiclePlate ?? group.source.delivery.vehiclePlate,
+                        driverName: adjustment.supplementaryDriverName ?? group.source.delivery.driverName,
+                        lines: group.lines.map((line) => ({
+                            salesOrderLineId: line.salesOrderLineId,
+                            ownerPartyId: line.ownerPartyId,
+                            qty: line.qty,
+                            v15Qty: line.v15Qty,
+                        })),
+                        actor,
+                    })
+                }
+            }
+            // Phần giảm sau xuất: phiếu nhập trả chờ kho nhận hàng.
+            if (returnLines.length) {
+                await this.returns.createForAdjustment(tx, {
+                    salesOrderId: adjustment.salesOrderId,
+                    salesOrderAdjustmentId: adjustment.id,
+                    adjustmentNo: adjustment.adjustmentNo,
+                    reason: `Khách giảm lượng theo phiếu điều chỉnh ${adjustment.adjustmentNo}: ${adjustment.reason}`,
+                    lines: returnLines,
+                    actor,
+                })
             }
 
             // Draft invoices are only snapshots. Remove them from the live flow so the next
@@ -296,29 +526,38 @@ export class SalesOrderAdjustmentsService {
 
             if (changedReservationQty) {
                 const outcome = await this.reservations.reserveOrder(tx, adjustment.salesOrderId, actor)
-                await tx.salesOrder.update({
-                    where: { id: adjustment.salesOrderId },
-                    data: {
-                        status: outcome.fullyReserved
-                            ? SalesOrderStatus.RESERVED
-                            : outcome.lines.some((line) => new Prisma.Decimal(line.reservedQty).greaterThan(0))
-                              ? SalesOrderStatus.PARTIALLY_RESERVED
-                              : SalesOrderStatus.AWAITING_STOCK,
-                        version: { increment: 1 },
-                    },
-                })
+                // Đơn đã giữ đủ hàng (kho đã có lệnh) hoặc đơn lô (luôn giữ đủ cả lô) mà tăng
+                // lượng không giữ đủ thì không duyệt: duyệt xong kho sẽ nhận một lệnh xuất
+                // không có hàng. Đơn vốn đang chờ hàng thì cứ đổi và tiếp tục chờ như trước.
+                const wasFullyHeld =
+                    order.kind === SalesOrderKind.LOT || FULLY_HELD_STATUSES.includes(order.status)
+                if (wasFullyHeld && !outcome.fullyReserved) {
+                    const shortages = outcome.lines
+                        .filter((row) => !new Prisma.Decimal(row.shortageQty).isZero())
+                        .map((row) => `${row.productName} tại ${row.warehouseName} thiếu ${row.shortageQty}`)
+                    throw new BadRequestException({
+                        code: 'SALES_ADJUSTMENT_STOCK_INSUFFICIENT',
+                        message: `Không đủ tồn để tăng số lượng: ${shortages.join('; ')}.`,
+                        details: outcome.lines,
+                    })
+                }
+                // Lệnh xuất đang chờ kho phải mang lượng mới; đơn lấy 1 lần trước thiếu hàng
+                // nay đủ thì tạo lệnh luôn. Đơn lô không có lệnh xuất cấp đơn (xuất theo phiếu rút).
+                if (order.kind !== SalesOrderKind.LOT) {
+                    await this.deliveries.syncOpenDeliveriesWithOrder(tx, adjustment.salesOrderId, actor, {
+                        createIfMissing: order.kind === SalesOrderKind.SINGLE && outcome.fullyReserved,
+                    })
+                }
+                // Trạng thái đơn suy ra từ phiếu kho/giữ hàng; gán cứng sẽ kéo đơn đang
+                // giao dở về RESERVED, còn đơn lô phải giữ nguyên CONFIRMED.
+                await this.orderStatus.recompute(tx, adjustment.salesOrderId)
             }
 
-            const now = new Date()
             await tx.salesOrderAdjustment.update({
                 where: { id: adjustment.id },
                 data: {
-                    status: SalesApprovalStatus.APPROVED,
                     requiresWarehouseCorrection,
                     requiresInvoiceCorrection,
-                    decidedById: actor.userId,
-                    decidedAt: now,
-                    decisionNote: dto.note?.trim() || null,
                     appliedAt:
                         requiresWarehouseCorrection || requiresInvoiceCorrection ? null : now,
                 },
@@ -332,10 +571,11 @@ export class SalesOrderAdjustmentsService {
                 actorId: actor.userId,
                 metadata: { requiresWarehouseCorrection, requiresInvoiceCorrection },
             })
-            const followUpSummary =
-                requiresWarehouseCorrection || requiresInvoiceCorrection
-                    ? 'Cần tiếp tục xử lý điều chỉnh kho hoặc hóa đơn.'
-                    : 'Điều chỉnh đã được áp dụng vào đơn bán.'
+            const followUpSummary = requiresWarehouseCorrection
+                ? 'Cần tiếp tục xử lý điều chỉnh kho.'
+                : requiresInvoiceCorrection
+                  ? 'Hệ thống đã dựng hóa đơn điều chỉnh nháp — kế toán kiểm tra và phát hành.'
+                  : 'Điều chỉnh đã được áp dụng vào đơn bán.'
             await this.notificationOutbox.emit(
                 {
                     eventType: SALES_NOTIFICATION_EVENTS.ADJUSTMENT_APPROVED,
@@ -356,12 +596,31 @@ export class SalesOrderAdjustmentsService {
                         recipientUserIds: adjustment.requestedById
                             ? [adjustment.requestedById]
                             : [],
+                        // Có hóa đơn điều chỉnh phải phát hành thì kế toán cũng cần biết.
+                        ...(requiresInvoiceCorrection && !requiresWarehouseCorrection
+                            ? { recipientPermissionCodes: [PERMISSIONS.sales.invoiceIssue] }
+                            : {}),
                         excludeUserIds: [actor.userId],
                     },
                 },
                 tx,
             )
+            return { requiresInvoiceCorrection, requiresWarehouseCorrection }
         })
+
+        // Đơn đã có hóa đơn: dựng sẵn hóa đơn điều chỉnh nháp cho kế toán. Chạy sau khi
+        // duyệt đã lưu, và lỗi ở đây không làm hỏng lần duyệt — nút "Lập HĐ điều chỉnh"
+        // trên phiếu vẫn còn để làm tay. Phần điều chỉnh kho (hàng đã xuất) thì hóa đơn chờ
+        // kho xác nhận xong mới dựng, theo số thực tế.
+        if (outcome.requiresInvoiceCorrection && !outcome.requiresWarehouseCorrection) {
+            try {
+                await this.invoices.createAdjustmentDrafts(id, actor)
+            } catch (error) {
+                this.logger.warn(
+                    `Chưa tự dựng được hóa đơn điều chỉnh cho phiếu ${id}: ${error instanceof Error ? error.message : String(error)}`,
+                )
+            }
+        }
         return this.detail(id)
     }
 

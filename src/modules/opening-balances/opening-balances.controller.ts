@@ -7,7 +7,7 @@ import { PERMISSIONS } from 'src/common/auth/permissions.constant'
 import { RequirePermissions } from 'src/common/auth/permissions.decorator'
 import { PermissionsGuard } from 'src/common/auth/permissions.guard'
 import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
-import { CreateOpeningBalanceBatchDto, ListOpeningBalanceBatchesDto, OpeningDebtLineDto, OpeningInventoryLineDto, ReplaceOpeningBalanceLinesDto, UpdateOpeningBalanceBatchDto } from './dto/opening-balance.dto'
+import { CreateOpeningBalanceBatchDto, ListOpeningBalanceBatchesDto, OpeningBankLineDto, OpeningDebtLineDto, OpeningInventoryLineDto, ReplaceOpeningBalanceLinesDto, UpdateOpeningBalanceBatchDto } from './dto/opening-balance.dto'
 import { OpeningBalancesService } from './opening-balances.service'
 
 function actorId(req: Request) {
@@ -120,6 +120,24 @@ export class OpeningBalancesController {
     @RequirePermissions(PERMISSIONS.system.openingBalancesManage)
     deleteDebtLine(@Param('id') id: string, @Param('lineId') lineId: string) {
         return this.service.deleteDebtLine(id, lineId)
+    }
+
+    @Post(':id/bank-lines')
+    @RequirePermissions(PERMISSIONS.system.openingBalancesManage)
+    createBankLine(@Param('id') id: string, @Body() dto: OpeningBankLineDto) {
+        return this.service.createBankLine(id, dto)
+    }
+
+    @Patch(':id/bank-lines/:lineId')
+    @RequirePermissions(PERMISSIONS.system.openingBalancesManage)
+    updateBankLine(@Param('id') id: string, @Param('lineId') lineId: string, @Body() dto: OpeningBankLineDto) {
+        return this.service.updateBankLine(id, lineId, dto)
+    }
+
+    @Delete(':id/bank-lines/:lineId')
+    @RequirePermissions(PERMISSIONS.system.openingBalancesManage)
+    deleteBankLine(@Param('id') id: string, @Param('lineId') lineId: string) {
+        return this.service.deleteBankLine(id, lineId)
     }
 
     @Post(':id/validate')

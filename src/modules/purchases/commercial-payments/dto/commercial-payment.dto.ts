@@ -33,6 +33,11 @@ export class PaymentRequestDecisionDto {
 }
 
 export class RecordCommercialPaymentDto {
+    /** Đợt trong kế hoạch thanh toán; bắt buộc khi đề nghị có kế hoạch. */
+    @IsOptional()
+    @IsUUID()
+    planLineId?: string
+
     @IsOptional()
     @IsIn(['OWN_BANK', 'DIRECT_DISBURSEMENT'])
     fundingSource?: 'OWN_BANK' | 'DIRECT_DISBURSEMENT'

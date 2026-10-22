@@ -7,9 +7,11 @@ import { AccountingInventoryService } from '../../inventory/accounting-inventory
 import { GoogleDriveModule } from 'src/infra/google-drive/google-drive.module'
 import { BackgroundJobsModule } from 'src/modules/background-jobs/background-jobs.module'
 import { JobArtifactsModule } from 'src/modules/job-artifacts/job-artifacts.module'
+import { SalesOrdersModule } from 'src/modules/sales/sales-orders.module'
 
 @Module({
-    imports: [GoogleDriveModule, BackgroundJobsModule, JobArtifactsModule],
+    // SalesOrdersModule: ghi sổ hóa đơn mở hàng chờ thì bù ngay cho đơn bán đang chờ bù.
+    imports: [GoogleDriveModule, BackgroundJobsModule, JobArtifactsModule, SalesOrdersModule],
     controllers: [SupplierInvoicesController],
     providers: [
         SupplierInvoicesService,

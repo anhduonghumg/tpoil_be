@@ -146,22 +146,59 @@ export class CommercialPaymentReconciliationService {
      * Chưa ai bấm "Ghi nhận đã chi" nhưng sao kê đã có tiền ra: lấy chính dòng sao kê làm căn cứ,
      * ghi nhận lần chi (trừ công nợ phải trả như bình thường) và ghép luôn — trong một giao dịch.
      */
-    async recordFromStatement(bankTransactionId: string, dto: { paymentRequestId: string; note?: string }, actorId?: string | null) {
+    async recordFromStatement(bankTransactionId: string, dto: { paymentRequestId: string; planLineId?: string; note?: string }, actorId?: string | null) {
         const preview = await this.prisma.bankTransaction.findUnique({ where: { id: bankTransactionId } })
         if (!preview) throw new NotFoundException('BANK_TRANSACTION_NOT_FOUND')
         const request = await this.prisma.purchaseTermPaymentRequest.findFirst({
             where: { id: dto.paymentRequestId, supplierInvoiceId: { not: null } },
-            include: { payments: { select: { amountVnd: true } } },
+            include: {
+                payments: { select: { amountVnd: true, planLineId: true } },
+                plan: { include: { lines: { orderBy: [{ sortOrder: 'asc' }, { plannedDate: 'asc' }] } } },
+            },
         })
         if (!request) throw new NotFoundException('COMMERCIAL_PAYMENT_REQUEST_NOT_FOUND')
-        if (request.status !== TermPaymentRequestStatus.BANK_VERIFIED && request.status !== TermPaymentRequestStatus.PARTIALLY_PAID) {
-            throw new BadRequestException({ code: 'COMMERCIAL_PAYMENT_REQUEST_NOT_READY_TO_PAY', message: 'Đề nghị chưa qua bước kiểm tra nên chưa ghi nhận chi được.' })
+        const payableStatuses: TermPaymentRequestStatus[] = [
+            TermPaymentRequestStatus.APPROVED,
+            TermPaymentRequestStatus.BANK_VERIFIED,
+            TermPaymentRequestStatus.PARTIALLY_PAID,
+        ]
+        if (!payableStatuses.includes(request.status)) {
+            throw new BadRequestException({ code: 'COMMERCIAL_PAYMENT_REQUEST_NOT_READY_TO_PAY', message: 'Đề nghị chưa được duyệt nên chưa ghi nhận chi được.' })
         }
         const requestRemaining = new Prisma.Decimal(request.amountVnd).minus(
             request.payments.reduce((sum, row) => sum.plus(row.amountVnd), new Prisma.Decimal(0)),
         )
         const txnRemaining = new Prisma.Decimal(preview.amount).minus(await this.matchedAmountOf(this.prisma, bankTransactionId))
-        const amount = Prisma.Decimal.min(requestRemaining, txnRemaining)
+
+        // Đề nghị có kế hoạch: dòng sao kê phải ứng với một đợt chi từ đúng tài khoản này. Không chỉ
+        // định đợt thì lấy đợt còn dở khớp số tiền, không có thì lấy đợt còn dở sớm nhất.
+        let planLineId: string | undefined
+        let ceiling = requestRemaining
+        if (request.plan) {
+            const openLines = request.plan.lines
+                .filter((line) => line.bankAccountId === preview.bankAccountId)
+                .map((line) => ({
+                    id: line.id,
+                    remaining: new Prisma.Decimal(line.amountVnd).minus(
+                        request.payments
+                            .filter((row) => row.planLineId === line.id)
+                            .reduce((sum, row) => sum.plus(row.amountVnd), new Prisma.Decimal(0)),
+                    ),
+                }))
+                .filter((line) => line.remaining.greaterThan(0))
+            const line = dto.planLineId
+                ? openLines.find((item) => item.id === dto.planLineId)
+                : (openLines.find((item) => item.remaining.equals(txnRemaining)) ?? openLines[0])
+            if (!line) {
+                throw new BadRequestException({
+                    code: 'PAYMENT_PLAN_LINE_NOT_MATCHED',
+                    message: 'Kế hoạch thanh toán không có đợt nào còn dở chi từ tài khoản của dòng sao kê này.',
+                })
+            }
+            planLineId = line.id
+            ceiling = Prisma.Decimal.min(requestRemaining, line.remaining)
+        }
+        const amount = Prisma.Decimal.min(ceiling, txnRemaining)
         if (!amount.greaterThan(0)) {
             throw new BadRequestException({ code: 'NOTHING_TO_RECORD', message: 'Đề nghị đã trả đủ hoặc dòng sao kê đã ghép đủ.' })
         }
@@ -171,6 +208,7 @@ export class CommercialPaymentReconciliationService {
         return this.commercialPayments.recordPayment(
             dto.paymentRequestId,
             {
+                planLineId,
                 fundingSource: 'OWN_BANK',
                 sourceBankAccountId: preview.bankAccountId,
                 amountVnd: Number(amount),

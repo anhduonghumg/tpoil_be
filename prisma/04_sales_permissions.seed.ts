@@ -27,6 +27,7 @@ const permissions = [
     ['sales.quickentry.use', 'Dùng nhập nhanh đơn hàng'],
     ['sales.alias.manage', 'Quản lý danh mục cách viết tắt (alias)'],
     ['sales.invoice.credit_override', 'Cho phep ke toan xac nhan phat hanh khi vuot han muc cong no'],
+    ['sales.oversell', 'Cho phép bán vượt (lấy hàng đơn lô khách chưa rút, bù sau)'],
 ] as const
 
 export async function seedSalesPermissions(db: PrismaClient) {
@@ -57,6 +58,23 @@ export async function seedSalesPermissions(db: PrismaClient) {
                 roleId: systemAdmin.id,
                 permissionId: permission.id,
             })),
+            skipDuplicates: true,
+        })
+    }
+
+    // Bán vượt mặc định giao cho quản lý kho (vai trò có quyền quản lý kho vận hành); gán thêm
+    // cho vai trò khác thì người đó dùng được.
+    const [warehouseManage, oversell] = await Promise.all([
+        db.permission.findUnique({ where: { code: 'operations.warehouse.manage' }, select: { id: true } }),
+        db.permission.findUnique({ where: { code: 'sales.oversell' }, select: { id: true } }),
+    ])
+    if (warehouseManage && oversell) {
+        const warehouseRoles = await db.rolePermission.findMany({
+            where: { permissionId: warehouseManage.id },
+            select: { roleId: true },
+        })
+        await db.rolePermission.createMany({
+            data: warehouseRoles.map((row) => ({ roleId: row.roleId, permissionId: oversell.id })),
             skipDuplicates: true,
         })
     }

@@ -15,6 +15,7 @@ import {
     ListGoodsReceiptsQueryDto,
 } from './dto/create-goods-receipt.dto'
 import { GoodsReceiptPostingService } from 'src/modules/inventory/goods-receipt-posting.service'
+import { SalesWarehouseScopeService, type ScopedActor } from 'src/modules/sales/sales-warehouse-scope.service'
 import { NotificationOutboxService } from 'src/modules/notifications/notification-outbox.service'
 import { PURCHASE_NOTIFICATION_EVENTS } from 'src/modules/notifications/notification-events'
 import { SalesOrderWorkflowService } from 'src/modules/sales/sales-order-workflow.service'
@@ -27,6 +28,7 @@ type StockCardSource = {
         | 'WAREHOUSE_TRANSFER'
         | 'STOCK_ADJUSTMENT'
         | 'OWNERSHIP_TRANSFER'
+        | 'SALES_RETURN'
     /** Id để mở màn chi tiết. Với chuyển kho là id LỆNH chuyển, không phải phiếu đi/đến. */
     id: string
     no: string
@@ -43,6 +45,7 @@ function sourceDocumentOf(posting: {
     movementArrival?: { id: string; arrivalNo: string; movementId: string } | null
     stockAdjustment?: { id: string; adjustmentNo: string } | null
     ownershipTransfer?: { id: string; transferNo: string } | null
+    salesReturn?: { id: string; returnNo: string } | null
 }): StockCardSource | null {
     if (posting.goodsReceipt) {
         return {
@@ -79,6 +82,13 @@ function sourceDocumentOf(posting: {
             no: posting.stockAdjustment.adjustmentNo,
         }
     }
+    if (posting.salesReturn) {
+        return {
+            type: 'SALES_RETURN',
+            id: posting.salesReturn.id,
+            no: posting.salesReturn.returnNo,
+        }
+    }
     if (posting.ownershipTransfer) {
         return {
             type: 'OWNERSHIP_TRANSFER',
@@ -96,6 +106,7 @@ export class GoodsReceiptsService {
         private readonly receiptPosting: GoodsReceiptPostingService,
         private readonly notificationOutbox: NotificationOutboxService,
         private readonly salesOrderWorkflow: SalesOrderWorkflowService,
+        private readonly scope: SalesWarehouseScopeService,
     ) {}
 
     private toDateOrThrow(value: string, code: string) {
@@ -228,8 +239,12 @@ export class GoodsReceiptsService {
     }
 
     async stockCard(q: GoodsReceiptStockCardQueryDto) {
-        const dateFrom = q.dateFrom ? new Date(q.dateFrom) : null
-        const dateTo = q.dateTo ? new Date(`${q.dateTo}T23:59:59.999Z`) : null
+        // Kỳ lọc là NGÀY NGHIỆP VỤ Việt Nam (UTC+7), cùng mốc với đối chiếu kho hằng ngày. Lọc
+        // theo ngày UTC sẽ bỏ 7 giờ đầu của ngày bắt đầu và lấy thêm 7 giờ của ngày sau kỳ.
+        const dateFrom = q.dateFrom ? new Date(`${q.dateFrom.slice(0, 10)}T00:00:00+07:00`) : null
+        const dateToExclusive = q.dateTo
+            ? new Date(new Date(`${q.dateTo.slice(0, 10)}T00:00:00+07:00`).getTime() + 86400_000)
+            : null
         const dimensions: Prisma.InventoryLedgerEntryWhereInput = {
             warehouseId: q.warehouseId,
             productId: q.productId,
@@ -253,14 +268,21 @@ export class GoodsReceiptsService {
                   _sum: { actualQtyDelta: true, v15QtyDelta: true },
               })
             : null
-        const entries = await this.prisma.inventoryLedgerEntry.findMany({
-            where: {
-                ...dimensions,
-                effectiveAt: {
-                    gte: dateFrom ?? undefined,
-                    lte: dateTo ?? undefined,
-                },
+        const periodWhere: Prisma.InventoryLedgerEntryWhereInput = {
+            ...dimensions,
+            effectiveAt: {
+                gte: dateFrom ?? undefined,
+                lt: dateToExclusive ?? undefined,
             },
+        }
+        // Tồn cuối kỳ tính từ TOÀN BỘ phát sinh trong kỳ, không phụ thuộc số dòng tải về: thẻ
+        // kho chỉ hiện tối đa 1.000 dòng, cộng dồn tới dòng cuối được tải chưa phải cuối kỳ.
+        const periodTotal = await this.prisma.inventoryLedgerEntry.aggregate({
+            where: periodWhere,
+            _sum: { actualQtyDelta: true, v15QtyDelta: true },
+        })
+        const entries = await this.prisma.inventoryLedgerEntry.findMany({
+            where: periodWhere,
             orderBy: [{ effectiveAt: 'asc' }, { id: 'asc' }],
             take: 1000,
             include: {
@@ -278,6 +300,7 @@ export class GoodsReceiptsService {
                         movementArrival: { select: { id: true, arrivalNo: true, movementId: true } },
                         stockAdjustment: { select: { id: true, adjustmentNo: true } },
                         ownershipTransfer: { select: { id: true, transferNo: true } },
+                        salesReturn: { select: { id: true, returnNo: true } },
                     },
                 },
             },
@@ -297,11 +320,13 @@ export class GoodsReceiptsService {
                 runningV15Qty,
             }
         })
+        const openingActualQty = new Prisma.Decimal(opening?._sum.actualQtyDelta ?? 0)
+        const openingV15Qty = new Prisma.Decimal(opening?._sum.v15QtyDelta ?? 0)
         return {
-            openingActualQty: opening?._sum.actualQtyDelta ?? new Prisma.Decimal(0),
-            openingV15Qty: opening?._sum.v15QtyDelta ?? new Prisma.Decimal(0),
-            endingActualQty: runningActualQty,
-            endingV15Qty: runningV15Qty,
+            openingActualQty,
+            openingV15Qty,
+            endingActualQty: openingActualQty.plus(periodTotal._sum.actualQtyDelta ?? 0),
+            endingV15Qty: openingV15Qty.plus(periodTotal._sum.v15QtyDelta ?? 0),
             items,
             truncated: entries.length === 1000,
         }
@@ -420,7 +445,9 @@ export class GoodsReceiptsService {
     }
 
     /** Warehouse accepts the goods: this is the step that actually moves stock. */
-    async confirm(id: string, actorId?: string | null) {
+    async confirm(id: string, actorId?: string | null, actor?: ScopedActor) {
+        /** Đơn bán đang chờ bù được bù ngay bằng hàng vừa nhập (nếu hàng đã tự do). */
+        let holdBackfills: Array<{ salesOrderId: string; orderNo: string; qty: string }> = []
         const result = await this.prisma.$transaction(async (tx) => {
             const receipt = await tx.goodsReceipt.findFirst({
                 where: { id, status: GoodsReceiptStatus.DRAFT },
@@ -442,6 +469,8 @@ export class GoodsReceiptsService {
                 },
             })
             if (!receipt) throw new BadRequestException('GOODS_RECEIPT_NOT_DRAFT')
+            // Người chỉ phụ trách một số kho không được xác nhận nhập cho kho khác.
+            if (actor) this.scope.assertCanAct(actor, receipt.warehouseId)
             const line = receipt.lines[0]
             if (!line) throw new BadRequestException('GOODS_RECEIPT_LINE_REQUIRED')
             const isApprovedDayTradeReceipt = Boolean(
@@ -493,6 +522,14 @@ export class GoodsReceiptsService {
                 )
             }
 
+            // Hàng vừa về có thể bù ngay cho đơn bán đang chờ bù (hàng giữ của nó đã được phân
+            // bổ lại cho đơn khác) — trước khi bất kỳ đơn mới nào kịp giữ lô này. Hàng còn chờ
+            // hóa đơn NCC thì chưa tự do; phần đó được bù khi hóa đơn được ghi sổ.
+            holdBackfills = await this.salesOrderWorkflow.backfillHoldReallocations(tx, {
+                productIds: [line.productId],
+                actor: { userId: actorId ?? null },
+            })
+
             await this.notificationOutbox.emit(
                 {
                     eventType: PURCHASE_NOTIFICATION_EVENTS.RECEIPT_CONFIRMED,
@@ -523,11 +560,11 @@ export class GoodsReceiptsService {
             })
         })
 
-        return { receipt: this.mapReceipt(result) }
+        return { receipt: this.mapReceipt(result), holdBackfills }
     }
 
     /** Warehouse rejects, or purchasing withdraws, a request that has not been posted. */
-    async voidRequest(id: string, actorId?: string | null) {
+    async voidRequest(id: string, actorId?: string | null, actor?: ScopedActor) {
         const result = await this.prisma.$transaction(async (tx) => {
             const receipt = await tx.goodsReceipt.findFirst({
                 where: { id, status: GoodsReceiptStatus.DRAFT },
@@ -536,6 +573,7 @@ export class GoodsReceiptsService {
                 },
             })
             if (!receipt) throw new BadRequestException('GOODS_RECEIPT_NOT_DRAFT')
+            if (actor) this.scope.assertCanAct(actor, receipt.warehouseId)
 
             await tx.goodsReceipt.update({
                 where: { id: receipt.id },

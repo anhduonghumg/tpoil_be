@@ -188,4 +188,98 @@ describe('InventoryCoreService', () => {
         ).rejects.toBeInstanceOf(ConflictException)
         expect(tx.inventoryReservationEvent.create).not.toHaveBeenCalled()
     })
+
+    it('tính lượng giữ/chờ/khóa của lô riêng theo từng kho và chủ hàng', async () => {
+        // Cùng lô L nằm ở kho A và kho B (sau chuyển kho); chỉ kho B đang giữ 30 và chờ 10.
+        const reservedGroupBy = jest.fn().mockResolvedValue([
+            { inventoryLotId: 'L', warehouseId: 'B', ownerPartyId: 'O', _sum: { activeActualQty: decimal(30) } },
+        ])
+        const tx = {
+            inventoryReservationLine: { groupBy: reservedGroupBy },
+            inventoryPendingRelease: {
+                groupBy: jest.fn().mockResolvedValue([
+                    { inventoryLotId: 'L', warehouseId: 'B', ownerPartyId: 'O', _sum: { activeActualQty: decimal(10) } },
+                ]),
+            },
+            inventoryBlock: { groupBy: jest.fn().mockResolvedValue([]) },
+        } as unknown as Prisma.TransactionClient
+
+        const restrictions = await service.lotRestrictions(tx, ['L', 'L'])
+
+        expect(reservedGroupBy).toHaveBeenCalledWith(
+            expect.objectContaining({ by: ['inventoryLotId', 'warehouseId', 'ownerPartyId'] }),
+        )
+        const atA = restrictions({ warehouseId: 'A', ownerPartyId: 'O', inventoryLotId: 'L' })
+        const atB = restrictions({ warehouseId: 'B', ownerPartyId: 'O', inventoryLotId: 'L' })
+        expect(atA.unavailable.toNumber()).toBe(0)
+        expect(atB.reserved.toNumber()).toBe(30)
+        expect(atB.pending.toNumber()).toBe(10)
+        expect(atB.unavailable.toNumber()).toBe(40)
+    })
+
+    describe('nhả toàn bộ lượng giữ của một phiếu', () => {
+        const makeTx = () => {
+            const reservation = { id: 'hold', status: ReservationStatus.ACTIVE as ReservationStatus }
+            const line = {
+                id: 'source',
+                reservationId: reservation.id,
+                warehouseId: 'A',
+                productId: 'P',
+                ownerPartyId: 'O',
+                activeActualQty: decimal(100),
+                releasedActualQty: decimal(0),
+                activeV15Qty: null,
+                releasedV15Qty: null,
+            }
+            const closeReservation = jest
+                .fn()
+                .mockImplementation(({ data }) => Promise.resolve(Object.assign(reservation, data)))
+            const tx = {
+                $executeRaw: jest.fn(),
+                $queryRaw: jest.fn().mockResolvedValue([{ id: line.id }]),
+                inventoryReservationEvent: {
+                    findUnique: jest.fn().mockResolvedValue(null),
+                    create: jest.fn().mockImplementation(({ data }) => Promise.resolve(data)),
+                },
+                inventoryReservationLine: {
+                    findUniqueOrThrow: jest.fn().mockResolvedValue(line),
+                    update: jest.fn().mockImplementation(({ data }) => Promise.resolve(Object.assign(line, data))),
+                    count: jest.fn().mockImplementation(() => Promise.resolve(line.activeActualQty.gt(0) ? 1 : 0)),
+                },
+                inventoryReservation: { updateMany: closeReservation },
+                inventoryAvailabilityBalance: {
+                    findUniqueOrThrow: jest.fn().mockResolvedValue({
+                        id: 'balance',
+                        onHandActualQty: decimal(100),
+                        reservedActualQty: decimal(100),
+                        pendingActualQty: decimal(0),
+                        blockedActualQty: decimal(0),
+                    }),
+                    update: jest.fn(),
+                },
+            } as unknown as Prisma.TransactionClient
+            return { tx, reservation, closeReservation }
+        }
+        const release = (tx: Prisma.TransactionClient, keepReservationOpen?: boolean) =>
+            service.releaseReservationLine(tx, {
+                reservationLineId: 'source',
+                actualQty: 100,
+                idempotencyKey: 'transfer-release',
+                occurredAt: new Date('2026-10-13T00:00:00Z'),
+                keepReservationOpen,
+            })
+
+        it('mặc định đóng phiếu giữ khi không còn dòng nào đang giữ', async () => {
+            const { tx, reservation } = makeTx()
+            await release(tx)
+            expect(reservation.status).toBe(ReservationStatus.CONSUMED)
+        })
+
+        it('chuyển kho gắn đơn bán giữ phiếu còn hiệu lực để giữ lại ở kho đến', async () => {
+            const { tx, reservation, closeReservation } = makeTx()
+            await release(tx, true)
+            expect(reservation.status).toBe(ReservationStatus.ACTIVE)
+            expect(closeReservation).not.toHaveBeenCalled()
+        })
+    })
 })

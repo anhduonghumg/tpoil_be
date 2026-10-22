@@ -28,13 +28,13 @@ export class SalesReconciliationController {
     @Get('order/:salesOrderId')
     @RequirePermissions(PERMISSIONS.sales.view, PERMISSIONS.sales.reconcile)
     detailForOrder(@Param('salesOrderId') salesOrderId: string) {
-        return this.service.detail({ salesOrderId })
+        return this.service.findDetail({ salesOrderId })
     }
 
     @Get('withdrawal/:withdrawalRequestId')
     @RequirePermissions(PERMISSIONS.sales.view, PERMISSIONS.sales.reconcile)
     detailForWithdrawal(@Param('withdrawalRequestId') withdrawalRequestId: string) {
-        return this.service.detail({ withdrawalRequestId })
+        return this.service.findDetail({ withdrawalRequestId })
     }
 
     @Post('lines/:lineId')

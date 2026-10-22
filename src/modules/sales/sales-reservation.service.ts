@@ -4,6 +4,8 @@ import {
     PurchaseOrderStatus,
     ReservationStatus,
     RestrictionEventType,
+    SalesDeliveryStatus,
+    SalesHoldReallocationStatus,
     SalesOrderKind,
     SalesOrderStatus,
     SalesOrderSupplySource,
@@ -43,6 +45,17 @@ export type ReserveOutcome = {
     lines: ReserveLineOutcome[]
 }
 
+/** Đủ để đọc bảng phân bổ lại, dùng được cả trong lẫn ngoài transaction. */
+type PrismaLike = Pick<Prisma.TransactionClient, 'salesHoldReallocation'>
+
+type FreshHoldLine = {
+    reservationLineId: string
+    warehouseId: string
+    ownerPartyId: string
+    inventoryLotId: string
+    qty: Prisma.Decimal
+}
+
 export type SupplierChoiceOption = {
     supplierPartyId: string
     supplierCode: string
@@ -58,6 +71,12 @@ export type SupplierChoicePreview = {
     shortageQty: string
 }
 
+/** Phiếu phân bổ lại đã lấy hàng mà đơn bị lấy còn chờ bù. */
+export const OPEN_HOLD_REALLOCATION_STATUSES: SalesHoldReallocationStatus[] = [
+    SalesHoldReallocationStatus.PENDING_BACKFILL,
+    SalesHoldReallocationStatus.PARTIALLY_BACKFILLED,
+]
+
 @Injectable()
 export class SalesReservationService {
     constructor(
@@ -65,7 +84,7 @@ export class SalesReservationService {
         private readonly events: SalesWorkflowEventsService,
     ) {}
 
-    private async nextReservationNo(tx: Prisma.TransactionClient, orderDate: Date) {
+    async nextReservationNo(tx: Prisma.TransactionClient, orderDate: Date) {
         const year = String(orderDate.getUTCFullYear()).slice(-2)
         const month = String(orderDate.getUTCMonth() + 1).padStart(2, '0')
         const period = `${year}${month}`
@@ -143,52 +162,17 @@ export class SalesReservationService {
             }
         }
 
-        const lotIds = stock.map((row) => row.inventoryLotId)
-        const [reserved, pending, blocked] = await Promise.all([
-            tx.inventoryReservationLine.groupBy({
-                by: ['inventoryLotId'],
-                where: { inventoryLotId: { in: lotIds }, activeActualQty: { gt: 0 } },
-                _sum: { activeActualQty: true },
-            }),
-            tx.inventoryPendingRelease.groupBy({
-                by: ['inventoryLotId'],
-                where: {
-                    inventoryLotId: { in: lotIds },
-                    status: { in: ['ACTIVE', 'PARTIALLY_RELEASED'] },
-                    activeActualQty: { gt: 0 },
-                },
-                _sum: { activeActualQty: true },
-            }),
-            tx.inventoryBlock.groupBy({
-                by: ['inventoryLotId'],
-                where: {
-                    inventoryLotId: { in: lotIds },
-                    status: { in: ['ACTIVE', 'PARTIALLY_RELEASED'] },
-                    activeActualQty: { gt: 0 },
-                },
-                _sum: { activeActualQty: true },
-            }),
-        ])
-        const reservedByLot = new Map<string, Prisma.Decimal>()
-        const pendingByLot = new Map<string, Prisma.Decimal>()
-        const blockedByLot = new Map<string, Prisma.Decimal>()
-        for (const row of reserved) {
-            if (row.inventoryLotId) reservedByLot.set(row.inventoryLotId, new Prisma.Decimal(row._sum.activeActualQty ?? 0))
-        }
-        for (const row of pending) {
-            if (row.inventoryLotId) pendingByLot.set(row.inventoryLotId, new Prisma.Decimal(row._sum.activeActualQty ?? 0))
-        }
-        for (const row of blocked) {
-            if (row.inventoryLotId) blockedByLot.set(row.inventoryLotId, new Prisma.Decimal(row._sum.activeActualQty ?? 0))
-        }
+        // Lượng giữ/chờ/khóa tính đúng theo kho và chủ hàng của từng dòng tồn: cùng một lô
+        // nằm ở kho khác thì lượng giữ ở kho đó không được trừ vào đây.
+        const restrictions = await this.inventory.lotRestrictions(
+            tx,
+            stock.map((row) => row.inventoryLotId),
+        )
 
         return stock.map((row) => ({
             ...row,
             availableQty: Prisma.Decimal.max(
-                new Prisma.Decimal(row.actualQty)
-                    .minus(reservedByLot.get(row.inventoryLotId) ?? 0)
-                    .minus(pendingByLot.get(row.inventoryLotId) ?? 0)
-                    .minus(blockedByLot.get(row.inventoryLotId) ?? 0),
+                new Prisma.Decimal(row.actualQty).minus(restrictions(row).unavailable),
                 0,
             ),
         }))
@@ -277,6 +261,66 @@ export class SalesReservationService {
     }
 
     /** Giữ chi tiết theo lô cho một dòng rút sau khi lượng giữ của đơn lô đã được nhả. */
+    /**
+     * Giữ đúng phần TĂNG của một dòng đã xuất, tại kho đã xuất, cho lệnh xuất bổ sung. Một
+     * phiếu giữ riêng (không gắn phiếu rút) để ghi nhận xuất bổ sung tiêu đúng phần này.
+     */
+    async reserveForSupplementary(
+        tx: Prisma.TransactionClient,
+        args: {
+            salesOrderId: string
+            salesOrderLineId: string
+            warehouseId: string
+            ownerPartyId: string
+            qty: Prisma.Decimal
+            v15Qty: Prisma.Decimal | null
+            idempotencyPrefix: string
+            actor: SalesActor
+        },
+    ) {
+        const order = await tx.salesOrder.findUniqueOrThrow({
+            where: { id: args.salesOrderId },
+            select: {
+                orderNo: true,
+                orderDate: true,
+                legalEntityId: true,
+                customerPartyId: true,
+                lines: {
+                    where: { id: args.salesOrderLineId },
+                    select: { productId: true, supplySource: true, preferredSupplierPartyId: true },
+                },
+            },
+        })
+        const line = order.lines[0]
+        const reservation = await tx.inventoryReservation.create({
+            data: {
+                reservationNo: await this.nextReservationNo(tx, order.orderDate),
+                legalEntityId: order.legalEntityId,
+                customerPartyId: order.customerPartyId,
+                salesOrderId: args.salesOrderId,
+                expiresAt: null,
+                note: `Giữ hàng cho xuất bổ sung đơn ${order.orderNo}`,
+            },
+            select: { id: true },
+        })
+        const result = await this.reserveWithdrawalLine(tx, {
+            reservationId: reservation.id,
+            startLineNo: 0,
+            warehouseId: args.warehouseId,
+            productId: line.productId,
+            ownerPartyId: args.ownerPartyId,
+            salesOrderLineId: args.salesOrderLineId,
+            withdrawalRequestLineId: null,
+            requestedQty: args.qty,
+            requestedV15Qty: args.v15Qty,
+            supplySource: line.supplySource,
+            supplierPartyId: line.preferredSupplierPartyId,
+            actorId: args.actor.userId,
+            idempotencyPrefix: args.idempotencyPrefix,
+        })
+        return { reservationId: reservation.id, shortageQty: result.shortageQty }
+    }
+
     async reserveWithdrawalLine(
         tx: Prisma.TransactionClient,
         args: {
@@ -286,7 +330,7 @@ export class SalesReservationService {
             productId: string
             ownerPartyId: string
             salesOrderLineId: string
-            withdrawalRequestLineId: string
+            withdrawalRequestLineId: string | null
             requestedQty: Prisma.Decimal.Value
             requestedV15Qty?: Prisma.Decimal.Value | null
             supplySource: SalesOrderSupplySource
@@ -394,15 +438,20 @@ export class SalesReservationService {
                             },
                             select: { purchaseOrderLineId: true },
                         },
+                        lotPosition: { select: { totalQty: true, issuedQty: true, adjustedQty: true } },
                     },
                 },
             },
         })
 
+        // Mọi phiếu giữ còn lượng hiệu lực đều tính là "đã giữ" — kể cả phiếu đã nhả một
+        // phần, và cả phiếu của các lần rút (chúng cũng mang salesOrderId của đơn lô).
         const openReservations = await tx.inventoryReservation.findMany({
             where: {
                 salesOrderId: orderId,
-                status: { in: [ReservationStatus.DRAFT, ReservationStatus.ACTIVE] },
+                status: {
+                    in: [ReservationStatus.DRAFT, ReservationStatus.ACTIVE, ReservationStatus.PARTIALLY_RELEASED],
+                },
             },
             include: {
                 lines: {
@@ -484,16 +533,64 @@ export class SalesReservationService {
             }
         }
 
-        let reservationId = openReservations[0]?.id ?? null
+        let reservationId =
+            (openReservations.find((row) => row.status !== ReservationStatus.PARTIALLY_RELEASED) ??
+                openReservations[0])?.id ?? null
+
+        // Lượng đã xuất thật theo dòng (lệnh xuất cấp đơn đã ghi nhận, trừ phần khách trả lại).
+        const postedByLine = new Map<string, Prisma.Decimal>()
+        if (order.kind !== SalesOrderKind.LOT) {
+            const postedLines = await tx.salesDeliveryLine.findMany({
+                where: {
+                    salesOrderLineId: { in: order.lines.map((line) => line.id) },
+                    delivery: { status: SalesDeliveryStatus.POSTED, withdrawalRequestId: null },
+                },
+                select: {
+                    salesOrderLineId: true,
+                    actualQty: true,
+                    returnLines: {
+                        where: { salesReturn: { status: 'POSTED' } },
+                        select: { actualQty: true },
+                    },
+                },
+            })
+            for (const line of postedLines) {
+                const net = new Prisma.Decimal(line.actualQty ?? 0).minus(
+                    line.returnLines.reduce((sum, row) => sum.plus(row.actualQty ?? 0), new Prisma.Decimal(0)),
+                )
+                postedByLine.set(
+                    line.salesOrderLineId,
+                    (postedByLine.get(line.salesOrderLineId) ?? new Prisma.Decimal(0)).plus(net),
+                )
+            }
+        }
         let freshReservationId: string | null = null
         let freshLineNo = 0
         const outcomes: ReserveLineOutcome[] = []
+        // Dòng giữ mới tạo trong lượt này, để ghi nhận là hàng bù nếu dòng đơn đang chờ bù.
+        const freshLinesByOrderLine = new Map<string, FreshHoldLine[]>()
 
         for (const orderLine of order.lines) {
             if (!orderLine.issueWarehouse && !orderLine.receivingWarehouseArea) continue
             const orderedQty = new Prisma.Decimal(orderLine.orderedActualQty)
+            // Đơn lô chỉ còn phải giữ phần khách CHƯA rút và chưa bị điều chỉnh giảm. Lấy
+            // nguyên lượng đặt làm đích thì mỗi lần giữ lại (hủy phiếu rút, "Giữ hàng lại",
+            // duyệt điều chỉnh) sẽ giữ thêm đúng phần đã rút — tồn bị khóa ảo.
+            const position = order.kind === SalesOrderKind.LOT ? orderLine.lotPosition : null
+            // Dòng đơn lấy 1 lần đã xuất xong thì không giữ gì thêm theo lượng đặt: phần tăng
+            // sau khi xuất có hàng giữ riêng cho lệnh xuất bổ sung (reserveForSupplementary).
+            // Đơn đối ứng xuất được nhiều lần nên chỉ còn giữ phần chưa xuất.
+            const postedQty = postedByLine.get(orderLine.id) ?? new Prisma.Decimal(0)
+            const targetQty = position
+                ? Prisma.Decimal.max(
+                      new Prisma.Decimal(position.totalQty).minus(position.issuedQty).minus(position.adjustedQty),
+                      0,
+                  )
+                : order.kind === SalesOrderKind.SINGLE && orderLine.effectiveDeliveryLineId
+                  ? new Prisma.Decimal(0)
+                  : Prisma.Decimal.max(orderedQty.minus(postedQty), 0)
             let reservedNow = alreadyHeld.get(orderLine.id) ?? new Prisma.Decimal(0)
-            let missing = Prisma.Decimal.max(orderedQty.minus(reservedNow), 0)
+            let missing = Prisma.Decimal.max(targetQty.minus(reservedNow), 0)
             const allocations = [...(existingAllocations.get(orderLine.id) ?? [])]
 
             if (missing.greaterThan(0)) {
@@ -555,6 +652,15 @@ export class SalesReservationService {
                         actorId: actor.userId,
                         reason: `Giữ FIFO lô ${candidate.lot.lotNo} cho đơn bán ${order.orderNo}`,
                     })
+                    const freshLines = freshLinesByOrderLine.get(orderLine.id) ?? []
+                    freshLines.push({
+                        reservationLineId: reservationLine.id,
+                        warehouseId: candidate.warehouseId,
+                        ownerPartyId: candidate.ownerPartyId,
+                        inventoryLotId: candidate.inventoryLotId,
+                        qty: takeQty,
+                    })
+                    freshLinesByOrderLine.set(orderLine.id, freshLines)
                     allocations.push({
                         inventoryLotId: candidate.inventoryLotId,
                         lotNo: candidate.lot.lotNo,
@@ -580,15 +686,25 @@ export class SalesReservationService {
                     orderLine.issueWarehouse?.id ?? orderLine.receivingWarehouseArea!.id,
                 warehouseName:
                     orderLine.issueWarehouse?.name ?? orderLine.receivingWarehouseArea!.name,
-                requestedQty: orderedQty.toString(),
+                requestedQty: targetQty.toString(),
                 reservedQty: reservedNow.toString(),
-                shortageQty: Prisma.Decimal.max(orderedQty.minus(reservedNow), 0).toString(),
+                shortageQty: Prisma.Decimal.max(targetQty.minus(reservedNow), 0).toString(),
                 allocations,
             })
         }
 
         const fullyReserved =
             outcomes.length > 0 && outcomes.every((row) => new Prisma.Decimal(row.shortageQty).isZero())
+
+        await this.settleHoldReallocations(tx, {
+            orderId,
+            lines: outcomes.map((row) => ({
+                salesOrderLineId: row.salesOrderLineId,
+                shortageQty: new Prisma.Decimal(row.shortageQty),
+                freshLines: freshLinesByOrderLine.get(row.salesOrderLineId) ?? [],
+            })),
+            actor,
+        })
 
         await this.events.record(tx, {
             entityType: 'SALES_ORDER',
@@ -720,43 +836,8 @@ export class SalesReservationService {
             })
         }
 
-        const [reserved, pending, blocked] = await Promise.all([
-            tx.inventoryReservationLine.groupBy({
-                by: ['inventoryLotId'],
-                where: { inventoryLotId: { in: selectedLotIds }, activeActualQty: { gt: 0 } },
-                _sum: { activeActualQty: true },
-            }),
-            tx.inventoryPendingRelease.groupBy({
-                by: ['inventoryLotId'],
-                where: {
-                    inventoryLotId: { in: selectedLotIds },
-                    status: { in: ['ACTIVE', 'PARTIALLY_RELEASED'] },
-                    activeActualQty: { gt: 0 },
-                },
-                _sum: { activeActualQty: true },
-            }),
-            tx.inventoryBlock.groupBy({
-                by: ['inventoryLotId'],
-                where: {
-                    inventoryLotId: { in: selectedLotIds },
-                    status: { in: ['ACTIVE', 'PARTIALLY_RELEASED'] },
-                    activeActualQty: { gt: 0 },
-                },
-                _sum: { activeActualQty: true },
-            }),
-        ])
-        const quantityMap = (
-            rows: Array<{ inventoryLotId: string | null; _sum: { activeActualQty: Prisma.Decimal | null } }>,
-        ) => {
-            const result = new Map<string, Prisma.Decimal>()
-            for (const row of rows) {
-                if (row.inventoryLotId) result.set(row.inventoryLotId, new Prisma.Decimal(row._sum.activeActualQty ?? 0))
-            }
-            return result
-        }
-        const reservedByLot = quantityMap(reserved)
-        const pendingByLot = quantityMap(pending)
-        const blockedByLot = quantityMap(blocked)
+        // Đọc SAU khi đã nhả lượng giữ cũ ở trên, và tính theo đúng kho/chủ hàng của dòng tồn.
+        const restrictions = await this.inventory.lotRestrictions(tx, selectedLotIds)
         const requestedByLot = new Map<string, Prisma.Decimal>()
 
         for (const deliveryLine of delivery.lines) {
@@ -797,10 +878,9 @@ export class SalesReservationService {
 
         for (const [lotId, requestedQty] of requestedByLot) {
             const stockRow = stockByLot.get(lotId)!
-            const availableQty = new Prisma.Decimal(stockRow.actualQty)
-                .minus(reservedByLot.get(lotId) ?? 0)
-                .minus(pendingByLot.get(lotId) ?? 0)
-                .minus(blockedByLot.get(lotId) ?? 0)
+            const availableQty = new Prisma.Decimal(stockRow.actualQty).minus(
+                restrictions(stockRow).unavailable,
+            )
             if (requestedQty.greaterThan(availableQty)) {
                 throw new ConflictException({
                     code: 'INSUFFICIENT_SELECTED_SUPPLIER_STOCK',
@@ -893,7 +973,305 @@ export class SalesReservationService {
                 data: { status: ReservationStatus.RELEASED, version: { increment: 1 } },
             })
         }
+        await this.closeHoldReallocationsOnRelease(tx, orderId)
         return reservations.length
+    }
+
+    /** Giá vốn đơn vị hiện tại của một lô, đọc từ lớp giá vốn còn lại của lô đó. */
+    async lotUnitCost(tx: Prisma.TransactionClient, inventoryLotId: string, ownerPartyId: string) {
+        const layer = await tx.inventoryCostLayer.findUnique({
+            where: { inventoryLotId_ownerPartyId: { inventoryLotId, ownerPartyId } },
+            select: { remainingActualQty: true, remainingValue: true, isProvisional: true },
+        })
+        // Chưa có lớp giá vốn (hàng nhập trước khi chốt giá): coi là tạm tính, chưa có số.
+        if (!layer || !new Prisma.Decimal(layer.remainingActualQty).greaterThan(0)) {
+            return { unitCost: new Prisma.Decimal(0), isProvisional: true }
+        }
+        return {
+            unitCost: new Prisma.Decimal(layer.remainingValue).div(layer.remainingActualQty).toDecimalPlaces(8),
+            isProvisional: layer.isProvisional,
+        }
+    }
+
+    /** Lượng một dòng đơn còn chờ bù vì hàng giữ của nó đã được phân bổ lại cho đơn khác. */
+    async awaitingBackfillQty(tx: Prisma.TransactionClient | PrismaLike, salesOrderLineId: string) {
+        const rows = await tx.salesHoldReallocation.findMany({
+            where: { donorSalesOrderLineId: salesOrderLineId, status: { in: OPEN_HOLD_REALLOCATION_STATUSES } },
+            select: { takenQty: true, backfilledQty: true, waivedQty: true },
+        })
+        return rows.reduce(
+            (sum, row) =>
+                sum.plus(
+                    Prisma.Decimal.max(
+                        new Prisma.Decimal(row.takenQty).minus(row.backfilledQty).minus(row.waivedQty),
+                        0,
+                    ),
+                ),
+            new Prisma.Decimal(0),
+        )
+    }
+
+    /**
+     * Phần chi phí thêm khi lô bù được chuyển từ kho khác về: cước của phiếu chuyển chia đều
+     * theo lít, và hao hụt theo định mức rút hàng của kho đi (giá lô / (1 − tỷ lệ) − giá lô).
+     * Lô không đi qua phiếu chuyển nào tới kho này thì không có phần thêm.
+     */
+    private async transferCost(
+        tx: Prisma.TransactionClient,
+        inventoryLotId: string,
+        warehouseId: string,
+        baseUnitCost: Prisma.Decimal,
+    ) {
+        const zero = new Prisma.Decimal(0)
+        const line = await tx.inventoryMovementLine.findFirst({
+            where: {
+                inventoryLotId,
+                movement: { toWarehouseId: warehouseId, status: 'COMPLETED' },
+            },
+            orderBy: { movement: { actualArrivalAt: 'desc' } },
+            select: {
+                movement: {
+                    select: {
+                        id: true,
+                        fromWarehouseId: true,
+                        transferFee: true,
+                        lines: { select: { plannedActualQty: true } },
+                    },
+                },
+                lot: { select: { product: { select: { name: true } } } },
+            },
+        })
+        if (!line) return { freightUnitCost: zero, lossUnitCost: zero, movementId: null as string | null }
+        const movedQty = line.movement.lines.reduce((sum, item) => sum.plus(item.plannedActualQty), zero)
+        const freightUnitCost = movedQty.greaterThan(0)
+            ? new Prisma.Decimal(line.movement.transferFee).div(movedQty).toDecimalPlaces(8)
+            : zero
+        // Nhóm xăng/dầu suy từ tên mặt hàng, cùng cách bảng định mức hao hụt đang dùng.
+        const name = (line.lot.product.name ?? '').trim().toLowerCase()
+        const productGroup = name.startsWith('xăng') || name.startsWith('xang')
+            ? 'GASOLINE'
+            : name.startsWith('dầu') || name.startsWith('dau') || name.includes('diesel') || name.includes('điêzen')
+              ? 'DIESEL'
+              : null
+        let lossUnitCost = zero
+        if (productGroup && line.movement.fromWarehouseId) {
+            const rate = await tx.warehouseLossRate.findUnique({
+                where: {
+                    warehouseId_productGroup: { warehouseId: line.movement.fromWarehouseId, productGroup },
+                },
+                select: { withdrawLossRatePercent: true },
+            })
+            const ratio = new Prisma.Decimal(rate?.withdrawLossRatePercent ?? 0).div(100)
+            if (ratio.greaterThan(0) && ratio.lessThan(1)) {
+                lossUnitCost = baseUnitCost.div(new Prisma.Decimal(1).minus(ratio)).minus(baseUnitCost).toDecimalPlaces(8)
+            }
+        }
+        return { freightUnitCost, lossUnitCost, movementId: line.movement.id }
+    }
+
+    /** Đơn đang chờ bù thì thử giữ lại ngay bằng tồn tự do; không chờ bù thì không làm gì. */
+    async topUpIfAwaitingBackfill(tx: Prisma.TransactionClient, orderId: string, actor: SalesActor) {
+        const awaiting = await tx.salesHoldReallocation.count({
+            where: { donorSalesOrderId: orderId, status: { in: OPEN_HOLD_REALLOCATION_STATUSES } },
+        })
+        if (!awaiting) return null
+        return this.reserveOrder(tx, orderId, actor)
+    }
+
+    /**
+     * Đối chiếu "chờ bù" của đơn bị lấy hàng sau MỖI lần giữ lại (nhập kho, hủy đơn nhận,
+     * "Giữ hàng lại", điều chỉnh…). Đặt ở đây vì reserveOrder là nơi duy nhất biết đích giữ
+     * của từng dòng: dòng giữ mới là hàng bù (kèm giá vốn lô bù), còn phần chờ bù vượt quá
+     * lượng đơn còn thiếu thì không cần bù nữa (đơn đã giảm lượng hoặc đã xuất xong).
+     */
+    private async settleHoldReallocations(
+        tx: Prisma.TransactionClient,
+        args: {
+            orderId: string
+            lines: Array<{ salesOrderLineId: string; shortageQty: Prisma.Decimal; freshLines: FreshHoldLine[] }>
+            actor: SalesActor
+        },
+    ) {
+        const open = await tx.salesHoldReallocation.findMany({
+            where: { donorSalesOrderId: args.orderId, status: { in: OPEN_HOLD_REALLOCATION_STATUSES } },
+            orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        })
+        if (!open.length) return
+
+        const settled: Array<{ reallocationNo: string; backfilledQty: string; waivedQty: string }> = []
+        for (const line of args.lines) {
+            // Phiếu lấy trước được bù trước.
+            const state = open
+                .filter((row) => row.donorSalesOrderLineId === line.salesOrderLineId)
+                .map((row) => ({
+                    row,
+                    backfilled: new Prisma.Decimal(row.backfilledQty),
+                    waived: new Prisma.Decimal(row.waivedQty),
+                }))
+            if (!state.length) continue
+            const outstanding = (item: (typeof state)[number]) =>
+                new Prisma.Decimal(item.row.takenQty).minus(item.backfilled).minus(item.waived)
+
+            for (const fresh of line.freshLines) {
+                let remaining = fresh.qty
+                const cost = await this.lotUnitCost(tx, fresh.inventoryLotId, fresh.ownerPartyId)
+                const transfer = await this.transferCost(tx, fresh.inventoryLotId, fresh.warehouseId, cost.unitCost)
+                for (const item of state) {
+                    if (!remaining.greaterThan(0)) break
+                    const takeQty = Prisma.Decimal.min(remaining, outstanding(item))
+                    if (!takeQty.greaterThan(0)) continue
+                    await tx.salesHoldReallocationBackfill.create({
+                        data: {
+                            reallocationId: item.row.id,
+                            warehouseId: fresh.warehouseId,
+                            ownerPartyId: fresh.ownerPartyId,
+                            inventoryLotId: fresh.inventoryLotId,
+                            actualQty: takeQty,
+                            unitCost: cost.unitCost.plus(transfer.freightUnitCost).plus(transfer.lossUnitCost),
+                            freightUnitCost: transfer.freightUnitCost,
+                            lossUnitCost: transfer.lossUnitCost,
+                            sourceMovementId: transfer.movementId,
+                            costIsProvisional: cost.isProvisional,
+                            reservationLineId: fresh.reservationLineId,
+                        },
+                    })
+                    item.backfilled = item.backfilled.plus(takeQty)
+                    remaining = remaining.minus(takeQty)
+                }
+            }
+
+            // Đơn không còn thiếu nhiều bằng lượng đang chờ bù → phần dư không cần bù nữa.
+            let excess = state
+                .reduce((sum, item) => sum.plus(outstanding(item)), new Prisma.Decimal(0))
+                .minus(line.shortageQty)
+            for (const item of [...state].reverse()) {
+                if (!excess.greaterThan(0)) break
+                const waiveQty = Prisma.Decimal.min(excess, outstanding(item))
+                if (!waiveQty.greaterThan(0)) continue
+                item.waived = item.waived.plus(waiveQty)
+                excess = excess.minus(waiveQty)
+            }
+
+            for (const item of state) {
+                if (item.backfilled.equals(item.row.backfilledQty) && item.waived.equals(item.row.waivedQty)) {
+                    continue
+                }
+                const done = !outstanding(item).greaterThan(0)
+                await tx.salesHoldReallocation.update({
+                    where: { id: item.row.id },
+                    data: {
+                        backfilledQty: item.backfilled,
+                        waivedQty: item.waived,
+                        status: done
+                            ? SalesHoldReallocationStatus.BACKFILLED
+                            : SalesHoldReallocationStatus.PARTIALLY_BACKFILLED,
+                        closedAt: done ? new Date() : null,
+                        version: { increment: 1 },
+                    },
+                })
+                settled.push({
+                    reallocationNo: item.row.reallocationNo,
+                    backfilledQty: item.backfilled.minus(item.row.backfilledQty).toString(),
+                    waivedQty: item.waived.minus(item.row.waivedQty).toString(),
+                })
+            }
+        }
+        if (settled.length) {
+            await this.events.record(tx, {
+                entityType: 'SALES_ORDER',
+                entityId: args.orderId,
+                eventType: 'HOLD_BACKFILL',
+                actorId: args.actor.userId,
+                metadata: { reallocations: settled } as unknown as Prisma.InputJsonObject,
+            })
+        }
+    }
+
+    /**
+     * Đơn nhả hết lượng giữ (hủy hoặc trả về chờ duyệt): nếu nó là đơn bị lấy hàng thì phần
+     * chờ bù không còn ý nghĩa; mọi kế hoạch lấy hàng chưa thực hiện dính tới đơn cũng bỏ.
+     */
+    private async closeHoldReallocationsOnRelease(tx: Prisma.TransactionClient, orderId: string) {
+        const open = await tx.salesHoldReallocation.findMany({
+            where: { donorSalesOrderId: orderId, status: { in: OPEN_HOLD_REALLOCATION_STATUSES } },
+        })
+        for (const row of open) {
+            const outstanding = new Prisma.Decimal(row.takenQty).minus(row.backfilledQty).minus(row.waivedQty)
+            await tx.salesHoldReallocation.update({
+                where: { id: row.id },
+                data: {
+                    waivedQty: new Prisma.Decimal(row.waivedQty).plus(Prisma.Decimal.max(outstanding, 0)),
+                    status: SalesHoldReallocationStatus.BACKFILLED,
+                    closedAt: new Date(),
+                    version: { increment: 1 },
+                },
+            })
+        }
+        await tx.salesHoldReallocation.updateMany({
+            where: {
+                status: SalesHoldReallocationStatus.PLANNED,
+                OR: [{ donorSalesOrderId: orderId }, { recipientSalesOrderId: orderId }],
+            },
+            data: { status: SalesHoldReallocationStatus.CANCELLED, closedAt: new Date() },
+        })
+    }
+
+    /**
+     * Đơn lô: nhả phần giữ vượt quá lượng lô còn phải phục vụ (tổng − đã rút − đã điều chỉnh
+     * giảm). Lượng đang giữ cho các lần rút đã duyệt vẫn tính vào "đã giữ" nhưng KHÔNG bao
+     * giờ bị nhả ở đây — chỉ nhả ở phần giữ của chính đơn lô, lô nhập sau nhả trước.
+     */
+    async trimLotMaster(
+        tx: Prisma.TransactionClient,
+        args: { salesOrderLineId: string; idempotencyPrefix: string; actor: SalesActor; reason: string },
+    ) {
+        const position = await tx.salesLotPosition.findUnique({
+            where: { salesOrderLineId: args.salesOrderLineId },
+        })
+        if (!position) return new Prisma.Decimal(0)
+        const targetQty = Prisma.Decimal.max(
+            new Prisma.Decimal(position.totalQty).minus(position.issuedQty).minus(position.adjustedQty),
+            0,
+        )
+        const lines = await tx.inventoryReservationLine.findMany({
+            where: {
+                salesOrderLineId: args.salesOrderLineId,
+                activeActualQty: { gt: 0 },
+                reservation: {
+                    status: {
+                        in: [ReservationStatus.DRAFT, ReservationStatus.ACTIVE, ReservationStatus.PARTIALLY_RELEASED],
+                    },
+                },
+            },
+            include: {
+                reservation: { select: { withdrawalRequestId: true } },
+                lot: { select: { receivedAt: true } },
+            },
+            orderBy: [{ lot: { receivedAt: 'desc' } }, { lineNo: 'desc' }],
+        })
+        const held = lines.reduce((sum, line) => sum.plus(line.activeActualQty), new Prisma.Decimal(0))
+        let excess = Prisma.Decimal.max(held.minus(targetQty), 0)
+        let released = new Prisma.Decimal(0)
+        for (const line of lines) {
+            if (!excess.greaterThan(0)) break
+            if (line.reservation.withdrawalRequestId) continue
+            const releaseQty = Prisma.Decimal.min(excess, line.activeActualQty)
+            const releaseV15 = line.activeV15Qty
+                ? new Prisma.Decimal(line.activeV15Qty).mul(releaseQty).div(line.activeActualQty)
+                : null
+            await this.inventory.releaseReservationLine(tx, {
+                reservationLineId: line.id,
+                actualQty: releaseQty,
+                v15Qty: releaseV15,
+                idempotencyKey: `${args.idempotencyPrefix}:release:${line.id}`,
+                occurredAt: new Date(),
+                actorId: args.actor.userId,
+                reason: args.reason,
+            })
+            excess = excess.minus(releaseQty)
+            released = released.plus(releaseQty)
+        }
+        return released
     }
 
     /** Shrinks an approved order-line hold without rebuilding FIFO allocations from scratch. */

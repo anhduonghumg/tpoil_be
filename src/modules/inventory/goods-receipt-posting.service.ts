@@ -1,10 +1,11 @@
-import { BadRequestException, Injectable } from '@nestjs/common'
+import { BadRequestException, ConflictException, Injectable } from '@nestjs/common'
 import {
     ExpectedSupplyStatus,
     InventoryPostingKind,
     Prisma,
     RestrictionEventType,
     SalesOrderSupplySource,
+    SupplierInvoiceStatus,
 } from '@prisma/client'
 import { InventoryCoreService } from './inventory-core.service'
 
@@ -213,24 +214,82 @@ export class GoodsReceiptPostingService {
         }
     }
 
-    async releasePendingForInvoice(
-        tx: Prisma.TransactionClient,
-        args: { goodsReceiptId: string; occurredAt: Date; actorId?: string | null },
-    ) {
+    /**
+     * Hàng chờ hóa đơn của một phiếu nhập chỉ được mở bán đúng bằng lượng mà các hóa đơn NCC
+     * CÒN HIỆU LỰC đã phủ, tính theo từng dòng nhận. Nhận 100, hóa đơn 60 thì mở 60.
+     *
+     * "Đã mở vì hóa đơn" đọc từ chính lịch sử sự kiện (khóa `…:invoice-…`), nên phần đã nhả
+     * vì lý do khác — đơn đối ứng lấy hàng, đảo phiếu nhập — không bị tính nhầm và không bị
+     * khóa lại khi hủy hóa đơn. Mỗi lần ghi sổ/hủy mang mã hóa đơn trong khóa chống lặp:
+     * khóa cố định theo phiếu nhập làm hóa đơn thứ hai trở đi không còn tác dụng.
+     */
+    private async pendingInvoiceGaps(tx: Prisma.TransactionClient, goodsReceiptId: string) {
+        const keyPrefix = `goods-receipt:${goodsReceiptId}:invoice-`
         const restrictions = await tx.inventoryPendingRelease.findMany({
             where: {
-                receiptLine: { goodsReceiptId: args.goodsReceiptId },
-                status: { in: ['ACTIVE', 'PARTIALLY_RELEASED'] },
+                receiptLine: { goodsReceiptId },
+                reasonCode: 'AWAITING_SUPPLIER_INVOICE',
             },
+            include: { events: { where: { idempotencyKey: { startsWith: keyPrefix } } } },
         })
+        const gaps: Array<{
+            restriction: (typeof restrictions)[number]
+            /** > 0: hóa đơn phủ nhiều hơn phần đã mở; < 0: đã mở nhiều hơn hóa đơn còn hiệu lực. */
+            gap: Prisma.Decimal
+        }> = []
         for (const restriction of restrictions) {
+            if (!restriction.goodsReceiptLineId) continue
+            const invoiced = await tx.supplierInvoiceLine.aggregate({
+                where: {
+                    receiptLineId: restriction.goodsReceiptLineId,
+                    invoice: { status: SupplierInvoiceStatus.POSTED },
+                },
+                _sum: { actualQty: true },
+            })
+            const coveredQty = Prisma.Decimal.min(
+                new Prisma.Decimal(invoiced._sum.actualQty ?? 0),
+                restriction.originalActualQty,
+            )
+            const releasedByInvoice = restriction.events.reduce(
+                (sum, event) =>
+                    event.type === RestrictionEventType.ACTIVATE
+                        ? sum.minus(event.actualQty)
+                        : sum.plus(event.actualQty),
+                new Prisma.Decimal(0),
+            )
+            gaps.push({ restriction, gap: coveredQty.minus(releasedByInvoice) })
+        }
+        return gaps
+    }
+
+    async releasePendingForInvoice(
+        tx: Prisma.TransactionClient,
+        args: { goodsReceiptId: string; supplierInvoiceId: string; occurredAt: Date; actorId?: string | null },
+    ) {
+        for (const { restriction, gap } of await this.pendingInvoiceGaps(tx, args.goodsReceiptId)) {
+            const active = new Prisma.Decimal(restriction.activeActualQty)
+            const releaseQty = Prisma.Decimal.min(gap, active)
+            if (!releaseQty.greaterThan(0)) continue
+            // V15 đi theo tỷ lệ; lần nhả cuối lấy trọn phần còn lại để không sót số lẻ.
+            const releaseV15 =
+                restriction.activeV15Qty == null
+                    ? null
+                    : releaseQty.equals(active)
+                      ? restriction.activeV15Qty
+                      : Prisma.Decimal.min(
+                            new Prisma.Decimal(restriction.originalV15Qty ?? 0)
+                                .mul(releaseQty)
+                                .div(restriction.originalActualQty)
+                                .toDecimalPlaces(6),
+                            restriction.activeV15Qty,
+                        )
             await this.inventory.changeRestriction(tx, {
                 kind: 'PENDING_RELEASE',
                 restrictionId: restriction.id,
                 type: RestrictionEventType.RELEASE,
-                actualQty: restriction.activeActualQty,
-                v15Qty: restriction.activeV15Qty,
-                idempotencyKey: `goods-receipt:${args.goodsReceiptId}:invoice-release:${restriction.id}`,
+                actualQty: releaseQty,
+                v15Qty: releaseV15,
+                idempotencyKey: `goods-receipt:${args.goodsReceiptId}:invoice-release:${restriction.id}:${args.supplierInvoiceId}`,
                 occurredAt: args.occurredAt,
                 actorId: args.actorId,
                 reason: 'Đã nhận và post hóa đơn nhà cung cấp',
@@ -238,10 +297,46 @@ export class GoodsReceiptPostingService {
         }
     }
 
+    /**
+     * Đảo phiếu nhập thì phần tồn dự kiến mà phiếu đó đã đáp ứng phải mở lại. Để nguyên thì
+     * nguồn dự kiến vẫn báo "đã về" cho lượng hàng không còn trong kho.
+     */
+    private async releaseExpectedSupplyAllocations(tx: Prisma.TransactionClient, goodsReceiptId: string) {
+        const allocations = await tx.expectedSupplyAllocation.findMany({
+            where: { receiptLine: { goodsReceiptId } },
+            select: { id: true, expectedSupplyId: true, actualQty: true },
+        })
+        for (const allocation of allocations) {
+            // Đọc lại từng lần: nhiều phân bổ có thể cùng trỏ về một nguồn dự kiến.
+            const supply = await tx.expectedSupply.findUniqueOrThrow({
+                where: { id: allocation.expectedSupplyId },
+            })
+            const fulfilledActualQty = Prisma.Decimal.max(
+                new Prisma.Decimal(supply.fulfilledActualQty).minus(allocation.actualQty),
+                0,
+            )
+            await tx.expectedSupply.update({
+                where: { id: supply.id },
+                data: {
+                    fulfilledActualQty,
+                    status:
+                        supply.status === ExpectedSupplyStatus.CANCELLED
+                            ? ExpectedSupplyStatus.CANCELLED
+                            : fulfilledActualQty.greaterThan(0)
+                              ? ExpectedSupplyStatus.PARTIALLY_FULFILLED
+                              : ExpectedSupplyStatus.OPEN,
+                    version: { increment: 1 },
+                },
+            })
+            await tx.expectedSupplyAllocation.delete({ where: { id: allocation.id } })
+        }
+    }
+
     async reverseReceipt(
         tx: Prisma.TransactionClient,
         args: { goodsReceiptId: string; effectiveAt: Date; actorId?: string | null },
     ) {
+        await this.releaseExpectedSupplyAllocations(tx, args.goodsReceiptId)
         const original = await tx.inventoryPosting.findUnique({
             where: { goodsReceiptId: args.goodsReceiptId },
             select: { id: true, postingNo: true },
@@ -276,26 +371,62 @@ export class GoodsReceiptPostingService {
         })
     }
 
+    /**
+     * Hủy hóa đơn: chỉ khóa lại phần mà các hóa đơn còn hiệu lực không còn phủ. Gọi SAU khi
+     * hóa đơn đã chuyển trạng thái hủy để nó không còn được tính là còn hiệu lực.
+     */
     async restorePendingForVoidedInvoice(
         tx: Prisma.TransactionClient,
-        args: { goodsReceiptId: string; occurredAt: Date; actorId?: string | null },
+        args: { goodsReceiptId: string; supplierInvoiceId: string; occurredAt: Date; actorId?: string | null },
     ) {
-        const restrictions = await tx.inventoryPendingRelease.findMany({
-            where: { receiptLine: { goodsReceiptId: args.goodsReceiptId } },
-        })
-        for (const restriction of restrictions) {
+        for (const { restriction, gap } of await this.pendingInvoiceGaps(tx, args.goodsReceiptId)) {
             const missingQty = new Prisma.Decimal(restriction.originalActualQty).minus(restriction.activeActualQty)
-            if (missingQty.lessThanOrEqualTo(0)) continue
-            await this.inventory.changeRestriction(tx, {
-                kind: 'PENDING_RELEASE',
-                restrictionId: restriction.id,
-                type: RestrictionEventType.ACTIVATE,
-                actualQty: missingQty,
-                idempotencyKey: `goods-receipt:${args.goodsReceiptId}:invoice-void:${restriction.id}`,
-                occurredAt: args.occurredAt,
-                actorId: args.actorId,
-                reason: 'Hóa đơn nhà cung cấp bị hủy',
-            })
+            const restoreQty = Prisma.Decimal.min(gap.negated(), missingQty)
+            if (!restoreQty.greaterThan(0)) continue
+            const missingV15 =
+                restriction.originalV15Qty == null
+                    ? null
+                    : new Prisma.Decimal(restriction.originalV15Qty).minus(restriction.activeV15Qty ?? 0)
+            const restoreV15 =
+                missingV15 == null
+                    ? null
+                    : restoreQty.equals(missingQty)
+                      ? missingV15
+                      : Prisma.Decimal.min(
+                            new Prisma.Decimal(restriction.originalV15Qty ?? 0)
+                                .mul(restoreQty)
+                                .div(restriction.originalActualQty)
+                                .toDecimalPlaces(6),
+                            missingV15,
+                        )
+            try {
+                await this.inventory.changeRestriction(tx, {
+                    kind: 'PENDING_RELEASE',
+                    restrictionId: restriction.id,
+                    type: RestrictionEventType.ACTIVATE,
+                    actualQty: restoreQty,
+                    v15Qty: restoreV15,
+                    idempotencyKey: `goods-receipt:${args.goodsReceiptId}:invoice-void:${restriction.id}:${args.supplierInvoiceId}`,
+                    occurredAt: args.occurredAt,
+                    actorId: args.actorId,
+                    reason: 'Hóa đơn nhà cung cấp bị hủy',
+                })
+            } catch (error) {
+                const code = (error as { response?: { code?: string } })?.response?.code
+                if (
+                    code !== 'INVENTORY_AVAILABILITY_INVARIANT_VIOLATION' &&
+                    code !== 'INVENTORY_V15_AVAILABILITY_INVARIANT_VIOLATION'
+                ) {
+                    throw error
+                }
+                throw new ConflictException({
+                    code: 'INVOICE_GOODS_ALREADY_COMMITTED',
+                    message:
+                        'Không thể hủy hóa đơn: hàng của phiếu nhập này đã được giữ cho đơn bán hoặc đã xuất. Nhả giữ hoặc xử lý chứng từ bán trước.',
+                    goodsReceiptId: args.goodsReceiptId,
+                    restoreQty: restoreQty.toString(),
+                })
+            }
         }
     }
 }

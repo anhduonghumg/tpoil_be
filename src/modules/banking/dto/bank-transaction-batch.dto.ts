@@ -22,6 +22,11 @@ export class RecordCommercialFromStatementDto {
     @IsUUID()
     paymentRequestId!: string
 
+    /** Đợt trong kế hoạch thanh toán; bỏ trống thì hệ thống tự chọn đợt còn dở của tài khoản này. */
+    @IsOptional()
+    @IsUUID()
+    planLineId?: string
+
     @IsOptional()
     @IsString()
     @MaxLength(500)

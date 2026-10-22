@@ -92,6 +92,12 @@ export class ConfirmQuickEntryLineDto {
     @IsOptional()
     @IsString()
     warehouseRawText?: string
+
+    /** Số "Đơn 1/2/3…" khách ghi trong tin nhắn, để đối chiếu sau khi gộp đơn. */
+    @IsOptional()
+    @IsString()
+    @MaxLength(50)
+    customerOrderRef?: string
 }
 
 /** Một mốc phải trả theo ngày cụ thể, theo tỷ lệ hay theo số tiền chốt sẵn. */

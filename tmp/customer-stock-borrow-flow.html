@@ -1,0 +1,127 @@
+<div id="tp-borrow-demo">
+  <style>
+    #tp-borrow-demo { color-scheme: light dark; --tp-bg:light-dark(#ffffff,#171b22); --tp-soft:light-dark(#f5f7fa,#212733); --tp-text:light-dark(#202833,#e5eaf1); --tp-sub:light-dark(#596577,#b3bdcd); --tp-line:light-dark(#e1e6ed,#394250); --tp-blue:light-dark(#1664c0,#86baff); --tp-active:light-dark(#edf4ff,#273d59); font:14px/1.5 system-ui,sans-serif; color:var(--tp-text); }
+    #tp-borrow-demo * { box-sizing:border-box; }
+    #tp-borrow-demo .app { background:var(--tp-bg); border:1px solid var(--tp-line); border-radius:10px; overflow:hidden; }
+    #tp-borrow-demo .chrome { padding:16px 110px 16px 20px; display:flex; flex-wrap:wrap; align-items:center; gap:14px; background:var(--tp-soft); border-bottom:1px solid var(--tp-line); }
+    #tp-borrow-demo .brand { font-weight:600; letter-spacing:.04em; }
+    #tp-borrow-demo .context, #tp-borrow-demo .sub { color:var(--tp-sub); }
+    #tp-borrow-demo .demo-label { color:var(--tp-blue); }
+    #tp-borrow-demo .steps { display:flex; flex-wrap:wrap; gap:6px; padding:14px 20px; border-bottom:1px solid var(--tp-line); }
+    #tp-borrow-demo button { font:inherit; border:1px solid var(--tp-line); border-radius:6px; padding:8px 12px; color:var(--tp-text); background:var(--tp-bg); cursor:pointer; }
+    #tp-borrow-demo button:disabled { cursor:default; opacity:.55; }
+    #tp-borrow-demo .step { padding:5px 9px; font-size:12px; }
+    #tp-borrow-demo .step[aria-current="step"] { color:var(--tp-blue); background:var(--tp-active); border-color:var(--tp-blue); }
+    #tp-borrow-demo .content { padding:20px; }
+    #tp-borrow-demo .screen-head { display:flex; flex-wrap:wrap; align-items:flex-start; justify-content:space-between; gap:10px; margin-bottom:18px; }
+    #tp-borrow-demo h2 { font-size:20px; margin:4px 0; font-weight:600; }
+    #tp-borrow-demo h3 { font-size:14px; font-weight:600; margin:20px 0 10px; }
+    #tp-borrow-demo .role { color:var(--tp-sub); font-size:12px; }
+    #tp-borrow-demo .status { background:var(--tp-active); color:var(--tp-blue); border-radius:5px; padding:5px 9px; }
+    #tp-borrow-demo .fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px 24px; margin-bottom:18px; }
+    #tp-borrow-demo label { display:block; color:var(--tp-sub); }
+    #tp-borrow-demo input { display:block; width:100%; margin-top:5px; font:inherit; color:var(--tp-text); background:var(--tp-bg); padding:9px 11px; border:1px solid var(--tp-line); border-radius:6px; }
+    #tp-borrow-demo .wide-field { grid-column:1/-1; }
+    #tp-borrow-demo .table-wrap { overflow-x:auto; }
+    #tp-borrow-demo table { width:100%; border-collapse:collapse; text-align:left; }
+    #tp-borrow-demo th, #tp-borrow-demo td { padding:10px 12px; border-bottom:1px solid var(--tp-line); vertical-align:top; }
+    #tp-borrow-demo th { font-weight:500; color:var(--tp-sub); background:var(--tp-soft); }
+    #tp-borrow-demo .num { text-align:right; font-variant-numeric:tabular-nums; }
+    #tp-borrow-demo .selected-row { background:var(--tp-active); }
+    #tp-borrow-demo .tag { color:var(--tp-blue); font-size:12px; }
+    #tp-borrow-demo .balances { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:14px; margin-top:24px; padding:16px 0; border-top:1px solid var(--tp-line); }
+    #tp-borrow-demo .balance-label { color:var(--tp-sub); font-size:12px; }
+    #tp-borrow-demo .balance-value { font-size:20px; font-weight:500; font-variant-numeric:tabular-nums; }
+    #tp-borrow-demo .actions { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; padding:16px 20px; background:var(--tp-soft); border-top:1px solid var(--tp-line); }
+    #tp-borrow-demo .action-group { display:flex; flex-wrap:wrap; gap:8px; }
+    #tp-borrow-demo .main-action { background:var(--tp-blue); color:light-dark(#fff,#14202f); border-color:var(--tp-blue); }
+    #tp-borrow-demo .commitment { color:var(--tp-sub); margin-top:8px; font-size:12px; }
+    #tp-borrow-demo .money-row { display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px; padding:12px 0; border-bottom:1px solid var(--tp-line); }
+    #tp-borrow-demo .money { font-weight:500; font-variant-numeric:tabular-nums; }
+    #tp-borrow-demo .report-label { display:block; font-size:12px; color:var(--tp-sub); }
+    @media(max-width:560px) { #tp-borrow-demo .content { padding:14px; } #tp-borrow-demo .fields { grid-template-columns:1fr; } #tp-borrow-demo .balances { grid-template-columns:repeat(2,minmax(0,1fr)); } #tp-borrow-demo .chrome,#tp-borrow-demo .steps { padding-left:14px; } #tp-borrow-demo .screen-head { display:block; } #tp-borrow-demo .status { display:inline-block; margin-top:8px; } #tp-borrow-demo th,#tp-borrow-demo td { padding:8px; } }
+    @media(pointer:coarse) { #tp-borrow-demo button { min-height:44px; } }
+  </style>
+  <div class="app">
+    <div class="chrome"><span class="brand">TPOIL</span><span class="context">Bán hàng · Kho</span><span class="demo-label">Mô phỏng luồng đề xuất</span></div>
+    <nav class="steps" aria-label="Các bước thao tác"></nav>
+    <div class="content">
+      <div class="screen-head"><div><div class="role" id="tp-role"></div><h2 id="tp-title"></h2><div class="sub" id="tp-path"></div></div><span class="status" id="tp-status"></span></div>
+      <div id="tp-screen"></div>
+      <div class="balances" aria-live="polite" aria-label="Số dư sau thao tác trước">
+        <div><div class="balance-label">Tồn thực tế · Kho K01</div><div class="balance-value" id="tp-stock"></div></div>
+        <div><div class="balance-label">Đang giữ cho A</div><div class="balance-value" id="tp-held-a"></div></div>
+        <div><div class="balance-label">Đang giữ cho B</div><div class="balance-value" id="tp-held-b"></div></div>
+        <div><div class="balance-label">Đã lấy, còn phải bù A</div><div class="balance-value" id="tp-debt"></div></div>
+      </div>
+      <div class="commitment" id="tp-commitment"></div>
+    </div>
+    <div class="actions"><span class="role" id="tp-step-count"></span><div class="action-group"><button type="button" id="tp-prev">Bước trước</button><button type="button" class="main-action" id="tp-next"></button></div></div>
+  </div>
+  <script>
+  (() => {
+    const root = document.getElementById('tp-borrow-demo');
+    const el = id => root.querySelector('#' + id);
+    const fmt = value => new Intl.NumberFormat('vi-VN', {maximumFractionDigits: 1}).format(value);
+    const qty = value => fmt(value) + ' lít';
+    const money = value => fmt(value) + ' đ';
+    const field = (label, value, wide = false) => '<label class="' + (wide ? 'wide-field' : '') + '">' + label + '<input readonly value="' + value + '"></label>';
+    const table = (heads, rows) => '<div class="table-wrap"><table><thead><tr>' + heads.map(h => '<th>' + h + '</th>').join('') + '</tr></thead><tbody>' + rows.map(r => '<tr>' + r.map(c => '<td>' + c + '</td>').join('') + '</tr>').join('') + '</tbody></table></div>';
+    const stages = [
+      {name:'Thiếu hàng', role:'Sale phụ trách khách B', title:'Đơn bán BH-B-002', path:'Bán hàng → Đơn bán → Chi tiết', status:'Thiếu 4.000 lít', next:'Lấy hàng đang giữ của khách', stock:10000, a:10000, b:0, debt:0,
+       screen:() => '<div class="fields">' + field('Khách hàng','Khách B') + field('Mặt hàng / kho','DO · K01') + field('Lượng đặt / giá bán thuần','4.000 lít · 20.500 đ/lít') + field('Tồn có thể bán','0 lít') + '</div>' + table(['Nguồn hàng trong kho','Đang giữ','Trạng thái'],[['A · BH-A-001 · Lô L01','10.000 lít','Chưa xuất hóa đơn · chưa giao']])},
+      {name:'Chọn A', role:'Sale phụ trách khách B', title:'Lấy hàng đang giữ để bán cho B', path:'Đơn BH-B-002 → Chọn nguồn hàng khách · Mới', status:'Phiếu nháp', next:'Gửi duyệt phiếu LB-001', stock:10000,a:10000,b:0,debt:0,
+       screen:() => table(['Nguồn được chọn','Lượng đang giữ','Lượng lấy'],[['✓ Khách A · BH-A-001 · L01','10.000 lít','4.000 lít']]) + '<div class="fields" style="margin-top:16px">' + field('Đơn sử dụng','BH-B-002 · Khách B') + field('Ngày phải bù','16/10/2026') + field('Lý do','B cần giao ngay; A chưa có yêu cầu rút.',true) + '</div>'},
+      {name:'Duyệt',role:'Quản lý duyệt ngoại lệ',title:'Duyệt phiếu lấy/bù LB-001',path:'Bán hàng → Hàng đợi duyệt → Lấy/bù hàng khách · Mới',status:'Chờ duyệt',next:'Duyệt chuyển giữ 4.000 lít cho B',stock:10000,a:10000,b:0,debt:0,
+       screen:() => table(['Kiểm tra tại thời điểm duyệt','Kết quả'],[['Nguồn A chưa giao / chưa xuất hóa đơn','Đủ điều kiện'],['Lượng chưa gắn lần rút đã duyệt','10.000 lít'],['Chuyển giữ A → B','4.000 lít'],['Sau duyệt · A giữ / B giữ','6.000 / 4.000 lít'],['Tồn thực tế sau duyệt','10.000 lít · chưa xuất kho']])},
+      {name:'Xuất B',role:'Nhân viên kho K01',title:'Xác nhận lệnh xuất XK-B-001',path:'Kho → Lệnh xuất chờ xử lý → BH-B-002',status:'Đã duyệt · chờ thực xuất',next:'Xác nhận thực xuất 4.000 lít',stock:10000,a:6000,b:4000,debt:0,
+       screen:() => '<div class="fields">' + field('Khách nhận','Khách B · BH-B-002') + field('Nguồn lấy/bù','LB-001 · lấy từ BH-A-001') + field('Số phiếu xuất / số thực xuất','XK-B-001 · 4.000 lít') + field('Lô thực xuất / giá vốn','L01 · 19.000 đ/lít') + '</div>' + table(['Khách','Thực giao sau xác nhận','Nghĩa vụ còn lại'],[['B','4.000 lít','Hoàn thành lượng giao'],['A','0 lít','Vẫn phải giao đủ 10.000 lít']])},
+      {name:'Mua bù',role:'Nhân viên mua hàng',title:'Lượng phải bù cho Khách A',path:'Kho → Lấy/bù hàng khách → LB-001 · Mới',status:'Chưa bù · 4.000 lít',next:'Lập đơn mua bù MH-BU-001',stock:6000,a:6000,b:0,debt:4000,
+       screen:() => table(['Phiếu','Nguồn A → Đơn B','Đã thực lấy','Đã bù','Còn phải bù'],[['LB-001','BH-A-001 → BH-B-002','4.000 lít','0 lít','4.000 lít']]) + '<div class="fields" style="margin-top:16px">' + field('Mặt hàng / lượng mua bù','DO · 4.000 lít') + field('Kho nhận / giữ lại cho','K01 · BH-A-001') + '</div>'},
+      {name:'Bù đợt 1',role:'Nhân viên kho K01',title:'Nhận hàng bù đợt 1 · PN-BU-001',path:'Kho → Yêu cầu nhận hàng → MH-BU-001',status:'Chờ nhận · 2.500 lít',next:'Xác nhận nhập và bù 2.500 lít',stock:6000,a:6000,b:0,debt:4000,
+       screen:() => '<div class="fields">' + field('Đơn mua / phiếu cần bù','MH-BU-001 · LB-001') + field('Lượng thực nhận / lô mới','2.500 lít · L02') + field('Giá vốn hoàn chỉnh đợt 1','19.600 đ/lít') + field('Phân bổ bù cho','Khách A · BH-A-001 · 2.500 lít') + '</div>' + table(['Điều kiện nhận bù','Kết quả'],[['Đúng mặt hàng / kho / cơ sở số lượng','DO · K01 · lượng thực tế'],['Hàng đủ điều kiện giữ cho A','Chứng từ NCC đã ghi nhận']])},
+      {name:'Bù đợt 2',role:'Nhân viên kho K01',title:'Nhận hàng bù đợt 2 · PN-BU-002',path:'Kho → Yêu cầu nhận hàng → MH-BU-001',status:'Đã bù 2.500 · còn 1.500 lít',next:'Xác nhận nhập và bù 1.500 lít',stock:8500,a:8500,b:0,debt:1500,
+       screen:() => table(['Lần bù đã xác nhận','Lô','Lượng','Giá vốn'],[['PN-BU-001','L02','2.500 lít','19.600 đ/lít']]) + '<div class="fields" style="margin-top:16px">' + field('Lượng thực nhận đợt 2 / lô mới','1.500 lít · L03') + field('Giá vốn hoàn chỉnh đợt 2','20.100 đ/lít') + field('Phiếu cần bù / đơn giữ lại','LB-001 · BH-A-001') + field('Chứng từ NCC','Đã ghi nhận · hàng đủ điều kiện giữ') + '</div>'},
+      {name:'Bù đủ',role:'Sale phụ trách khách A',title:'Đơn lô BH-A-001 · Đã bù đủ',path:'Bán hàng → Đơn lô A → Hàng giữ / Lấy-bù · Mới',status:'LB-001 hoàn thành',next:'Xem lãi/lỗ lượng đã bù',stock:10000,a:10000,b:0,debt:0,
+       screen:() => table(['Hàng đang giữ cho A','Lượng','Nguồn'],[['L01 · phần ban đầu','6.000 lít','Giá vốn 19.000 đ/lít'],['L02 · bù đợt 1','2.500 lít','PN-BU-001'],['L03 · bù đợt 2','1.500 lít','PN-BU-002']]) + '<div class="fields" style="margin-top:16px">' + field('Cam kết với A / đã giao A','10.000 lít / 0 lít') + field('Giá bán đã chốt cho A','20.000 đ/lít · giữ nguyên') + '</div>'},
+      {name:'Lãi/lỗ',role:'Quản lý / Kế toán',title:'Lãi/lỗ lấy và bù · LB-001',path:'Báo cáo → Lãi/lỗ lấy-bù hàng khách · Mới',status:'Giá vốn bù đã chốt',next:'Đã xem hết luồng',stock:10000,a:10000,b:0,debt:0,
+       screen:() => table(['Chứng từ bù','Lượng','Giá vốn/lít','Thành tiền'],[['PN-BU-001 · L02',qty(2500),money(19600),money(2500*19600)],['PN-BU-002 · L03',qty(1500),money(20100),money(1500*20100)],['Tổng',qty(4000),money((2500*19600+1500*20100)/4000),money(2500*19600+1500*20100)]]) +
+        '<div class="money-row"><div>Giá vốn gốc lượng lấy cho B<span class="report-label">4.000 lít từ L01 · 19.000 đ/lít</span></div><span class="money">' + money(4000*19000) + '</span></div>' +
+        '<div class="money-row"><div>Tác động do giá vốn bù tăng<span class="report-label">Chênh lệch tham chiếu · không cộng/trừ thêm vào tổng lãi/lỗ</span></div><span class="money">−' + money(2500*19600+1500*20100-4000*19000) + '</span></div>' +
+        '<div class="money-row"><div>Lãi gộp B theo lô thực xuất<span class="report-label">Giá bán thuần B 20.500 đ/lít · chưa tính chi phí khác</span></div><span class="money">+' + money(4000*(20500-19000)) + '</span></div>' +
+        '<div class="money-row"><div>Lãi dự kiến lượng bù phục vụ A<span class="report-label">Giá bán thuần A 20.000 đ/lít · A chưa nhận hàng</span></div><span class="money">+' + money(4000*20000-2500*19600-1500*20100) + '</span></div>'}
+    ];
+    let step = 0;
+    const stateIndex = state => Number.isInteger(state?.privateContent?.borrowDemoStep) ? Math.max(0,Math.min(stages.length-1,state.privateContent.borrowDemoStep)) : 0;
+    step = stateIndex(window.openai?.widgetState);
+    const nav = root.querySelector('.steps');
+    stages.forEach((s, i) => { const button=document.createElement('button'); button.type='button'; button.className='step'; button.textContent=(i+1)+'. '+s.name; button.addEventListener('click',() => change(i)); nav.appendChild(button); });
+    function render() {
+      const s=stages[step];
+      el('tp-role').textContent=s.role;
+      el('tp-title').textContent=s.title;
+      el('tp-path').textContent=s.path;
+      el('tp-status').textContent=s.status;
+      el('tp-screen').innerHTML=s.screen();
+      el('tp-stock').textContent=qty(s.stock);
+      el('tp-held-a').textContent=qty(s.a);
+      el('tp-held-b').textContent=qty(s.b);
+      el('tp-debt').textContent=qty(s.debt);
+      el('tp-commitment').textContent='Cam kết với A: 10.000 lít · A đã nhận: 0 lít · Tồn tự do: 0 lít';
+      el('tp-step-count').textContent='Bước '+(step+1)+' / '+stages.length+' · Số liệu minh họa';
+      el('tp-prev').disabled=step===0;
+      el('tp-next').disabled=step===stages.length-1;
+      el('tp-next').textContent=s.next;
+      [...nav.children].forEach((button,i) => { if(i===step) button.setAttribute('aria-current','step'); else button.removeAttribute('aria-current'); });
+    }
+    function change(value) {
+      step=Math.max(0,Math.min(stages.length-1,value)); render();
+      if(window.openai?.setWidgetState) window.openai.setWidgetState({modelContent:{case:'Lấy 4.000 lít giữ cho A bán cho B rồi bù 2 đợt',stage:stages[step].name},privateContent:{borrowDemoStep:step}}).catch(()=>{});
+    }
+    el('tp-prev').addEventListener('click',()=>change(step-1));
+    el('tp-next').addEventListener('click',()=>change(step+1));
+    window.addEventListener('openai:set_globals',event=>{if(event.detail?.globals?.widgetState){step=stateIndex(event.detail.globals.widgetState);render();}});
+    render();
+  })();
+  </script>
+</div>

@@ -1,0 +1,17 @@
+{
+  "node": "v24.22.1",
+  "openssl": "3.5.9",
+  "prisma": "connected",
+  "redis": "PONG",
+  "bcrypt": "OK",
+  "brotli": "OK",
+  "jobs": {
+    "processing": 0,
+    "pending": 0,
+    "redisActive": 0
+  },
+  "invoices": {
+    "pendingIssue": 0,
+    "recentIssuanceStarted": 0
+  }
+}

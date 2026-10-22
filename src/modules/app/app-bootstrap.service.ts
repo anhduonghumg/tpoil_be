@@ -1,12 +1,19 @@
 // src/modules/app/app-bootstrap.service.ts
 import { Injectable } from '@nestjs/common'
-import { TermPaymentBatchItemStatus, TermPaymentRequestStatus } from '@prisma/client'
+import { PaymentPlanStatus, TermPaymentBatchItemStatus, TermPaymentRequestStatus } from '@prisma/client'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { ContractsService } from '../contracts/contracts.service'
 import { AppBootstrapResponse } from './app-bootstrap.types'
 import { EmployeesService } from '../employees/employees.service'
 
-type AnyAuthSession = { permissions?: string[]; roles?: any[] } | null | undefined
+const ACTIVE_BATCH_ITEM_STATUSES: TermPaymentBatchItemStatus[] = [
+    TermPaymentBatchItemStatus.PENDING,
+    TermPaymentBatchItemStatus.SENT,
+    TermPaymentBatchItemStatus.PARTIALLY_PAID,
+    TermPaymentBatchItemStatus.PAID,
+]
+
+type AnyAuthSession ={ permissions?: string[]; roles?: any[] } | null | undefined
 
 @Injectable()
 export class AppBootstrapService {
@@ -38,27 +45,31 @@ export class AppBootstrapService {
         const [birthdays, contractsExpiry, pendingTermPayments, paidTermPayments, directorPendingCount, bankPendingCount, purchaseApprovedCount, purchaseReturnedCount] = await Promise.all([
             this.employeesService.birthdays(month),
             this.contractsService.getContractExpiryCounts(),
+            // Việc chờ lập bảng kê TE, đếm như danh sách ở màn bảng kê: từng đợt đã duyệt chưa vào bảng
+            // kê, cộng các đề nghị lập trước khi có kế hoạch thanh toán.
             canSeeBankingNotifications
-                ? this.prisma.purchaseTermPaymentRequest.count({
-                      where: {
-                          supplierInvoiceId: null,
-                          status: {
-                              in: [TermPaymentRequestStatus.DRAFT, TermPaymentRequestStatus.SUBMITTED],
-                          },
-                          batchItems: {
-                              none: {
-                                  status: {
-                                      in: [
-                                          TermPaymentBatchItemStatus.PENDING,
-                                          TermPaymentBatchItemStatus.SENT,
-                                          TermPaymentBatchItemStatus.PARTIALLY_PAID,
-                                          TermPaymentBatchItemStatus.PAID,
-                                      ],
+                ? Promise.all([
+                      this.prisma.paymentRequestPlanLine.count({
+                          where: {
+                              plan: {
+                                  status: PaymentPlanStatus.APPROVED,
+                                  paymentRequest: {
+                                      supplierInvoiceId: null,
+                                      status: { in: [TermPaymentRequestStatus.APPROVED, TermPaymentRequestStatus.PARTIALLY_PAID] },
                                   },
                               },
+                              batchItems: { none: { status: { in: ACTIVE_BATCH_ITEM_STATUSES } } },
                           },
-                      },
-                  })
+                      }),
+                      this.prisma.purchaseTermPaymentRequest.count({
+                          where: {
+                              supplierInvoiceId: null,
+                              plan: null,
+                              status: { in: [TermPaymentRequestStatus.DRAFT, TermPaymentRequestStatus.SUBMITTED] },
+                              batchItems: { none: { status: { in: ACTIVE_BATCH_ITEM_STATUSES } } },
+                          },
+                      }),
+                  ]).then(([lines, requests]) => lines + requests)
                 : Promise.resolve(0),
             canSeePurchaseNotifications
                 ? this.prisma.purchaseTermPaymentRequest.count({
@@ -75,17 +86,24 @@ export class AppBootstrapService {
                 : Promise.resolve(0),
             canApprovePayments
                 ? this.prisma.purchaseTermPaymentRequest.count({
-                      where: { supplierInvoiceId: { not: null }, status: TermPaymentRequestStatus.PENDING_DIRECTOR_APPROVAL },
+                      // Giám đốc duyệt đề nghị kèm kế hoạch thanh toán, cả đơn TE lẫn TM.
+                      where: { status: TermPaymentRequestStatus.PENDING_DIRECTOR_APPROVAL },
                   })
                 : Promise.resolve(0),
             canSeeBankingNotifications
                 ? this.prisma.purchaseTermPaymentRequest.count({
-                      where: { supplierInvoiceId: { not: null }, status: TermPaymentRequestStatus.SUBMITTED },
+                      // Việc của ngân hàng: lập kế hoạch cho đề nghị mới, chi các đề nghị TM đã duyệt.
+                      where: {
+                          OR: [
+                              { status: TermPaymentRequestStatus.PENDING_BANK_PLAN },
+                              { supplierInvoiceId: { not: null }, status: TermPaymentRequestStatus.APPROVED },
+                          ],
+                      },
                   })
                 : Promise.resolve(0),
             canSeePurchaseNotifications
                 ? this.prisma.purchaseTermPaymentRequest.count({
-                      where: { supplierInvoiceId: { not: null }, status: TermPaymentRequestStatus.SUBMITTED },
+                      where: { supplierInvoiceId: { not: null }, status: TermPaymentRequestStatus.APPROVED },
                   })
                 : Promise.resolve(0),
             canSeePurchaseNotifications

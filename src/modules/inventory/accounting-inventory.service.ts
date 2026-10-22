@@ -121,7 +121,7 @@ export class AccountingInventoryService {
 
     async postSalesInvoice(
         tx: Prisma.TransactionClient,
-        args: { salesInvoiceId: string; actorId?: string | null; effectiveAt?: Date },
+        args: { salesInvoiceId: string; actorId?: string | null; effectiveAt?: Date; validateOnly?: boolean },
     ) {
         const idempotencyKey = `accounting-inventory:sales-invoice:${args.salesInvoiceId}`
         const existing = await tx.accountingInventoryPosting.findUnique({ where: { idempotencyKey } })
@@ -252,6 +252,8 @@ export class AccountingInventoryService {
                 })
             }
         }
+
+        if (args.validateOnly) return null
 
         return tx.accountingInventoryPosting.create({
             data: {

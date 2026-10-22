@@ -1,4 +1,5 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
+import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common'
+import { SalesOrderWorkflowService } from 'src/modules/sales/sales-order-workflow.service'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { GoodsReceiptPostingService } from '../../inventory/goods-receipt-posting.service'
 import { BackgroundJobsService } from 'src/modules/background-jobs/background-jobs.service'
@@ -33,6 +34,7 @@ export class SupplierInvoicesService {
         private readonly drive: GoogleDriveService,
         private readonly notificationOutbox: NotificationOutboxService,
         private readonly accountingInventory: AccountingInventoryService,
+        @Optional() private readonly salesOrderWorkflow?: SalesOrderWorkflowService,
     ) {}
 
     private async findExistingFileByChecksum(checksum: string) {
@@ -744,7 +746,24 @@ export class SupplierInvoicesService {
             for (const goodsReceiptId of receiptIds) {
                 await this.receiptPosting.releasePendingForInvoice(tx, {
                     goodsReceiptId,
+                    supplierInvoiceId: inv.id,
                     occurredAt: now,
+                    actorId,
+                })
+            }
+            // Hàng chờ hóa đơn vừa được mở bán: bù ngay cho các đơn bán đang chờ bù, trước khi
+            // đơn mới nào kịp giữ. Tiến trình nền không nạp module bán hàng thì bỏ qua.
+            const releasedProductIds = [
+                ...new Set(
+                    inv.lines
+                        .filter((line) => line.receiptLine)
+                        .map((line) => line.receiptLine!.productId),
+                ),
+            ]
+            if (this.salesOrderWorkflow && releasedProductIds.length) {
+                await this.salesOrderWorkflow.backfillHoldReallocations(tx, {
+                    productIds: releasedProductIds,
+                    actor: { userId: actorId ?? null },
                 })
             }
             if (inv.purchaseOrder?.orderType === 'LOT') {
@@ -850,6 +869,7 @@ export class SupplierInvoicesService {
             for (const goodsReceiptId of receiptIds) {
                 await this.receiptPosting.restorePendingForVoidedInvoice(tx, {
                     goodsReceiptId,
+                    supplierInvoiceId: inv.id,
                     occurredAt: now,
                 })
             }

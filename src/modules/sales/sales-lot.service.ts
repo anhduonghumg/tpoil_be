@@ -9,6 +9,8 @@ import {
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { SalesWorkflowEventsService } from './sales-workflow-events.service'
 import { ScopedActor } from './sales-warehouse-scope.service'
+import { assertNotMaker } from './sales-maker-checker'
+import { SalesReservationService } from './sales-reservation.service'
 import { CreateLotAdjustmentDto, DecideLotAdjustmentDto } from './dto/sales-lot.dto'
 
 export type LotBalance = {
@@ -24,6 +26,10 @@ export type LotBalance = {
     /** Held for approved draws that have not been issued yet — derived, never stored. */
     heldQty: string
     remainingQty: string
+    /** Phần còn lại đang chờ bù vì hàng giữ đã được phân bổ lại cho đơn khác. */
+    awaitingBackfillQty: string
+    /** Rút được ngay = còn lại − đang chờ bù. */
+    withdrawableQty: string
 }
 
 /**
@@ -38,6 +44,7 @@ export class SalesLotService {
     constructor(
         private readonly prisma: PrismaService,
         private readonly events: SalesWorkflowEventsService,
+        private readonly reservations: SalesReservationService,
     ) {}
 
     /** Creates the positions when a LOT order is approved. Idempotent. */
@@ -94,7 +101,10 @@ export class SalesLotService {
             .minus(position.issuedQty)
             .minus(position.adjustedQty)
             .minus(held)
+        const awaitingBackfill = await this.reservations.awaitingBackfillQty(tx, salesOrderLineId)
         return {
+            awaitingBackfillQty: awaitingBackfill.toString(),
+            withdrawableQty: Prisma.Decimal.max(remaining.minus(awaitingBackfill), 0).toString(),
             salesOrderLineId,
             lotPositionId: position.id,
             productId: line.productId,
@@ -355,6 +365,10 @@ export class SalesLotService {
                     message: 'Điều chỉnh này đã được xử lý.',
                 })
             }
+            // Người lập vẫn được từ chối (rút lại) điều chỉnh của mình, chỉ không được duyệt.
+            if (decision === 'APPROVED') {
+                assertNotMaker(actor, [adjustment.requestedById], 'điều chỉnh giảm đơn lô')
+            }
 
             await tx.salesLotAdjustment.update({
                 where: { id: adjustmentId },
@@ -384,6 +398,14 @@ export class SalesLotService {
                         adjustedQty: { increment: adjustment.qty },
                         version: { increment: 1 },
                     },
+                })
+                // Phần lô bị giảm không còn thuộc cam kết với khách: trả tồn về khả dụng,
+                // không để nằm giữ mãi dưới đơn lô.
+                await this.reservations.trimLotMaster(tx, {
+                    salesOrderLineId: adjustment.position.salesOrderLineId,
+                    idempotencyPrefix: `lot-adjustment:${adjustmentId}`,
+                    actor,
+                    reason: 'Nhả phần giữ theo điều chỉnh giảm đơn lô đã duyệt',
                 })
                 const orderLine = await tx.salesOrderLine.findUniqueOrThrow({
                     where: { id: adjustment.position.salesOrderLineId },

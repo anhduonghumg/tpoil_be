@@ -1,0 +1,22 @@
+[
+  {
+    "file": "src/config/routes.ts",
+    "hash": "a62292e042361302b17ce0ff44436225b7e2c0f1c00b4e820949b9c36cbaa84d"
+  },
+  {
+    "file": "src/features/sales/api.ts",
+    "hash": "a803f4c4c953e0e6a71fc757fa4c0b06d267c5ffccdc971d96ab68f4a790ad99"
+  },
+  {
+    "file": "src/features/sales/ui/IssueInvoiceModal.tsx",
+    "hash": "98ab9ae2cd7d112b212f040766103f2d01c4d218742f24d3533adba1a36dfa4d"
+  },
+  {
+    "file": "src/features/sales/ui/InvoiceIssueWorkspace.tsx",
+    "hash": "16e0f5bd5627895fc174578c45f7a0ac126e1a5acf66ea2bac5407050b6bec93"
+  },
+  {
+    "file": "src/features/sales/ui/SalesInvoiceDrawer.tsx",
+    "hash": "75001f0179a09338be6c6c45a409906ce9a28679983ed700c13552d6d5c5e437"
+  }
+]

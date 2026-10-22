@@ -384,6 +384,7 @@ export class SalesQuickEntryService {
                         supplySource: line.supplySource,
                         vehiclePlate: dto.vehiclePlate,
                         driverName: dto.driverName,
+                        customerOrderRef: line.customerOrderRef,
                     })),
                     hasTransportFee: dto.lines.some((line) => Number(line.transportFeeUnitPrice ?? 0) > 0),
                     transportVehiclePlate: dto.vehiclePlate,

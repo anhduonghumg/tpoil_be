@@ -25,13 +25,14 @@ import { InventoryCoreService } from 'src/modules/inventory/inventory-core.servi
 import {
     CreateOpeningBalanceBatchDto,
     ListOpeningBalanceBatchesDto,
+    OpeningBankLineDto,
     OpeningDebtLineDto,
     OpeningInventoryLineDto,
     ReplaceOpeningBalanceLinesDto,
     UpdateOpeningBalanceBatchDto,
 } from './dto/opening-balance.dto'
 
-type ValidationIssue = { sheet: 'TON_KHO' | 'CONG_NO'; lineNo: number; field?: string; message: string }
+type ValidationIssue = { sheet: 'TON_KHO' | 'CONG_NO' | 'TIEN_NGAN_HANG'; lineNo: number; field?: string; message: string }
 
 @Injectable()
 export class OpeningBalancesService {
@@ -76,7 +77,7 @@ export class OpeningBalancesService {
                 orderBy: [{ cutoverDate: 'desc' }, { createdAt: 'desc' }],
                 skip: (page - 1) * pageSize,
                 take: pageSize,
-                include: { _count: { select: { inventoryLines: true, debtLines: true } } },
+                include: { _count: { select: { inventoryLines: true, debtLines: true, bankLines: true } } },
             }),
             this.prisma.openingBalanceBatch.count({ where }),
         ])
@@ -94,6 +95,7 @@ export class OpeningBalancesService {
             include: {
                 inventoryLines: { orderBy: { lineNo: 'asc' } },
                 debtLines: { orderBy: [{ side: 'asc' }, { lineNo: 'asc' }] },
+                bankLines: { orderBy: { lineNo: 'asc' } },
             },
         })
         if (!batch) throw new NotFoundException({ code: 'OPENING_BALANCE_BATCH_NOT_FOUND' })
@@ -109,7 +111,12 @@ export class OpeningBalancesService {
             this.prisma.party.findMany({ where: { deletedAt: null, masterStatus: 'ACTIVE' }, select: { id: true, code: true, name: true }, orderBy: { code: 'asc' } }),
             this.prisma.employee.findMany({ where: { status: 'active' }, select: { id: true, code: true, fullName: true }, orderBy: { code: 'asc' } }),
         ])
-        return { legalEntities, warehouses, warehouseAreas, products, parties, employees }
+        const bankAccounts = await this.prisma.bankAccount.findMany({
+            where: { isActive: true },
+            select: { id: true, legalEntityId: true, bankCode: true, bankName: true, accountNo: true, accountName: true, currency: true },
+            orderBy: [{ bankCode: 'asc' }, { accountNo: 'asc' }],
+        })
+        return { legalEntities, warehouses, warehouseAreas, products, parties, employees, bankAccounts }
     }
 
     async create(dto: CreateOpeningBalanceBatchDto, actorId?: string | null) {
@@ -338,13 +345,79 @@ export class OpeningBalancesService {
         })
     }
 
+    /** Số dư tiền đầu kỳ của một tài khoản ngân hàng; mỗi tài khoản một dòng trong đợt. */
+    async createBankLine(id: string, dto: OpeningBankLineDto) {
+        return this.prisma.$transaction(async (tx) => {
+            await this.editableBatch(id, tx)
+            const existing = await tx.openingBalanceBankLine.findFirst({ where: { batchId: id, bankAccountId: dto.bankAccountId } })
+            if (existing) {
+                throw new ConflictException({ code: 'OPENING_BANK_LINE_DUPLICATED', message: 'Tài khoản này đã có số dư trong đợt. Hãy sửa dòng đang có.' })
+            }
+            const latest = await tx.openingBalanceBankLine.aggregate({ where: { batchId: id }, _max: { lineNo: true } })
+            const row = await tx.openingBalanceBankLine.create({
+                data: { batchId: id, lineNo: (latest._max.lineNo ?? 0) + 1, bankAccountId: dto.bankAccountId, amount: dto.amount, note: dto.note?.trim() || null },
+            })
+            await this.resetValidation(tx, id)
+            return row
+        })
+    }
+
+    async updateBankLine(id: string, lineId: string, dto: OpeningBankLineDto) {
+        return this.prisma.$transaction(async (tx) => {
+            await this.editableBatch(id, tx)
+            const current = await tx.openingBalanceBankLine.findFirst({ where: { id: lineId, batchId: id } })
+            if (!current) throw new NotFoundException({ code: 'OPENING_BANK_LINE_NOT_FOUND' })
+            const clash = await tx.openingBalanceBankLine.findFirst({ where: { batchId: id, bankAccountId: dto.bankAccountId, id: { not: lineId } } })
+            if (clash) {
+                throw new ConflictException({ code: 'OPENING_BANK_LINE_DUPLICATED', message: 'Tài khoản này đã có số dư trong đợt. Hãy sửa dòng đang có.' })
+            }
+            const row = await tx.openingBalanceBankLine.update({
+                where: { id: lineId },
+                data: { bankAccountId: dto.bankAccountId, amount: dto.amount, note: dto.note?.trim() || null },
+            })
+            await this.resetValidation(tx, id)
+            return row
+        })
+    }
+
+    async deleteBankLine(id: string, lineId: string) {
+        return this.prisma.$transaction(async (tx) => {
+            await this.editableBatch(id, tx)
+            const deleted = await tx.openingBalanceBankLine.deleteMany({ where: { id: lineId, batchId: id } })
+            if (!deleted.count) throw new NotFoundException({ code: 'OPENING_BANK_LINE_NOT_FOUND' })
+            await this.resetValidation(tx, id)
+            return { deleted: true }
+        })
+    }
+
     private async validateData(id: string, tx: Prisma.TransactionClient | PrismaService = this.prisma) {
-        const batch = await tx.openingBalanceBatch.findUnique({ where: { id }, include: { inventoryLines: true, debtLines: true } })
+        const batch = await tx.openingBalanceBatch.findUnique({ where: { id }, include: { inventoryLines: true, debtLines: true, bankLines: true } })
         if (!batch) throw new NotFoundException({ code: 'OPENING_BALANCE_BATCH_NOT_FOUND' })
         const issues: ValidationIssue[] = []
         const onHandByKey = new Map<string, { qty: Prisma.Decimal; warehouseId: string; productId: string; ownerPartyId: string }>()
         const heldByKey = new Map<string, Prisma.Decimal>()
-        if (!batch.inventoryLines.length && !batch.debtLines.length) issues.push({ sheet: 'TON_KHO', lineNo: 0, message: 'Đợt nhập chưa có dữ liệu.' })
+        if (!batch.inventoryLines.length && !batch.debtLines.length && !batch.bankLines.length) issues.push({ sheet: 'TON_KHO', lineNo: 0, message: 'Đợt nhập chưa có dữ liệu.' })
+        if (batch.bankLines.length) {
+            const accountIds = batch.bankLines.map((line) => line.bankAccountId)
+            const [accounts, posted] = await Promise.all([
+                tx.bankAccount.findMany({ where: { id: { in: accountIds } }, select: { id: true, legalEntityId: true, currency: true, bankCode: true, accountNo: true } }),
+                // Mỗi tài khoản chỉ có một số dư đầu đang hiệu lực: đợt khác đã ghi sổ cùng tài khoản thì phải đảo trước.
+                tx.openingBalanceBankLine.findMany({
+                    where: { bankAccountId: { in: accountIds }, batchId: { not: batch.id }, batch: { status: OpeningBalanceBatchStatus.POSTED } },
+                    select: { bankAccountId: true, batch: { select: { batchNo: true } } },
+                }),
+            ])
+            const accountMap = new Map(accounts.map((account) => [account.id, account]))
+            for (const line of batch.bankLines) {
+                const add = (field: string, message: string) => issues.push({ sheet: 'TIEN_NGAN_HANG', lineNo: line.lineNo, field, message })
+                const account = accountMap.get(line.bankAccountId)
+                if (!account) { add('bankAccountId', 'Tài khoản ngân hàng không tồn tại.'); continue }
+                if (account.legalEntityId && account.legalEntityId !== batch.legalEntityId) add('bankAccountId', `Tài khoản ${account.bankCode} ${account.accountNo} không thuộc pháp nhân của đợt nhập.`)
+                if (account.currency !== 'VND') add('bankAccountId', `Tài khoản ${account.bankCode} ${account.accountNo} không phải VND.`)
+                const other = posted.find((row) => row.bankAccountId === line.bankAccountId)
+                if (other) add('bankAccountId', `Tài khoản ${account.bankCode} ${account.accountNo} đã có số dư đầu ở đợt ${other.batch.batchNo} đã ghi sổ.`)
+            }
+        }
         for (const line of batch.inventoryLines) {
             const add = (field: string, message: string) => issues.push({ sheet: 'TON_KHO', lineNo: line.lineNo, field, message })
             if (line.actualQty.lte(0)) add('actualQty', 'Số lượng phải lớn hơn 0.')
@@ -412,6 +485,8 @@ export class OpeningBalancesService {
             onHandQty: batch.inventoryLines.filter((l) => l.kind === OpeningInventoryLineKind.ON_HAND).reduce((sum, l) => sum.plus(l.actualQty), new Prisma.Decimal(0)).toString(),
             receivableAmount: batch.debtLines.filter((l) => l.side === OpeningDebtSide.RECEIVABLE).reduce((sum, l) => sum.plus(l.outstandingAmount), new Prisma.Decimal(0)).toString(),
             payableAmount: batch.debtLines.filter((l) => l.side === OpeningDebtSide.PAYABLE).reduce((sum, l) => sum.plus(l.outstandingAmount), new Prisma.Decimal(0)).toString(),
+            bankLineCount: batch.bankLines.length,
+            bankAmount: batch.bankLines.reduce((sum, l) => sum.plus(l.amount), new Prisma.Decimal(0)).toString(),
             issues,
         }
         return { batch, summary }

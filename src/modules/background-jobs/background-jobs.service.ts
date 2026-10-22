@@ -24,9 +24,7 @@ export class BackgroundJobsService {
     ) {}
 
     async ensureJob(type: BackgroundJobType, name: string) {
-        const existing = await this.prisma.backgroundJob.findUnique({ where: { type } })
-        if (existing) return existing
-        return this.prisma.backgroundJob.create({ data: { type, name, enabled: true } })
+        return this.prisma.backgroundJob.upsert({ where: { type }, create: { type, name, enabled: true }, update: {} })
     }
 
     async createRun(args: { type: BackgroundJobType; name: string; payload?: unknown }) {
@@ -51,7 +49,7 @@ export class BackgroundJobsService {
                 runId: args.runId,
                 payloadRef: args.payloadRef ?? {},
             },
-            opts,
+            { ...opts, ...(args.jobId ? { jobId: args.jobId } : {}) },
         )
 
         this.logger.log(`Enqueued ${args.type} runId=${args.runId} queue=${args.queueName}`)

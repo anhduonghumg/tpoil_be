@@ -440,7 +440,17 @@ export class SalesOrderChecksService {
                         .minus(balance.blockedActualQty),
                 new Prisma.Decimal(0),
             )
-            if (available.lessThan(line.orderedActualQty)) {
+            // Phần đơn này đã tự giữ (hàng phân bổ lại từ đơn khác lúc duyệt) không cần thêm tồn.
+            const ownHeld = await db.inventoryReservationLine.aggregate({
+                where: {
+                    salesOrderLineId: line.id,
+                    activeActualQty: { gt: 0 },
+                    reservation: { salesOrderId: order.id, status: { in: ['DRAFT', 'ACTIVE', 'PARTIALLY_RELEASED'] } },
+                },
+                _sum: { activeActualQty: true },
+            })
+            const stillNeeded = new Prisma.Decimal(line.orderedActualQty).minus(ownHeld._sum.activeActualQty ?? 0)
+            if (available.lessThan(stillNeeded)) {
                 warnings.push({
                     code: 'INSUFFICIENT_AVAILABLE_STOCK',
                     message: `${line.issueWarehouse ? 'Kho' : 'Khu vực'} ${line.issueWarehouse?.name ?? line.receivingWarehouseArea?.name} chỉ còn khả dụng ${available.toString()} cho ${line.product.name} (cần ${line.orderedActualQty.toString()}).`,

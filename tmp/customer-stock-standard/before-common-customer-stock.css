@@ -1,0 +1,158 @@
+.customer-stock-filter-panel {
+  width: min(320px, calc(100vw - 48px));
+}
+
+.customer-stock-filter-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 12px;
+}
+
+.customer-stock-filter-field label {
+  color: #596579;
+  font-size: 12px;
+}
+
+.customer-stock-filter-field .ant-select {
+  width: 100%;
+}
+
+.customer-stock-filter-footer {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.customer-stock-result-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 12px;
+  margin-bottom: 8px;
+  color: #596579;
+  font-size: 12px;
+}
+
+.customer-stock-identity {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.customer-stock-unit {
+  color: #6b7f9e;
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.customer-stock-loading {
+  padding: 16px;
+  border: 1px solid #e1e7ef;
+  border-radius: 8px;
+  background: #fff;
+}
+
+.customer-stock-cards {
+  display: grid;
+  gap: 10px;
+}
+
+.customer-stock-card {
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid #dce5f2;
+  border-radius: 8px;
+  background: #fff;
+  font-size: 14px;
+}
+
+.customer-stock-card-heading {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.customer-stock-card-heading > a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  max-width: 50%;
+  overflow-wrap: anywhere;
+  text-align: right;
+}
+
+.customer-stock-card-meta {
+  margin: 6px 0 0;
+  color: #596579;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.customer-stock-remaining {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px 12px;
+  margin-top: 12px;
+  padding: 10px;
+  border-radius: 6px;
+  background: #eef4ff;
+  color: #16305f;
+}
+
+.customer-stock-remaining .data-grid-num {
+  font-size: 18px;
+}
+
+.customer-stock-card-quantities {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 12px 0 0;
+}
+
+.customer-stock-card-quantities dt {
+  margin-bottom: 4px;
+  color: #596579;
+  font-size: 12px;
+}
+
+.customer-stock-card-quantities dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.customer-stock-card-quantities .data-grid-num {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.customer-stock-pagination {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 12px;
+}
+
+@media (max-width: 767px) {
+  .customer-stock-page .customer-stock-actions .ant-btn,
+  .customer-stock-filter-footer .ant-btn,
+  .customer-stock-page .ant-alert-action .ant-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .customer-stock-page .ant-alert {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .customer-stock-pagination {
+    justify-content: center;
+  }
+}

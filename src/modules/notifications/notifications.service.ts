@@ -70,14 +70,16 @@ export class NotificationsService {
 
     async summary(userId: string) {
         const now = new Date()
-        const [unread, openWorkItems, rows] = await Promise.all([
+        const [unread, workItemGroups, rows] = await Promise.all([
             this.unreadCount(userId),
-            this.prisma.notificationWorkItem.count({
+            this.prisma.notificationWorkItem.groupBy({
+                by: ['action'],
                 where: {
                     userId,
                     status: NotificationWorkItemStatus.OPEN,
                     notification: { OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] },
                 },
+                _count: { _all: true },
             }),
             this.prisma.notificationRecipient.findMany({
                 where: {
@@ -97,7 +99,28 @@ export class NotificationsService {
             if (row.actionRequired) current.actionRequired += 1
             tabs[tab] = current
         }
-        return { unread: unread.count, openWorkItems, tabs }
+        // Count assigned work, independently of notification read/archive state. Grouping
+        // in the database includes the entire queue, rather than the first UI page.
+        const menuPaths: Record<string, string> = {
+            APPROVE_SALES_ORDER: '/sales/approvals',
+            REVIEW_PURCHASE_PAYMENT: '/banking/payment-approvals',
+            PLAN_PURCHASE_PAYMENT: '/banking/payments',
+            PROCESS_PURCHASE_PAYMENT: '/banking/payments',
+            CONFIRM_PURCHASE_RECEIPT: '/operations/inventory-receipts',
+            CONFIRM_SALES_DELIVERY: '/sales/deliveries',
+            CONFIRM_SALES_RETURN: '/sales/deliveries',
+            RETRY_SALES_INVOICE: '/sales/invoices',
+            SELECT_WITHDRAWAL_SOURCE: '/sales/withdrawals',
+        }
+        const menuCounts: Record<string, number> = {}
+        let openWorkItems = 0
+        for (const group of workItemGroups) {
+            const count = group._count._all
+            openWorkItems += count
+            const path = menuPaths[group.action]
+            if (path) menuCounts[path] = (menuCounts[path] ?? 0) + count
+        }
+        return { unread: unread.count, openWorkItems, tabs, menuCounts }
     }
 
     async workItems(userId: string, input: { cursor?: string; limit?: number }) {

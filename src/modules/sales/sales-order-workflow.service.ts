@@ -1,11 +1,13 @@
-import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common'
+import { BadRequestException, HttpException, Injectable, Logger, NotFoundException } from '@nestjs/common'
 import {
     ContractStatus,
     MasterStatus,
     PaymentTermType,
     Prisma,
+    ReservationStatus,
     SalesApprovalStatus,
     SalesApprovalType,
+    SalesInvoiceStatus,
     SalesLotInvoiceMode,
     SalesOrderKind,
     SalesOrderSupplySource,
@@ -27,6 +29,8 @@ import { SalesReservationService } from './sales-reservation.service'
 import { SalesDeliveriesService } from './sales-deliveries.service'
 import { SalesOrderStatusService } from './sales-order-status.service'
 import { SalesLotService } from './sales-lot.service'
+import { SalesWithdrawalsService } from './sales-withdrawals.service'
+import { SalesHoldReallocationService } from './sales-hold-reallocation.service'
 import { SalesDiscountService } from './sales-discount.service'
 import { PartyMerchantService } from 'src/modules/customers/party-merchant.service'
 import { CreateSalesOrderDto, UpdateSalesOrderDto } from './dto/sales-order.dto'
@@ -86,6 +90,8 @@ export class SalesOrderWorkflowService {
         private readonly discounts: SalesDiscountService,
         private readonly merchants: PartyMerchantService,
         private readonly notificationOutbox: NotificationOutboxService,
+        private readonly withdrawals: SalesWithdrawalsService,
+        private readonly holdReallocations: SalesHoldReallocationService,
     ) {}
 
     private assertInternalKind(kind: SalesOrderKind) {
@@ -243,6 +249,8 @@ export class SalesOrderWorkflowService {
                     orderKind === SalesOrderKind.LOT
                         ? null
                         : line.driverName?.trim() || transport?.driverName || null,
+                customerOrderRef:
+                    orderKind === SalesOrderKind.LOT ? null : line.customerOrderRef?.trim() || null,
                 isTransportFeeApplicable: transportFeeUnitPrice.greaterThan(0),
                 transportFeeUnitPrice,
                 taxRate: line.taxRate == null ? null : new Prisma.Decimal(line.taxRate),
@@ -489,14 +497,21 @@ export class SalesOrderWorkflowService {
             dto.contractId,
         )
         const paymentSchedule = this.paymentSchedule(dto, orderDate)
-
-        const orderNo = await this.orders.generateOrderNo(dto.customerPartyId, orderDate)
+        // Đơn lẻ nằm ở nháp cho Sale gom/gộp các "Đơn 1, 2, 3…" của khách rồi mới gửi
+        // duyệt; đơn lô không cần gộp nên vẫn đi duyệt ngay như trước.
+        const staysDraft = kind !== SalesOrderKind.LOT
+        const lotOrderNo = staysDraft
+            ? null
+            : await this.orders.generateOrderNo(dto.customerPartyId, orderDate)
 
         const created = await this.prisma.$transaction(async (tx) => {
+            // Nháp chỉ có số tạm N<stt>; số BH chính thức cấp lúc gửi duyệt (xem submit).
+            const draftNo = staysDraft ? await this.orders.generateDraftNo(tx) : null
             const order = await tx.salesOrder.create({
                 data: {
                     legalEntityId: legalEntity.id,
-                    orderNo,
+                    orderNo: draftNo ?? lotOrderNo!,
+                    draftNo,
                     customerPartyId: dto.customerPartyId,
                     kind,
                     status: SalesOrderStatus.DRAFT,
@@ -535,9 +550,7 @@ export class SalesOrderWorkflowService {
             return order
         })
 
-        // Sales asked to drop the draft limbo: a new order goes straight to review, and
-        // submit() decides whether it needs an exception approval or can auto-confirm.
-        await this.submitQuietly(created.id, actor)
+        if (!staysDraft) await this.submitQuietly(created.id, actor)
         return this.orders.detail(created.id)
     }
 
@@ -599,6 +612,15 @@ export class SalesOrderWorkflowService {
                 })
             }
             wasPendingReview = order.status === SalesOrderStatus.PENDING_REVIEW
+            if (wasPendingReview) {
+                // Nội dung đơn đổi thì các yêu cầu duyệt của vòng cũ hết giá trị. Đóng ngay
+                // tại đây — nếu lần gửi lại tự động bên dưới thất bại, đơn nằm ở nháp mà hàng
+                // đợi duyệt không còn yêu cầu nào trỏ vào nó.
+                await tx.salesApprovalRequest.updateMany({
+                    where: { salesOrderId: id, status: SalesApprovalStatus.PENDING },
+                    data: { status: SalesApprovalStatus.STALE },
+                })
+            }
 
             const data: Prisma.SalesOrderUpdateInput = {
                 status: SalesOrderStatus.DRAFT,
@@ -729,6 +751,380 @@ export class SalesOrderWorkflowService {
             await tx.salesOrder.delete({ where: { id } })
         })
         return { success: true }
+    }
+
+    /**
+     * Khách hay chia một lần đặt hàng thành "Đơn 1, 2, 3…" theo từng xe. Gộp các đơn nháp
+     * đó thành một đơn: một lần duyệt, một hóa đơn; mỗi xe vẫn giữ BKS/lái xe trên dòng
+     * của nó nên kho vẫn ra một lệnh xuất cho từng xe.
+     *
+     * Đơn đích giữ số của đơn cũ nhất (ưu tiên đơn đã có số BH). Các đơn còn lại chuyển
+     * CANCELLED kèm `mergedIntoOrderId` — không xóa, để còn tra lại.
+     */
+    async mergeDrafts(ids: string[], actor: SalesActor) {
+        const uniqueIds = [...new Set(ids)]
+        if (uniqueIds.length < 2) {
+            throw new BadRequestException({
+                code: 'SALES_ORDER_MERGE_NEEDS_TWO',
+                message: 'Chọn ít nhất hai đơn nháp để gộp.',
+            })
+        }
+
+        const targetId = await this.prisma.$transaction(async (tx) => {
+            const orders = await tx.salesOrder.findMany({
+                where: { id: { in: uniqueIds } },
+                include: {
+                    lines: { orderBy: { lineNo: 'asc' } },
+                    paymentPlans: { orderBy: [{ dueDate: 'asc' }, { sortOrder: 'asc' }] },
+                    _count: { select: this.draftHistoryCount() },
+                },
+            })
+            if (orders.length !== uniqueIds.length) throw new NotFoundException('SALES_ORDER_NOT_FOUND')
+            for (const order of orders) this.assertDraftRegroupable(order)
+
+            const first = orders[0]
+            const mismatch = (label: string) =>
+                new BadRequestException({
+                    code: 'SALES_ORDER_MERGE_MISMATCH',
+                    message: `Không gộp được: các đơn khác ${label}.`,
+                })
+            const dayOf = (date: Date) => date.toISOString().slice(0, 10)
+            for (const order of orders) {
+                if (order.customerPartyId !== first.customerPartyId) throw mismatch('khách hàng')
+                if (dayOf(order.orderDate) !== dayOf(first.orderDate)) throw mismatch('ngày đơn')
+                if (order.kind !== first.kind) throw mismatch('loại đơn')
+                if (order.legalEntityId !== first.legalEntityId) throw mismatch('pháp nhân bán')
+                if (order.contractId !== first.contractId) throw mismatch('hợp đồng')
+                if (order.currency !== first.currency) throw mismatch('loại tiền')
+                // Lịch theo số tiền gắn với tổng tiền của từng đơn, cộng lại không ra lịch đúng.
+                if (order.paymentPlans.some((plan) => plan.amount != null)) {
+                    throw new BadRequestException({
+                        code: 'SALES_ORDER_MERGE_AMOUNT_PLAN',
+                        message: `Đơn ${order.orderNo} có lịch thanh toán theo số tiền — đổi sang tỷ lệ % trước khi gộp.`,
+                    })
+                }
+                if (
+                    order.paymentTermType !== first.paymentTermType ||
+                    order.paymentTermDays !== first.paymentTermDays ||
+                    this.paymentPlanSignature(order.paymentPlans) !==
+                        this.paymentPlanSignature(first.paymentPlans)
+                ) {
+                    throw mismatch('điều khoản thanh toán')
+                }
+            }
+
+            // Cước vận chuyển là một chuyến xe của công ty cho cả đơn (một yêu cầu xe).
+            // Hai đơn có cước bằng hai xe khác nhau thì không thể thành một chuyến.
+            const withTransport = orders.filter((order) => order.hasTransportFee)
+            const transportKeys = new Set(
+                withTransport.map((order) => `${order.transportVehiclePlate}|${order.transportDriverName}`),
+            )
+            if (transportKeys.size > 1) {
+                throw new BadRequestException({
+                    code: 'SALES_ORDER_MERGE_TRANSPORT_CONFLICT',
+                    message: 'Không gộp được: các đơn có cước vận chuyển bằng xe khác nhau.',
+                })
+            }
+
+            const officialFirst = [...orders].sort((a, b) => {
+                const aOfficial = a.orderNo !== a.draftNo ? 0 : 1
+                const bOfficial = b.orderNo !== b.draftNo ? 0 : 1
+                return aOfficial - bOfficial || a.createdAt.getTime() - b.createdAt.getTime()
+            })
+            const target = officialFirst[0]
+            const sources = officialFirst.slice(1)
+            const now = new Date()
+
+            // Chiếm từng đơn theo version: ai vừa sửa/gửi duyệt đơn đó thì dừng cả lượt gộp.
+            for (const order of orders) {
+                const claimed = await tx.salesOrder.updateMany({
+                    where: { id: order.id, status: SalesOrderStatus.DRAFT, version: order.version },
+                    data: { version: { increment: 1 } },
+                })
+                if (!claimed.count) {
+                    throw new BadRequestException({
+                        code: 'SALES_ORDER_CHANGED',
+                        message: `Đơn ${order.orderNo} vừa được thay đổi — tải lại rồi gộp lại.`,
+                    })
+                }
+            }
+
+            let nextLineNo = Math.max(0, ...target.lines.map((line) => line.lineNo)) + 1
+            for (const source of sources) {
+                for (const line of source.lines) {
+                    await tx.salesOrderLine.update({
+                        where: { id: line.id },
+                        data: { salesOrderId: target.id, lineNo: nextLineNo++ },
+                    })
+                }
+                await tx.salesOrderPaymentPlan.deleteMany({ where: { salesOrderId: source.id } })
+                await tx.salesOrder.update({
+                    where: { id: source.id },
+                    data: {
+                        status: SalesOrderStatus.CANCELLED,
+                        mergedIntoOrderId: target.id,
+                        cancelledAt: now,
+                        cancelledById: actor.userId,
+                    },
+                })
+                await this.events.record(tx, {
+                    entityType: 'SALES_ORDER',
+                    entityId: source.id,
+                    eventType: 'MERGED_INTO',
+                    fromStatus: SalesOrderStatus.DRAFT,
+                    toStatus: SalesOrderStatus.CANCELLED,
+                    actorId: actor.userId,
+                    reason: `Gộp vào đơn ${target.orderNo}`,
+                    metadata: { targetOrderId: target.id, targetOrderNo: target.orderNo },
+                })
+            }
+
+            const notes = [...new Set(orders.map((order) => order.note?.trim()).filter(Boolean))]
+            const transport = withTransport[0]
+            await tx.salesOrder.update({
+                where: { id: target.id },
+                data: {
+                    note: notes.length ? notes.join(' | ') : null,
+                    hasTransportFee: Boolean(transport),
+                    transportVehiclePlate: transport?.transportVehiclePlate ?? target.transportVehiclePlate,
+                    transportDriverName: transport?.transportDriverName ?? target.transportDriverName,
+                },
+            })
+            await this.events.record(tx, {
+                entityType: 'SALES_ORDER',
+                entityId: target.id,
+                eventType: 'MERGE',
+                fromStatus: SalesOrderStatus.DRAFT,
+                toStatus: SalesOrderStatus.DRAFT,
+                actorId: actor.userId,
+                metadata: {
+                    mergedOrderIds: sources.map((order) => order.id),
+                    mergedOrderNos: sources.map((order) => order.orderNo),
+                },
+            })
+            return target.id
+        })
+        return this.orders.detail(targetId)
+    }
+
+    /**
+     * Gộp nhầm thì tách lại: các dòng đã chọn sang một đơn nháp mới (số N mới). Đơn mới
+     * chép điều khoản của đơn gốc; cước vận chuyển đi theo dòng có cước.
+     */
+    async splitDraft(id: string, lineIds: string[], actor: SalesActor) {
+        const newId = await this.prisma.$transaction(async (tx) => {
+            const order = await tx.salesOrder.findUnique({
+                where: { id },
+                include: {
+                    lines: { orderBy: { lineNo: 'asc' } },
+                    paymentPlans: { orderBy: [{ dueDate: 'asc' }, { sortOrder: 'asc' }] },
+                    _count: { select: this.draftHistoryCount() },
+                },
+            })
+            if (!order) throw new NotFoundException('SALES_ORDER_NOT_FOUND')
+            this.assertDraftRegroupable(order)
+
+            const moving = new Set(lineIds)
+            const moved = order.lines.filter((line) => moving.has(line.id))
+            const kept = order.lines.filter((line) => !moving.has(line.id))
+            if (moved.length !== moving.size) {
+                throw new BadRequestException({
+                    code: 'SALES_ORDER_SPLIT_LINE_INVALID',
+                    message: 'Có dòng hàng không thuộc đơn này.',
+                })
+            }
+            if (!moved.length || !kept.length) {
+                throw new BadRequestException({
+                    code: 'SALES_ORDER_SPLIT_NEEDS_BOTH_SIDES',
+                    message: 'Chọn ít nhất một dòng để tách và phải còn lại ít nhất một dòng ở đơn gốc.',
+                })
+            }
+            // Lịch trả theo số tiền phải khớp tổng tiền đơn — tách ra là cả hai bên lệch.
+            if (order.paymentPlans.some((plan) => plan.amount != null)) {
+                throw new BadRequestException({
+                    code: 'SALES_ORDER_SPLIT_AMOUNT_PLAN',
+                    message: 'Đơn có lịch thanh toán theo số tiền — đổi lịch sang tỷ lệ % trước khi tách.',
+                })
+            }
+
+            const claimed = await tx.salesOrder.updateMany({
+                where: { id, status: SalesOrderStatus.DRAFT, version: order.version },
+                data: { version: { increment: 1 } },
+            })
+            if (!claimed.count) {
+                throw new BadRequestException({
+                    code: 'SALES_ORDER_CHANGED',
+                    message: `Đơn ${order.orderNo} vừa được thay đổi — tải lại rồi tách lại.`,
+                })
+            }
+
+            const hasFee = (lines: typeof order.lines) =>
+                lines.some((line) => line.transportFeeUnitPrice.greaterThan(0))
+            const draftNo = await this.orders.generateDraftNo(tx)
+            const created = await tx.salesOrder.create({
+                data: {
+                    legalEntityId: order.legalEntityId,
+                    orderNo: draftNo,
+                    draftNo,
+                    customerPartyId: order.customerPartyId,
+                    kind: order.kind,
+                    status: SalesOrderStatus.DRAFT,
+                    orderDate: order.orderDate,
+                    currency: order.currency,
+                    note: order.note,
+                    hasTransportFee: hasFee(moved),
+                    transportVehiclePlate: hasFee(moved) ? order.transportVehiclePlate : null,
+                    transportDriverName: hasFee(moved) ? order.transportDriverName : null,
+                    contractId: order.contractId,
+                    paymentTermType: order.paymentTermType,
+                    paymentTermDays: order.paymentTermDays,
+                    paymentPlans: order.paymentPlans.length
+                        ? {
+                              create: order.paymentPlans.map((plan) => ({
+                                  dueDate: plan.dueDate,
+                                  percent: plan.percent,
+                                  amount: plan.amount,
+                                  note: plan.note,
+                                  sortOrder: plan.sortOrder,
+                              })),
+                          }
+                        : undefined,
+                    createdById: actor.userId,
+                    salesOwnerEmpId: order.salesOwnerEmpId,
+                },
+                select: { id: true, orderNo: true },
+            })
+
+            for (const [index, line] of moved.entries()) {
+                await tx.salesOrderLine.update({
+                    where: { id: line.id },
+                    data: { salesOrderId: created.id, lineNo: index + 1 },
+                })
+            }
+            // Đánh lại số dòng đơn gốc qua một bước trung gian để không đụng khóa
+            // duy nhất (salesOrderId, lineNo) khi dời số.
+            for (const line of kept) {
+                await tx.salesOrderLine.update({ where: { id: line.id }, data: { lineNo: line.lineNo + 100_000 } })
+            }
+            for (const [index, line] of kept.entries()) {
+                await tx.salesOrderLine.update({ where: { id: line.id }, data: { lineNo: index + 1 } })
+            }
+            await tx.salesOrder.update({
+                where: { id },
+                data: {
+                    hasTransportFee: hasFee(kept),
+                    transportVehiclePlate: hasFee(kept) ? order.transportVehiclePlate : null,
+                    transportDriverName: hasFee(kept) ? order.transportDriverName : null,
+                },
+            })
+
+            await this.events.record(tx, {
+                entityType: 'SALES_ORDER',
+                entityId: id,
+                eventType: 'SPLIT',
+                fromStatus: SalesOrderStatus.DRAFT,
+                toStatus: SalesOrderStatus.DRAFT,
+                actorId: actor.userId,
+                metadata: { newOrderId: created.id, newOrderNo: created.orderNo, lineIds: [...moving] },
+            })
+            await this.events.record(tx, {
+                entityType: 'SALES_ORDER',
+                entityId: created.id,
+                eventType: 'CREATE',
+                toStatus: SalesOrderStatus.DRAFT,
+                actorId: actor.userId,
+                reason: `Tách từ đơn ${order.orderNo}`,
+                metadata: { kind: order.kind, splitFromOrderId: id },
+            })
+            return created.id
+        })
+        return this.orders.detail(newId)
+    }
+
+    /**
+     * Gửi duyệt nhiều đơn nháp. Lần lượt từng đơn, mỗi đơn một giao dịch: đơn vướng gì
+     * thì nằm lại nháp kèm lý do, không kéo các đơn khác hỏng theo. Đi theo ngày đơn rồi
+     * giờ tạo để số BH cấp ra đúng thứ tự Sale nhập.
+     */
+    async submitMany(ids: string[], actor: SalesActor) {
+        const orders = await this.prisma.salesOrder.findMany({
+            where: { id: { in: [...new Set(ids)] } },
+            select: { id: true, orderNo: true },
+            orderBy: [{ orderDate: 'asc' }, { createdAt: 'asc' }],
+        })
+        const results: Array<{ id: string; draftNo: string; ok: boolean; orderNo?: string; message?: string }> = []
+        for (const order of orders) {
+            try {
+                const submitted = await this.submit(order.id, actor)
+                results.push({ id: order.id, draftNo: order.orderNo, ok: true, orderNo: submitted.orderNo })
+            } catch (error) {
+                const payload = error instanceof HttpException ? error.getResponse() : null
+                const message =
+                    payload && typeof payload === 'object' && typeof (payload as any).message === 'string'
+                        ? ((payload as any).message as string)
+                        : error instanceof Error
+                          ? error.message
+                          : 'Chưa gửi duyệt được.'
+                results.push({ id: order.id, draftNo: order.orderNo, ok: false, message })
+            }
+        }
+        return {
+            results,
+            submitted: results.filter((row) => row.ok).length,
+            failed: results.filter((row) => !row.ok).length,
+        }
+    }
+
+    /** Những gì đã phát sinh sau nháp — có thì đơn không còn là nháp thuần để gộp/tách. */
+    private draftHistoryCount() {
+        return {
+            deliveries: true,
+            invoices: true,
+            purchaseOrders: true,
+            adjustments: true,
+            withdrawals: true,
+            reservations: {
+                where: {
+                    status: {
+                        in: [ReservationStatus.DRAFT, ReservationStatus.ACTIVE, ReservationStatus.PARTIALLY_RELEASED],
+                    },
+                },
+            },
+        } satisfies Prisma.SalesOrderCountOutputTypeSelect
+    }
+
+    private assertDraftRegroupable(order: {
+        orderNo: string
+        kind: SalesOrderKind
+        status: SalesOrderStatus
+        _count: Record<string, number>
+    }) {
+        if (order.status !== SalesOrderStatus.DRAFT) {
+            throw new BadRequestException({
+                code: 'SALES_ORDER_NOT_DRAFT',
+                message: `Đơn ${order.orderNo} không còn là nháp — chỉ gộp/tách được đơn nháp.`,
+            })
+        }
+        if (order.kind !== SalesOrderKind.SINGLE && order.kind !== SalesOrderKind.DAY_TRADE) {
+            throw new BadRequestException({
+                code: 'SALES_ORDER_KIND_NOT_REGROUPABLE',
+                message: `Đơn ${order.orderNo}: chỉ gộp/tách được đơn lấy 1 lần hoặc đối ứng.`,
+            })
+        }
+        if (Object.values(order._count).some((count) => count > 0)) {
+            throw new BadRequestException({
+                code: 'SALES_ORDER_HAS_DOWNSTREAM',
+                message: `Đơn ${order.orderNo} đã phát sinh chứng từ (giữ hàng, xuất kho, hóa đơn…) — không gộp/tách được.`,
+            })
+        }
+    }
+
+    private paymentPlanSignature(
+        plans: Array<{ dueDate: Date; percent: Prisma.Decimal | null; amount: Prisma.Decimal | null }>,
+    ) {
+        return plans
+            .map((plan) => `${plan.dueDate.toISOString().slice(0, 10)}:${plan.percent?.toString() ?? ''}`)
+            .join(',')
     }
 
     /** Snapshot of prices/terms/checks captured at submit (spec v1.2 §7.3). */
@@ -934,6 +1330,12 @@ export class SalesOrderWorkflowService {
             })
 
             const checkResult = await this.checks.run(tx, id)
+            // Nháp lần đầu gửi đi thì cấp số BH tại đây — sau phần kiểm tra nặng nhất, nên
+            // bộ đếm số chỉ bị khóa trong vài lệnh ghi cuối giao dịch. Đơn kéo về nháp rồi
+            // gửi lại đã có số BH thì giữ nguyên.
+            if (order.draftNo && order.orderNo === order.draftNo) {
+                order.orderNo = await this.orders.generateOrderNo(order.customerPartyId, order.orderDate, tx)
+            }
             const policySnapshot = this.buildPolicySnapshot(order, checkResult, cycle)
             const violatedTypes = [...new Set(checkResult.violations.map((row) => row.approvalType))]
             const now = new Date()
@@ -965,6 +1367,7 @@ export class SalesOrderWorkflowService {
             await tx.salesOrder.update({
                 where: { id },
                 data: {
+                    orderNo: order.orderNo,
                     status: nextStatus,
                     approvalCycle: cycle,
                     submittedAt: now,
@@ -978,6 +1381,10 @@ export class SalesOrderWorkflowService {
             // Vận tải là work queue độc lập: tạo và thông báo ngay khi Sale gửi đơn,
             // tuyệt đối không đợi quản lý xe nhập chi phí hay đổi trạng thái chuyến.
             if (order.hasTransportFee) {
+                const current = await tx.salesOrderTransportRequest.findUnique({
+                    where: { salesOrderId: id },
+                    select: { status: true },
+                })
                 const request = await tx.salesOrderTransportRequest.upsert({
                     where: { salesOrderId: id },
                     create: {
@@ -989,6 +1396,8 @@ export class SalesOrderWorkflowService {
                     update: {
                         plannedVehiclePlate: order.transportVehiclePlate,
                         plannedDriverName: order.transportDriverName,
+                        // Đơn thu hồi rồi gửi lại: yêu cầu xe đã đóng lúc thu hồi phải mở lại.
+                        ...(current?.status === 'CANCELLED' ? { status: 'NEW', acknowledgedAt: null } : {}),
                     },
                     select: { id: true },
                 })
@@ -997,7 +1406,8 @@ export class SalesOrderWorkflowService {
                         eventType: SALES_NOTIFICATION_EVENTS.TRANSPORT_REQUESTED,
                         aggregateType: 'SALES_TRANSPORT_REQUEST',
                         aggregateId: request.id,
-                        dedupeKey: `${SALES_NOTIFICATION_EVENTS.TRANSPORT_REQUESTED}:${id}`,
+                        // Theo vòng gửi: gửi lại sau thu hồi phải báo lại cho đội xe.
+                        dedupeKey: `${SALES_NOTIFICATION_EVENTS.TRANSPORT_REQUESTED}:${id}:cycle${cycle}`,
                         payload: {
                             entityType: 'SALES_TRANSPORT_REQUEST',
                             entityId: request.id,
@@ -1013,6 +1423,12 @@ export class SalesOrderWorkflowService {
                     },
                     tx,
                 )
+            } else {
+                // Sửa đơn bỏ CPVC rồi gửi lại: yêu cầu xe của lần trước không còn việc gì.
+                await tx.salesOrderTransportRequest.updateMany({
+                    where: { salesOrderId: id, status: { in: ['NEW', 'ACKNOWLEDGED'] } },
+                    data: { status: 'CANCELLED' },
+                })
             }
 
             await this.events.record(tx, {
@@ -1098,6 +1514,18 @@ export class SalesOrderWorkflowService {
     }
 
     /**
+     * Có hàng tự do mới (nhập kho, hóa đơn NCC mở hàng chờ): bù ngay cho các đơn đang chờ bù
+     * vì hàng giữ của chúng đã được phân bổ lại cho đơn khác. Phải gọi trong cùng giao dịch
+     * với sự kiện làm hàng tự do, để không đơn mới nào kịp giữ lô đó trước.
+     */
+    async backfillHoldReallocations(
+        tx: Prisma.TransactionClient,
+        args: { productIds: string[]; actor: SalesActor },
+    ) {
+        return this.holdReallocations.backfillOpen(tx, args)
+    }
+
+    /**
      * What an approved order does next depends on its kind: a LOT order only opens its draw
      * balances, a SINGLE order goes straight to holding stock and dispatching the warehouses.
      */
@@ -1139,6 +1567,20 @@ export class SalesOrderWorkflowService {
             )
             return { reservationId: null, fullyReserved: false, lines: [] }
         }
+        // Người duyệt đã chọn lấy hàng đang giữ của đơn khác (chưa xuất kho, chưa hóa đơn):
+        // chuyển lượng giữ đó sang đơn này trước khi kiểm tra tồn.
+        const reallocated = await this.holdReallocations.executePlans(tx, orderId, actor)
+        // Đơn đang chờ bù được ưu tiên tồn tự do trước đơn mới. Bỏ qua các đơn vừa bị lấy
+        // hàng ở trên, không thì phần tồn tự do đơn này cần sẽ quay lại bù cho chính chúng.
+        const orderProducts = await tx.salesOrderLine.findMany({
+            where: { salesOrderId: orderId },
+            select: { productId: true },
+        })
+        await this.holdReallocations.backfillOpen(tx, {
+            productIds: [...new Set(orderProducts.map((line) => line.productId))],
+            excludeDonorOrderIds: [orderId, ...reallocated.donorOrderIds],
+            actor,
+        })
         // Duyệt là cam kết thực hiện đơn, nên thiếu tồn phải chặn ngay tại đây. Việc kiểm
         // tra lại khi giữ hàng phía dưới vẫn cần thiết để chống trường hợp hai đơn duyệt sát nhau.
         const stockWarnings = (await this.checks.run(tx, orderId)).warnings.filter(
@@ -1234,27 +1676,32 @@ export class SalesOrderWorkflowService {
     }
 
     /**
-     * Reopens an already-approved order for approval again. This is deliberately blocked
-     * once any warehouse issue was posted: at that point a correction document is required.
+     * Lý do đơn đã duyệt không thể trả về chờ duyệt, hoặc null nếu được phép.
+     * Dùng chung cho thao tác trả về và hàng đợi duyệt (để ẩn/mờ nút trước khi bấm).
      */
-    async returnApprovedOrderToReview(tx: Prisma.TransactionClient, orderId: string, actor: SalesActor) {
+    async findReturnToReviewBlock(
+        tx: Prisma.TransactionClient,
+        orderId: string,
+    ): Promise<{ code: string; message: string } | null> {
         const order = await tx.salesOrder.findUnique({
             where: { id: orderId },
             select: {
-                id: true,
                 orderNo: true,
                 kind: true,
                 status: true,
-                approvalCycle: true,
-                version: true,
                 purchaseOrders: {
                     where: { status: { not: 'CANCELLED' } },
-                    select: { id: true, orderNo: true },
+                    select: { orderNo: true },
                 },
             },
         })
-        if (!order) throw new NotFoundException('SALES_ORDER_NOT_FOUND')
-        this.assertInternalKind(order.kind)
+        if (!order) return { code: 'SALES_ORDER_NOT_FOUND', message: 'Không tìm thấy đơn bán.' }
+        if (!WORKFLOW_KINDS.includes(order.kind)) {
+            return {
+                code: 'SALES_ORDER_KIND_NOT_INTERNAL',
+                message: 'Loại đơn bán không hỗ trợ quy trình kiểm duyệt này.',
+            }
+        }
         const reopenable: SalesOrderStatus[] = [
             SalesOrderStatus.CONFIRMED,
             SalesOrderStatus.AWAITING_STOCK,
@@ -1263,22 +1710,48 @@ export class SalesOrderWorkflowService {
             SalesOrderStatus.WAREHOUSE_PROCESSING,
         ]
         if (!reopenable.includes(order.status)) {
-            throw new BadRequestException({
+            return {
                 code: 'SALES_ORDER_NOT_REOPENABLE',
                 message: `Đơn ${order.orderNo} không thể trả về chờ duyệt ở trạng thái ${order.status}.`,
-            })
+            }
+        }
+        // Hóa đơn đã ra (hoặc đang/đã từng gửi MISA) là chứng từ pháp lý kèm công nợ: đơn
+        // quay về chờ duyệt thì hóa đơn và công nợ đó treo trên một đơn chưa được duyệt.
+        // Đơn lô xuất HĐ ngay khi xác nhận, và đơn có HĐ lập trước xuất kho, rơi đúng vào đây.
+        const effectiveInvoice = await tx.salesInvoice.findFirst({
+            where: {
+                status: { notIn: [SalesInvoiceStatus.DRAFT, SalesInvoiceStatus.CANCELLED] },
+                OR: [{ salesOrderId: orderId }, { withdrawalRequest: { salesOrderId: orderId } }],
+            },
+            select: { invoiceNoInternal: true, misaInvoiceNo: true, status: true },
+        })
+        if (effectiveInvoice) {
+            return {
+                code: 'SALES_ORDER_HAS_EFFECTIVE_INVOICE',
+                message: `Đơn đã có hóa đơn ${effectiveInvoice.misaInvoiceNo ?? effectiveInvoice.invoiceNoInternal} (${effectiveInvoice.status}) — hủy hoặc điều chỉnh hóa đơn trước khi trả về chờ duyệt.`,
+            }
+        }
+        const pendingAdjustment = await tx.salesOrderAdjustment.findFirst({
+            where: { salesOrderId: orderId, status: SalesApprovalStatus.PENDING },
+            select: { adjustmentNo: true },
+        })
+        if (pendingAdjustment) {
+            return {
+                code: 'SALES_ORDER_HAS_PENDING_ADJUSTMENT',
+                message: `Đơn đang có phiếu điều chỉnh ${pendingAdjustment.adjustmentNo} chờ duyệt — duyệt hoặc từ chối phiếu đó trước.`,
+            }
         }
         if (await this.deliveries.hasPostedDelivery(tx, orderId)) {
-            throw new BadRequestException({
+            return {
                 code: 'SALES_ORDER_HAS_POSTED_DELIVERY',
                 message: 'Đơn đã có phiếu xuất kho thành công — phải xử lý bằng chứng từ điều chỉnh.',
-            })
+            }
         }
         if (order.kind === SalesOrderKind.DAY_TRADE && order.purchaseOrders.length) {
-            throw new BadRequestException({
+            return {
                 code: 'DAY_TRADE_HAS_ACTIVE_PURCHASE_ORDER',
                 message: `Đơn đối ứng đang gắn với đơn mua ${order.purchaseOrders.map((row) => row.orderNo).join(', ')} nên không thể trả về chờ duyệt.`,
-            })
+            }
         }
         if (order.kind === SalesOrderKind.LOT) {
             const withdrawalCount = await tx.salesLotWithdrawalRequest.count({ where: { salesOrderId: orderId } })
@@ -1289,17 +1762,53 @@ export class SalesOrderWorkflowService {
                 },
             })
             if (withdrawalCount || changedPositionCount) {
-                throw new BadRequestException({
+                return {
                     code: 'SALES_LOT_HAS_WITHDRAWAL_HISTORY',
                     message: 'Đơn lô đã phát sinh rút hàng hoặc điều chỉnh — không thể trả về chờ duyệt.',
-                })
+                }
             }
+        }
+        return null
+    }
+
+    /**
+     * Reopens an already-approved order for approval again. This is deliberately blocked
+     * once any warehouse issue was posted: at that point a correction document is required.
+     */
+    async returnApprovedOrderToReview(tx: Prisma.TransactionClient, orderId: string, actor: SalesActor) {
+        // Khóa đầu đơn: không cho chạy song song với tạo/duyệt đơn điều chỉnh.
+        await tx.$queryRaw`SELECT "id" FROM "SalesOrder" WHERE "id" = ${orderId}::uuid FOR UPDATE`
+        const order = await tx.salesOrder.findUnique({
+            where: { id: orderId },
+            select: { id: true, orderNo: true, kind: true, status: true, approvalCycle: true, version: true },
+        })
+        if (!order) throw new NotFoundException('SALES_ORDER_NOT_FOUND')
+        const block = await this.findReturnToReviewBlock(tx, orderId)
+        if (block) throw new BadRequestException(block)
+        if (order.kind === SalesOrderKind.LOT) {
             await tx.salesLotPosition.deleteMany({ where: { orderLine: { salesOrderId: orderId } } })
         }
 
         const reason = `Trả đơn ${order.orderNo} về chờ duyệt`
+        // Hóa đơn nháp chỉ là ảnh chụp theo đơn cũ; để lại thì lần "Lập hóa đơn" sau vẫn
+        // trả về đúng bản nháp đó với giá/lượng trước khi duyệt lại.
+        await tx.salesInvoice.updateMany({
+            where: {
+                status: SalesInvoiceStatus.DRAFT,
+                OR: [{ salesOrderId: orderId }, { withdrawalRequest: { salesOrderId: orderId } }],
+            },
+            data: {
+                status: SalesInvoiceStatus.CANCELLED,
+                cancelledAt: new Date(),
+                cancelledById: actor.userId,
+                cancelReason: reason,
+                version: { increment: 1 },
+            },
+        })
         await this.deliveries.voidOpenDeliveries(tx, orderId, actor, reason)
         await this.reservations.releaseOrder(tx, orderId, actor, reason)
+        // Hàng đơn này đã lấy của đơn khác quay về đúng đơn đó.
+        await this.holdReallocations.afterRecipientReleased(tx, orderId, actor)
         await tx.salesApprovalRequest.updateMany({
             where: {
                 salesOrderId: orderId,
@@ -1394,6 +1903,35 @@ export class SalesOrderWorkflowService {
                 where: { id },
                 data: { status: SalesOrderStatus.DRAFT, version: { increment: 1 } },
             })
+            // Đơn về nháp thì đội xe không còn việc để chạy; gửi lại sẽ mở lại yêu cầu.
+            const transportRequest = await tx.salesOrderTransportRequest.findUnique({
+                where: { salesOrderId: id },
+                select: { id: true, status: true },
+            })
+            if (transportRequest && (transportRequest.status === 'NEW' || transportRequest.status === 'ACKNOWLEDGED')) {
+                await tx.salesOrderTransportRequest.update({
+                    where: { id: transportRequest.id },
+                    data: { status: 'CANCELLED' },
+                })
+                await this.notificationOutbox.emit(
+                    {
+                        eventType: SALES_NOTIFICATION_EVENTS.TRANSPORT_CANCELLED,
+                        aggregateType: 'SALES_TRANSPORT_REQUEST',
+                        aggregateId: transportRequest.id,
+                        dedupeKey: `${SALES_NOTIFICATION_EVENTS.TRANSPORT_CANCELLED}:${id}:recall-cycle${order.approvalCycle}`,
+                        payload: {
+                            entityType: 'SALES_TRANSPORT_REQUEST',
+                            entityId: transportRequest.id,
+                            workItemSourceType: 'SALES_TRANSPORT_REQUEST',
+                            workItemSourceId: transportRequest.id,
+                            orderNo: order.orderNo,
+                            resolvedActions: ['VIEW_SALES_TRANSPORT_REQUEST'],
+                            recipientPermissionCodes: [PERMISSIONS.operations.roadManage],
+                        },
+                    },
+                    tx,
+                )
+            }
             await this.events.record(tx, {
                 entityType: 'SALES_ORDER',
                 entityId: id,
@@ -1517,9 +2055,36 @@ export class SalesOrderWorkflowService {
             }
             await this.deliveries.voidOpenDeliveries(tx, id, actor, cancelReason)
             await this.reservations.releaseOrder(tx, id, actor, cancelReason)
+            // Hàng đơn này đã lấy của đơn khác quay về đúng đơn đó.
+            await this.holdReallocations.afterRecipientReleased(tx, id, actor)
             await tx.salesApprovalRequest.updateMany({
                 where: { salesOrderId: id, status: SalesApprovalStatus.PENDING },
                 data: { status: SalesApprovalStatus.CANCELLED },
+            })
+            // Hàng giữ và lệnh xuất của các lần rút đã nhả/hủy ở trên (chúng mang salesOrderId
+            // của đơn lô) — đóng luôn các phiếu rút đó, không để phiếu "Đã giữ hàng" trỏ vào
+            // một đơn đã hủy.
+            if (order.kind === SalesOrderKind.LOT) {
+                await this.withdrawals.cancelForLotOrder(tx, id, actor, cancelReason)
+            }
+            // Điều chỉnh đang chờ duyệt của một đơn đã hủy không còn gì để áp dụng.
+            await tx.salesOrderAdjustment.updateMany({
+                where: { salesOrderId: id, status: SalesApprovalStatus.PENDING },
+                data: {
+                    status: SalesApprovalStatus.CANCELLED,
+                    decidedById: actor.userId,
+                    decidedAt: new Date(),
+                    decisionNote: `Đơn đã hủy: ${cancelReason}`,
+                },
+            })
+            await tx.salesLotAdjustment.updateMany({
+                where: { position: { orderLine: { salesOrderId: id } }, status: SalesApprovalStatus.PENDING },
+                data: {
+                    status: SalesApprovalStatus.CANCELLED,
+                    decidedById: actor.userId,
+                    decidedAt: new Date(),
+                    decisionNote: `Đơn đã hủy: ${cancelReason}`,
+                },
             })
             await tx.salesOrder.update({
                 where: { id },

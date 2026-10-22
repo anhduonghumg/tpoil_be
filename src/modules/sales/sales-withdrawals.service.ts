@@ -162,6 +162,8 @@ export class SalesWithdrawalsService {
             issuedQty: string
             heldQty: string
             remainingQty: string
+            awaitingBackfillQty: string
+            withdrawableQty: string
         }> = []
         for (const line of lines) {
             const balance = await this.lots.balanceForLine(this.prisma, line.id)
@@ -180,6 +182,8 @@ export class SalesWithdrawalsService {
                 issuedQty: balance.issuedQty,
                 heldQty: balance.heldQty,
                 remainingQty: balance.remainingQty,
+                awaitingBackfillQty: balance.awaitingBackfillQty,
+                withdrawableQty: balance.withdrawableQty,
             })
         }
         return {
@@ -195,6 +199,17 @@ export class SalesWithdrawalsService {
     async create(dto: CreateWithdrawalDto, actor: ScopedActor) {
         const requestDate = dto.requestDate ? new Date(dto.requestDate) : new Date()
         if (Number.isNaN(requestDate.getTime())) throw new BadRequestException('REQUEST_DATE_INVALID')
+
+        // Rút lô chỉ có nghĩa khi đã có đơn lô để rút. Kiểm tra TRƯỚC khi ghi — không tạo
+        // phiếu treo cho khách chưa có lô, cũng không để lại phiếu nháp khi lô Sale chọn sai.
+        const sourceOrderIds = await this.commonSourceOrderIds(dto.customerPartyId, dto.lines)
+        if (!sourceOrderIds.length) throw await this.noSourceError(dto.customerPartyId)
+        if (dto.salesOrderId && !sourceOrderIds.includes(dto.salesOrderId)) {
+            throw new BadRequestException({
+                code: 'WITHDRAWAL_SOURCE_NOT_ELIGIBLE',
+                message: 'Đơn lô đã chọn không phục vụ được lần rút này (khác mặt hàng/kho hoặc không còn đủ hàng).',
+            })
+        }
 
         const id = await this.prisma.$transaction(async (tx) => {
             const customer = await tx.party.findUnique({
@@ -239,16 +254,60 @@ export class SalesWithdrawalsService {
             return request.id
         })
 
-        // Gắn lô nguồn ngay; Sale chọn sẵn thì tôn trọng, không thì lấy lô cũ nhất.
-        if (dto.salesOrderId) {
-            await this.selectSource(id, { salesOrderId: dto.salesOrderId }, actor)
-        } else {
-            await this.autoResolveSource(id, actor)
-        }
+        // Gắn lô nguồn ngay; Sale chọn sẵn thì tôn trọng, không thì lấy lô cũ nhất (FIFO).
+        await this.selectSource(id, { salesOrderId: dto.salesOrderId ?? sourceOrderIds[0] }, actor)
         // Lưu xong là đi thẳng vào chờ duyệt như đơn bán, không bắt bấm gửi thêm lần nữa.
-        // Phiếu chưa gắn được lô nguồn thì submit từ chối và phiếu nằm lại NEED_SOURCE —
-        // trả kèm lý do để màn hình nói được vì sao chưa gửi đi.
+        // Submit vẫn có thể từ chối (vd. hạn mức) — trả kèm lý do để màn hình nói được.
         return this.submitQuietly(id, actor)
+    }
+
+    /**
+     * Đơn lô phục vụ được MỌI dòng của phiếu: cùng khách, mặt hàng, kho và còn đủ hàng.
+     * `sourceCandidates` đã sắp lô cũ nhất trước và bộ lọc giữ nguyên thứ tự đó, nên phần
+     * tử đầu chính là lô vào trước (FIFO).
+     */
+    private async commonSourceOrderIds(
+        customerPartyId: string,
+        lines: Array<{ productId: string; warehouseId: string; requestedQty: number }>,
+    ) {
+        if (!lines?.length) return []
+        const perLine = await Promise.all(
+            lines.map((line) =>
+                this.sourceCandidates({
+                    customerPartyId,
+                    productId: line.productId,
+                    warehouseId: line.warehouseId,
+                    qty: Number(line.requestedQty),
+                }),
+            ),
+        )
+        const orderIdSets = perLine.map(
+            (result) => new Set(result.candidates.map((row) => row.salesOrderId)),
+        )
+        return [...orderIdSets[0]].filter((orderId) => orderIdSets.every((set) => set.has(orderId)))
+    }
+
+    /** Nói rõ là khách chưa có đơn lô nào, hay có lô nhưng không lô nào đủ cho lần rút này. */
+    private async noSourceError(customerPartyId: string) {
+        const activeLots = await this.prisma.salesOrder.count({
+            where: {
+                customerPartyId,
+                kind: SalesOrderKind.LOT,
+                status: SalesOrderStatus.CONFIRMED,
+            },
+        })
+        return new BadRequestException(
+            activeLots
+                ? {
+                      code: 'WITHDRAWAL_NO_ELIGIBLE_SOURCE',
+                      message:
+                          'Không có đơn lô nào của khách còn đủ hàng cùng mặt hàng/kho cho lần rút này — không thể tạo phiếu rút.',
+                  }
+                : {
+                      code: 'WITHDRAWAL_CUSTOMER_HAS_NO_LOT',
+                      message: 'Khách chưa có đơn lô đã duyệt — không thể tạo phiếu rút lô.',
+                  },
+        )
     }
 
     /**
@@ -269,76 +328,6 @@ export class SalesWithdrawalsService {
             this.logger.warn(`Phiếu rút ${id} chưa gửi duyệt được: ${message}`)
             return { ...(await this.detail(id)), submitBlockedReason: message }
         }
-    }
-
-    /** Proposes a source when exactly one lot fits; otherwise waits for sales to choose. */
-    private async autoResolveSource(id: string, actor: ScopedActor) {
-        const request = await this.prisma.salesLotWithdrawalRequest.findUniqueOrThrow({
-            where: { id },
-            include: { lines: true },
-        })
-        const perLine = await Promise.all(
-            request.lines.map((line) =>
-                this.sourceCandidates({
-                    customerPartyId: request.customerPartyId,
-                    productId: line.productId,
-                    warehouseId: line.warehouseId,
-                    qty: Number(line.requestedQty),
-                }),
-            ),
-        )
-        const orderIdSets = perLine.map(
-            (result) => new Set(result.candidates.map((row) => row.salesOrderId)),
-        )
-        const common = orderIdSets.length
-            ? [...orderIdSets[0]].filter((orderId) => orderIdSets.every((set) => set.has(orderId)))
-            : []
-
-        // Nhiều lô cùng phục vụ được thì lấy lô vào trước (FIFO). `candidates` đã sắp theo
-        // ngày đơn tăng dần, và `common` giữ nguyên thứ tự đó, nên phần tử đầu chính là lô
-        // cũ nhất phục vụ được MỌI dòng của phiếu.
-        if (common.length >= 1) {
-            return this.selectSource(id, { salesOrderId: common[0] }, actor)
-        }
-
-        // Zero matches: park the request. Never invent a lot order, never turn it into a
-        // one-off order, never draw from another customer's lot (spec §6).
-        if (common.length === 0) {
-            await this.prisma.$transaction(async (tx) => {
-                await tx.salesLotWithdrawalRequest.update({
-                    where: { id },
-                    data: { status: SalesWithdrawalStatus.NEED_SOURCE, version: { increment: 1 } },
-                })
-                await this.events.record(tx, {
-                    entityType: 'SALES_WITHDRAWAL',
-                    entityId: id,
-                    eventType: 'NEED_SOURCE',
-                    toStatus: SalesWithdrawalStatus.NEED_SOURCE,
-                    actorId: actor.userId,
-                })
-                await this.notificationOutbox.emit(
-                    {
-                        eventType: SALES_NOTIFICATION_EVENTS.WITHDRAWAL_NEED_SOURCE,
-                        aggregateType: 'SALES_WITHDRAWAL',
-                        aggregateId: id,
-                        dedupeKey: `${SALES_NOTIFICATION_EVENTS.WITHDRAWAL_NEED_SOURCE}:${id}:v${request.version}`,
-                        payload: {
-                            entityType: 'SALES_WITHDRAWAL',
-                            entityId: id,
-                            workItemSourceType: 'SALES_WITHDRAWAL',
-                            workItemSourceId: id,
-                            actionRequired: true,
-                            sourceVersion: request.version,
-                            requestNo: request.requestNo,
-                            recipientUserIds: request.createdById ? [request.createdById] : [],
-                        },
-                    },
-                    tx,
-                )
-            })
-        }
-        // Chỉ còn đường này khi không có lô nào khớp — phiếu vừa được chuyển NEED_SOURCE.
-        return this.detail(id)
     }
 
     async selectSource(id: string, dto: SelectWithdrawalSourceDto, actor: ScopedActor) {
@@ -433,6 +422,7 @@ export class SalesWithdrawalsService {
                         message: `Tổng số lượng rút vượt số còn có thể rút của lô (${balance?.remainingQty ?? 0}).`,
                     })
                 }
+                await this.ensureWithdrawableAfterBackfill(tx, salesOrderLineId, balance, requestedQty, actor)
             }
             for (const match of matches) {
                 await tx.salesLotWithdrawalRequestLine.update({
@@ -495,6 +485,17 @@ export class SalesWithdrawalsService {
                     message: 'Phải chọn đơn lô nguồn trước khi gửi kiểm duyệt.',
                 })
             }
+            // Lô nguồn chọn lúc trước có thể đã bị hủy/hoàn tất/trả về chờ duyệt từ đó tới giờ.
+            if (
+                request.salesOrder &&
+                (request.salesOrder.kind !== SalesOrderKind.LOT ||
+                    request.salesOrder.status !== SalesOrderStatus.CONFIRMED)
+            ) {
+                throw new BadRequestException({
+                    code: 'WITHDRAWAL_SOURCE_NOT_ACTIVE_LOT',
+                    message: `Đơn lô nguồn ${request.salesOrder.orderNo} không còn hoạt động (${request.salesOrder.status}) — chọn lô nguồn khác.`,
+                })
+            }
             if (!request.vehiclePlate || !request.driverName) {
                 throw new BadRequestException({
                     code: 'VEHICLE_DRIVER_REQUIRED',
@@ -527,6 +528,7 @@ export class SalesWithdrawalsService {
                         message: `Số còn có thể rút chỉ còn ${balance?.remainingQty ?? 0}.`,
                     })
                 }
+                await this.ensureWithdrawableAfterBackfill(tx, salesOrderLineId, balance, requestedQty, actor)
             }
 
             const cycle = request.approvalCycle + 1
@@ -710,6 +712,52 @@ export class SalesWithdrawalsService {
     }
 
     /** Holds stock for the approved draw and hands one job to each warehouse. */
+    /**
+     * Khách đơn lô rút cả phần đang chờ bù (hàng khách chưa rút đã được bán vượt cho đơn khác):
+     * kho còn hàng dư thì bù ngay bằng hàng đó để khách rút được; không đủ thì chặn rõ ràng.
+     */
+    private async ensureWithdrawableAfterBackfill(
+        tx: Prisma.TransactionClient,
+        salesOrderLineId: string,
+        balance: { withdrawableQty: string; awaitingBackfillQty: string },
+        requestedQty: Prisma.Decimal,
+        actor: ScopedActor,
+    ) {
+        if (
+            !new Prisma.Decimal(balance.awaitingBackfillQty).greaterThan(0) ||
+            !requestedQty.greaterThan(balance.withdrawableQty)
+        ) {
+            return
+        }
+        const line = await tx.salesOrderLine.findUniqueOrThrow({
+            where: { id: salesOrderLineId },
+            select: { salesOrderId: true },
+        })
+        await this.reservations.topUpIfAwaitingBackfill(tx, line.salesOrderId, actor)
+        const refreshed = await this.lots.balanceForLine(tx, salesOrderLineId)
+        this.assertNotAwaitingBackfill(refreshed ?? balance, requestedQty)
+    }
+
+    /**
+     * Phần lô đang chờ bù (hàng giữ đã phân bổ lại cho đơn khác) chưa rút được: chặn ngay lúc
+     * lưu phiếu rút thay vì để phiếu đi tới bước duyệt rồi mới báo thiếu hàng giữ.
+     */
+    private assertNotAwaitingBackfill(
+        balance: { withdrawableQty: string; awaitingBackfillQty: string },
+        requestedQty: Prisma.Decimal,
+    ) {
+        if (!new Prisma.Decimal(balance.awaitingBackfillQty).greaterThan(0)) return
+        if (!requestedQty.greaterThan(balance.withdrawableQty)) return
+        throw new BadRequestException({
+            code: 'WITHDRAWAL_AWAITING_BACKFILL',
+            message: `Chỉ rút được tối đa ${balance.withdrawableQty}. Còn ${balance.awaitingBackfillQty} đang chờ bù hàng (đã phân bổ lại cho đơn khác); nếu kho đã có hàng tự do, bấm "Bù ngay" ở tab Chờ bù.`,
+            detail: {
+                withdrawableQty: balance.withdrawableQty,
+                awaitingBackfillQty: balance.awaitingBackfillQty,
+            },
+        })
+    }
+
     private async reserveAndDispatch(tx: Prisma.TransactionClient, id: string, actor: ScopedActor) {
         const request = await tx.salesLotWithdrawalRequest.findUniqueOrThrow({
             where: { id },
@@ -730,6 +778,12 @@ export class SalesWithdrawalsService {
                 customer: { select: { name: true } },
             },
         })
+
+        // Đơn lô đang chờ bù (hàng giữ của nó đã được phân bổ lại cho đơn khác): thử bù ngay
+        // bằng tồn tự do trước khi xét lượng giữ có đủ cho lần rút này không.
+        if (request.salesOrderId) {
+            await this.reservations.topUpIfAwaitingBackfill(tx, request.salesOrderId, actor)
+        }
 
         // Đơn lô đã giữ toàn bộ tồn khi duyệt. Chuyển đúng lượng giữ của đơn sang phiếu
         // rút để không giữ hai lần; nếu đổi kho trong cùng khu vực thì chỉ cho chuyển khi
@@ -759,9 +813,17 @@ export class SalesWithdrawalsService {
                 new Prisma.Decimal(0),
             )
             if (heldTotal.lessThan(requestedQty)) {
+                const awaitingBackfill = await this.reservations.awaitingBackfillQty(tx, line.salesOrderLineId!)
                 throw new BadRequestException({
                     code: 'LOT_MASTER_RESERVATION_INSUFFICIENT',
-                    message: `Dòng ${line.lineNo}: lượng đã giữ cho đơn lô không còn đủ để rút.`,
+                    message: awaitingBackfill.greaterThan(0)
+                        ? `Dòng ${line.lineNo}: chỉ rút được tối đa ${heldTotal.toString()}. Còn ${awaitingBackfill.toString()} đang chờ bù hàng (đã phân bổ lại cho đơn khác).`
+                        : `Dòng ${line.lineNo}: lượng đã giữ cho đơn lô không còn đủ để rút.`,
+                    detail: {
+                        heldQty: heldTotal.toString(),
+                        requestedQty: requestedQty.toString(),
+                        awaitingBackfillQty: awaitingBackfill.toString(),
+                    },
                 })
             }
 
@@ -962,6 +1024,189 @@ export class SalesWithdrawalsService {
         return SalesWithdrawalStatus.ISSUED
     }
 
+    /**
+     * Kho hủy một lệnh xuất ĐÃ GHI NHẬN của lần rút (voidPosted). Lượng đã rút đã được trả về
+     * lô và hàng đã quay lại kho; ở đây đồng bộ phần còn lại của lần rút:
+     *   - Có lệnh xuất bổ sung: giữ hàng lại dưới chính phiếu rút (ghi nhận xuất chỉ tiêu
+     *     hàng giữ của phiếu rút), phiếu quay về "Kho đang xuất".
+     *   - Không có: lần rút coi như chưa xảy ra với phần đó — đơn lô giữ lại phần vừa trả về;
+     *     phiếu hết lệnh xuất nào còn hiệu lực thì hủy, còn thì tính lại trạng thái.
+     */
+    async onDeliveryVoided(
+        tx: Prisma.TransactionClient,
+        withdrawalRequestId: string,
+        revisionDeliveryId: string | null,
+        actor: ScopedActor,
+    ) {
+        const request = await tx.salesLotWithdrawalRequest.findUniqueOrThrow({
+            where: { id: withdrawalRequestId },
+            include: {
+                lines: {
+                    include: {
+                        warehouse: { select: { legalEntity: { select: { partyId: true } } } },
+                        orderLine: { select: { supplySource: true, preferredSupplierPartyId: true } },
+                    },
+                },
+                deliveries: { select: { id: true, status: true } },
+                salesOrder: { select: { legalEntityId: true } },
+            },
+        })
+
+        let nextStatus: SalesWithdrawalStatus
+        if (revisionDeliveryId) {
+            const revision = await tx.salesDelivery.findUniqueOrThrow({
+                where: { id: revisionDeliveryId },
+                include: { lines: true },
+            })
+            const period = `${String(request.requestDate.getUTCFullYear()).slice(-2)}${String(request.requestDate.getUTCMonth() + 1).padStart(2, '0')}`
+            const sequence = await tx.documentSequence.upsert({
+                where: { moduleCode_period: { moduleCode: 'SALES_RESERVATION', period } },
+                create: { moduleCode: 'SALES_RESERVATION', period, currentNo: 1 },
+                update: { currentNo: { increment: 1 } },
+            })
+            const reservation = await tx.inventoryReservation.create({
+                data: {
+                    reservationNo: `GH${period}${String(sequence.currentNo).padStart(4, '0')}`,
+                    legalEntityId: request.salesOrder!.legalEntityId,
+                    customerPartyId: request.customerPartyId,
+                    salesOrderId: request.salesOrderId,
+                    withdrawalRequestId,
+                    expiresAt: null,
+                    note: `Giữ hàng cho lệnh xuất bổ sung của phiếu rút ${request.requestNo}`,
+                },
+                select: { id: true },
+            })
+            let lineNo = 0
+            for (const deliveryLine of revision.lines) {
+                const requestLine = request.lines.find(
+                    (line) =>
+                        line.salesOrderLineId === deliveryLine.salesOrderLineId &&
+                        line.warehouseId === revision.warehouseId,
+                )
+                if (!requestLine) {
+                    throw new BadRequestException({
+                        code: 'WITHDRAWAL_REVISION_LINE_NOT_FOUND',
+                        message: `Lệnh xuất bổ sung dòng ${deliveryLine.lineNo} không khớp dòng nào của phiếu rút ${request.requestNo}.`,
+                    })
+                }
+                const result = await this.reservations.reserveWithdrawalLine(tx, {
+                    reservationId: reservation.id,
+                    startLineNo: lineNo,
+                    warehouseId: revision.warehouseId,
+                    productId: requestLine.productId,
+                    ownerPartyId: requestLine.warehouse.legalEntity.partyId,
+                    salesOrderLineId: deliveryLine.salesOrderLineId,
+                    withdrawalRequestLineId: requestLine.id,
+                    requestedQty: deliveryLine.plannedActualQty,
+                    requestedV15Qty: deliveryLine.plannedV15Qty,
+                    supplySource: requestLine.orderLine!.supplySource,
+                    supplierPartyId: requestLine.orderLine!.preferredSupplierPartyId,
+                    actorId: actor.userId,
+                    idempotencyPrefix: `withdrawal:${withdrawalRequestId}:revision:${revisionDeliveryId}`,
+                })
+                lineNo = result.lineNo
+                if (result.shortageQty.greaterThan(0)) {
+                    throw new BadRequestException({
+                        code: 'WITHDRAWAL_REVISION_STOCK_INSUFFICIENT',
+                        message: `Không đủ tồn để giữ hàng cho lệnh xuất bổ sung (thiếu ${result.shortageQty.toString()}).`,
+                    })
+                }
+            }
+            nextStatus = SalesWithdrawalStatus.WAREHOUSE_PROCESSING
+        } else {
+            // Phần vừa trả về lô lại thuộc cam kết của đơn lô: giữ lại cho đơn lô.
+            if (request.salesOrderId) await this.reservations.reserveOrder(tx, request.salesOrderId, actor)
+            const live = request.deliveries.filter((row) => row.status !== SalesDeliveryStatus.VOIDED)
+            nextStatus = !live.length
+                ? SalesWithdrawalStatus.CANCELLED
+                : live.every((row) => row.status === SalesDeliveryStatus.POSTED)
+                  ? SalesWithdrawalStatus.ISSUED
+                  : SalesWithdrawalStatus.WAREHOUSE_PROCESSING
+        }
+
+        if (nextStatus !== request.status) {
+            await tx.salesLotWithdrawalRequest.update({
+                where: { id: withdrawalRequestId },
+                data: {
+                    status: nextStatus,
+                    ...(nextStatus === SalesWithdrawalStatus.CANCELLED
+                        ? { cancelledAt: new Date(), cancelledById: actor.userId }
+                        : {}),
+                    version: { increment: 1 },
+                },
+            })
+            await this.events.record(tx, {
+                entityType: 'SALES_WITHDRAWAL',
+                entityId: withdrawalRequestId,
+                eventType: 'DELIVERY_VOIDED',
+                fromStatus: request.status,
+                toStatus: nextStatus,
+                actorId: actor.userId,
+                metadata: { revisionDeliveryId },
+            })
+        }
+        return nextStatus
+    }
+
+    /**
+     * Đơn lô bị hủy: mọi lần rút còn dở của nó hủy theo. Hàng giữ và lệnh xuất của các lần
+     * rút đã được nhả/hủy cùng đơn (chúng mang salesOrderId của đơn lô); ở đây chỉ đóng phiếu
+     * và yêu cầu duyệt để không còn phiếu "Đã giữ hàng" trỏ vào một đơn đã hủy.
+     */
+    async cancelForLotOrder(tx: Prisma.TransactionClient, salesOrderId: string, actor: ScopedActor, reason: string) {
+        const open = await tx.salesLotWithdrawalRequest.findMany({
+            where: {
+                salesOrderId,
+                status: { notIn: [SalesWithdrawalStatus.ISSUED, SalesWithdrawalStatus.CANCELLED] },
+            },
+            select: { id: true, requestNo: true, status: true, version: true, createdById: true },
+        })
+        if (!open.length) return 0
+        const ids = open.map((row) => row.id)
+        await tx.salesApprovalRequest.updateMany({
+            where: { withdrawalRequestId: { in: ids }, status: SalesApprovalStatus.PENDING },
+            data: { status: SalesApprovalStatus.CANCELLED },
+        })
+        await tx.salesLotWithdrawalRequest.updateMany({
+            where: { id: { in: ids } },
+            data: {
+                status: SalesWithdrawalStatus.CANCELLED,
+                cancelledAt: new Date(),
+                cancelledById: actor.userId,
+                version: { increment: 1 },
+            },
+        })
+        for (const row of open) {
+            await this.events.record(tx, {
+                entityType: 'SALES_WITHDRAWAL',
+                entityId: row.id,
+                eventType: 'CANCEL',
+                fromStatus: row.status,
+                toStatus: SalesWithdrawalStatus.CANCELLED,
+                actorId: actor.userId,
+                reason,
+            })
+            await this.notificationOutbox.emit(
+                {
+                    eventType: SALES_NOTIFICATION_EVENTS.WITHDRAWAL_CANCELLED,
+                    aggregateType: 'SALES_WITHDRAWAL',
+                    aggregateId: row.id,
+                    dedupeKey: `${SALES_NOTIFICATION_EVENTS.WITHDRAWAL_CANCELLED}:${row.id}:v${row.version + 1}`,
+                    payload: {
+                        entityType: 'SALES_WITHDRAWAL',
+                        entityId: row.id,
+                        requestNo: row.requestNo,
+                        reasonSummary: reason,
+                        recipientUserIds: row.createdById ? [row.createdById] : [],
+                        excludeUserIds: actor.userId ? [actor.userId] : [],
+                    },
+                },
+                tx,
+            )
+        }
+        return open.length
+    }
+
     async cancel(id: string, dto: CancelWithdrawalDto, actor: ScopedActor) {
         await this.prisma.$transaction(async (tx) => {
             const request = await tx.salesLotWithdrawalRequest.findUnique({
@@ -1075,12 +1320,29 @@ export class SalesWithdrawalsService {
     async list(query: ListWithdrawalsQueryDto) {
         const page = Math.max(query.page ?? 1, 1)
         const limit = Math.min(Math.max(query.limit ?? 20, 1), 100)
-        const where: Prisma.SalesLotWithdrawalRequestWhereInput = {
-            status: query.status ? (query.status as SalesWithdrawalStatus) : undefined,
+        const keyword = query.keyword?.trim()
+        const contains = keyword ? { contains: keyword, mode: Prisma.QueryMode.insensitive } : undefined
+        // Bộ lọc chung trừ trạng thái: dùng cho cả danh sách lẫn số đếm trên từng tab.
+        const scope: Prisma.SalesLotWithdrawalRequestWhereInput = {
             customerPartyId: query.customerPartyId ?? undefined,
             salesOrderId: query.salesOrderId ?? undefined,
+            ...(contains
+                ? {
+                      OR: [
+                          { requestNo: contains },
+                          { vehiclePlate: contains },
+                          { salesOrder: { orderNo: contains } },
+                          { customer: { code: contains } },
+                          { customer: { name: contains } },
+                      ],
+                  }
+                : {}),
         }
-        const [rows, total] = await this.prisma.$transaction([
+        const where: Prisma.SalesLotWithdrawalRequestWhereInput = {
+            ...scope,
+            status: query.status ? (query.status as SalesWithdrawalStatus) : undefined,
+        }
+        const [rows, total, counts] = await this.prisma.$transaction([
             this.prisma.salesLotWithdrawalRequest.findMany({
                 where,
                 include: detailInclude,
@@ -1089,8 +1351,17 @@ export class SalesWithdrawalsService {
                 take: limit,
             }),
             this.prisma.salesLotWithdrawalRequest.count({ where }),
+            this.prisma.salesLotWithdrawalRequest.groupBy({
+                by: ['status'],
+                where: scope,
+                orderBy: { status: 'asc' },
+                _count: { _all: true },
+            }),
         ])
-        return { items: rows, total, page, limit }
+        const byStatus = Object.fromEntries(
+            counts.map((row) => [row.status, (row._count as { _all: number })._all]),
+        ) as Partial<Record<SalesWithdrawalStatus, number>>
+        return { items: rows, total, page, limit, byStatus }
     }
 
     async detail(id: string) {

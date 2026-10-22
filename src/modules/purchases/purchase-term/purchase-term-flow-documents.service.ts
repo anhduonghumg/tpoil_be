@@ -11,6 +11,7 @@ import {
     TermSettlementAdjustmentType,
 } from '@prisma/client'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
+import { PaymentPlansService } from 'src/modules/purchases/commercial-payments/payment-plans.service'
 import {
     CreateTermBankInstructionDto,
     CreateTermPaymentRequestDto,
@@ -20,7 +21,10 @@ import {
 
 @Injectable()
 export class PurchaseTermFlowDocumentsService {
-    constructor(private readonly prisma: PrismaService) {}
+    constructor(
+        private readonly prisma: PrismaService,
+        private readonly paymentPlans: PaymentPlansService,
+    ) {}
 
     private toDate(value?: string | null): Date {
         return value ? new Date(`${value}T00:00:00.000Z`) : new Date()
@@ -74,21 +78,26 @@ export class PurchaseTermFlowDocumentsService {
             return existing
         }
 
-        return this.prisma.purchaseTermPaymentRequest.create({
-            data: {
-                purchaseOrderId,
-                orderDocumentId: document.id,
-                sourcePricingStageId: document.sourcePricingStageId,
-                requestNo: dto.requestNo?.trim() || `${order.orderNo}-DNTT`,
-                requestDate: this.toDate(dto.requestDate),
-                supplierName: order.supplier?.name || document.supplierName,
-                content: dto.content?.trim() || `Đề nghị thanh toán đơn đặt hàng ${document.documentNo}`,
-                amountVnd: new Prisma.Decimal(dto.amountVnd ?? document.totalAmountVnd ?? 0),
-                currency: 'VND',
-                paymentDeadline: dto.paymentDeadline ? this.toDate(dto.paymentDeadline) : null,
-                status: TermPaymentRequestStatus.SUBMITTED,
-                note: dto.note?.trim() || null,
-            },
+        return this.prisma.$transaction(async (tx) => {
+            const request = await tx.purchaseTermPaymentRequest.create({
+                data: {
+                    purchaseOrderId,
+                    orderDocumentId: document.id,
+                    sourcePricingStageId: document.sourcePricingStageId,
+                    requestNo: dto.requestNo?.trim() || `${order.orderNo}-DNTT`,
+                    requestDate: this.toDate(dto.requestDate),
+                    supplierName: order.supplier?.name || document.supplierName,
+                    content: dto.content?.trim() || `Đề nghị thanh toán đơn đặt hàng ${document.documentNo}`,
+                    amountVnd: new Prisma.Decimal(dto.amountVnd ?? document.totalAmountVnd ?? 0),
+                    currency: 'VND',
+                    paymentDeadline: dto.paymentDeadline ? this.toDate(dto.paymentDeadline) : null,
+                    // Ngân hàng lập kế hoạch thanh toán, giám đốc duyệt xong mới đưa vào bảng kê.
+                    status: TermPaymentRequestStatus.PENDING_BANK_PLAN,
+                    note: dto.note?.trim() || null,
+                },
+            })
+            await this.paymentPlans.notifyRequestSent(tx, request.id)
+            return request
         })
     }
 

@@ -141,7 +141,12 @@ export class SalesReconciliationService {
 
         for (const { delivery, line } of postedLines) {
             if (reconciliation.lines.some((row) => row.salesDeliveryLineId === line.id)) continue
-            const orderedQty = new Prisma.Decimal(orderedByLine.get(line.salesOrderLineId) ?? 0)
+            // Lệnh xuất bổ sung (khách tăng lượng sau khi đã xuất) chỉ chở phần tăng: đối chiếu
+            // với chính lượng kế hoạch của nó, không với cả dòng đơn — nếu không dòng này luôn
+            // lệch và chặn luôn việc lập hóa đơn.
+            const orderedQty = delivery.salesOrderAdjustmentId
+                ? new Prisma.Decimal(line.plannedActualQty)
+                : new Prisma.Decimal(orderedByLine.get(line.salesOrderLineId) ?? 0)
             const actualQty = new Prisma.Decimal(line.actualQty ?? 0)
             const created = await tx.salesReconciliationLine.create({
                 data: {
@@ -334,6 +339,18 @@ export class SalesReconciliationService {
             },
             tx,
         )
+    }
+
+    /**
+     * Cho màn hình: đơn/phiếu rút chưa xuất lần nào thì chưa có bản đối soát — đó là trạng
+     * thái bình thường, trả null thay vì 404 để console trình duyệt không báo lỗi giả.
+     */
+    async findDetail(target: SalesReconciliationTarget) {
+        const exists = await this.prisma.salesReconciliation.findFirst({
+            where: this.targetWhere(target),
+            select: { id: true },
+        })
+        return exists ? this.detail(target) : null
     }
 
     async detail(target: SalesReconciliationTarget) {

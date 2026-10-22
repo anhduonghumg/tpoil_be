@@ -1,10 +1,11 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
-import { MasterStatus, PartyRoleType, Prisma, WarehousePartyRole } from '@prisma/client'
+import { FuelProductGroup, MasterStatus, PartyRoleType, Prisma, WarehousePartyRole } from '@prisma/client'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { CreateSupplierLocationDto } from './dto/create-supplier-location.dto'
 import { UpdateSupplierLocationDto } from './dto/update-supplier-location.dto'
 import { ListSupplierLocationsDto } from './dto/list-supplier-locations.dto'
 import { CreateWarehouseAreaDto, UpdateWarehouseAreaDto } from './dto/warehouse-area.dto'
+import { SaveWarehouseLossRatesDto } from './dto/warehouse-loss-rate.dto'
 
 const activeAssignmentWhere = { validTo: null, role: WarehousePartyRole.OPERATOR } as const
 
@@ -69,6 +70,52 @@ export class SupplierLocationsService {
                   },
               }
             : {}
+    }
+
+    /** Bảng tỷ lệ hao hụt rút hàng: mỗi kho đang dùng một dòng, tỷ lệ dầu và xăng riêng. */
+    async listLossRates() {
+        const warehouses = await this.prisma.warehouse.findMany({
+            where: { status: MasterStatus.ACTIVE },
+            orderBy: { name: 'asc' },
+            select: {
+                id: true,
+                code: true,
+                name: true,
+                lossRates: { select: { productGroup: true, withdrawLossRatePercent: true, note: true } },
+            },
+        })
+        return warehouses.map((warehouse) => {
+            const rateOf = (group: FuelProductGroup) => {
+                const rate = warehouse.lossRates.find((item) => item.productGroup === group)
+                return rate ? Number(rate.withdrawLossRatePercent) : null
+            }
+            return {
+                warehouseId: warehouse.id,
+                warehouseCode: warehouse.code,
+                warehouseName: warehouse.name,
+                dieselLossRatePercent: rateOf(FuelProductGroup.DIESEL),
+                gasolineLossRatePercent: rateOf(FuelProductGroup.GASOLINE),
+            }
+        })
+    }
+
+    async saveLossRates(dto: SaveWarehouseLossRatesDto) {
+        await this.prisma.$transaction(async (tx) => {
+            for (const item of dto.items) {
+                const key = { warehouseId_productGroup: { warehouseId: item.warehouseId, productGroup: item.productGroup } }
+                if (item.withdrawLossRatePercent === null || item.withdrawLossRatePercent === undefined) {
+                    await tx.warehouseLossRate.deleteMany({ where: { warehouseId: item.warehouseId, productGroup: item.productGroup } })
+                    continue
+                }
+                const rate = new Prisma.Decimal(item.withdrawLossRatePercent)
+                await tx.warehouseLossRate.upsert({
+                    where: key,
+                    create: { warehouseId: item.warehouseId, productGroup: item.productGroup, withdrawLossRatePercent: rate },
+                    update: { withdrawLossRatePercent: rate },
+                })
+            }
+        })
+        return this.listLossRates()
     }
 
     async listAreas(isActive?: boolean) {

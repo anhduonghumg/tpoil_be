@@ -1,0 +1,36 @@
+.warehouse-reservation-page .table-filter-toolbar { margin-bottom: 0; }
+.reservation-search-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.reservation-search { width: 260px; }
+.reservation-status { width: 165px; }
+.reservation-result-meta { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; margin-bottom: 8px; color: #596579; font-size: 12px; }
+.reservation-stack { display: flex; flex-direction: column; gap: 3px; white-space: normal; overflow-wrap: anywhere; }
+.reservation-wrap { white-space: normal; overflow-wrap: anywhere; }
+.reservation-unit { color: #6b7f9e; font-size: 11px; font-weight: 400; }
+.reservation-pagination { display: flex; justify-content: flex-end; margin-top: 12px; }
+.reservation-order-link { display: inline-block; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.reservation-cards { display: grid; gap: 10px; }
+.reservation-card { padding: 14px; border: 1px solid #dce5f2; border-radius: 8px; background: #fff; min-width: 0; }
+.reservation-card-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 8px; }
+.reservation-card-heading strong { min-width: 0; overflow-wrap: anywhere; }
+.reservation-card-heading .ant-tag { margin: 0; flex-shrink: 0; }
+.reservation-card-products { margin: 12px 0; padding: 10px; background: #eef4ff; border-radius: 6px; display: grid; gap: 8px; }
+.reservation-card-products > div { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; }
+.reservation-card-products span { overflow-wrap: anywhere; }
+.reservation-card-footer { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+.reservation-card-footer .ant-btn, .reservation-card-footer .reservation-order-link { min-height: 44px; display: inline-flex; align-items: center; }
+.reservation-release-summary .reservation-stack { align-items: flex-start; }
+.reservation-release-summary .data-grid-sub { display: inline; }
+.reservation-form-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.reservation-form-row .ant-input-number, .reservation-form-row .ant-picker { width: 100%; }
+@media (max-width: 767px) {
+  .warehouse-reservation-page .table-filter-toolbar-left { width: 100%; }
+  .warehouse-reservation-page .table-filter-toolbar-right { margin-left: auto; }
+  .reservation-search-controls { display: grid; grid-template-columns: minmax(0, 1fr) 145px; width: 100%; }
+  .reservation-search, .reservation-status { width: 100%; min-width: 0; }
+  .warehouse-reservation-page .table-filter-toolbar .ant-btn, .warehouse-reservation-page .ant-alert-action .ant-btn, .reservation-create-modal .ant-modal-footer .ant-btn { min-width: 44px; min-height: 44px; }
+  .warehouse-reservation-page .table-filter-toolbar .ant-select-selector { min-height: 44px; }
+  .warehouse-reservation-page .ant-alert { flex-wrap: wrap; gap: 8px; }
+  .reservation-pagination { justify-content: center; }
+  .reservation-form-row { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .reservation-create-modal .ant-modal-content { padding: 16px; }
+}

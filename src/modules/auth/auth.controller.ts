@@ -1,9 +1,10 @@
-import { Body, Controller, Get, HttpCode, Post, Req, Res, UseGuards } from '@nestjs/common'
+import { Body, Controller, Get, HttpCode, Patch, Post, Req, Res, UseGuards } from '@nestjs/common'
 import { LoggedInGuard } from './guards/logged-in.guard'
 import { LoginDto } from './dto/login.dto'
 import { AuthService } from './auth.service'
 import { AuthGuard } from '@nestjs/passport'
 import { PinoLogger } from 'nestjs-pino'
+import { ChangePasswordDto, UpdateProfileDto } from './dto/profile.dto'
 // import path from 'path'
 
 @Controller('auth')
@@ -59,5 +60,17 @@ export class AuthController {
     @Get('me')
     me(@Req() req) {
         return req.user
+    }
+
+    @UseGuards(LoggedInGuard)
+    @Patch('me')
+    updateProfile(@Req() req: { user: { id: string } }, @Body() dto: UpdateProfileDto) {
+        return this.auth.updateProfile(req.user.id, dto.name)
+    }
+
+    @UseGuards(LoggedInGuard)
+    @Patch('me/password')
+    changePassword(@Req() req: { user: { id: string } }, @Body() dto: ChangePasswordDto) {
+        return this.auth.changePassword(req.user.id, dto.currentPassword, dto.newPassword)
     }
 }

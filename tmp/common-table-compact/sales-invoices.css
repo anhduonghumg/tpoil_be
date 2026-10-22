@@ -1,0 +1,7 @@
+.invoice-filter-panel { width: min(320px, calc(100vw - 56px)); display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.mobile-list-tool-panel .invoice-filter-panel { width: 100%; }
+.invoice-filter-panel details { min-width: 0; }
+.invoice-filter-panel summary { cursor: pointer; font-size: 12px; color: #596579; padding-block: 6px; }
+.invoice-filter-panel .ant-select { width: 100%; }
+.invoice-mobile-row-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.sales-invoices-page .ant-alert { flex-wrap: wrap; gap: 8px; }

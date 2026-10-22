@@ -1,5 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
-import { Prisma, PurchaseBizType, PricingStageType, TermOrderDocumentSourceType, TermOrderDocumentStatus } from '@prisma/client'
+import { Prisma, PurchaseBizType, PurchaseOrderStatus, PricingStageType, TermOrderDocumentSourceType, TermOrderDocumentStatus } from '@prisma/client'
 import { createHash } from 'crypto'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { GenerateTermOrderDocumentDto, PrintTermOrderDocumentsDto } from './dto/print-term-order-documents.dto'
@@ -28,6 +28,14 @@ export class PurchaseTermOrderDocumentsService {
                     status: TermOrderDocumentStatus.SUPERSEDED,
                 },
             })
+
+            // Luồng TERM không có bước duyệt riêng: lập đơn đặt hàng là chốt đơn, mở bước giao nhận.
+            if (order.status === PurchaseOrderStatus.DRAFT) {
+                await tx.purchaseOrder.update({
+                    where: { id: purchaseOrderId },
+                    data: { status: PurchaseOrderStatus.APPROVED },
+                })
+            }
 
             const snapshot = this.buildSnapshot(order, options)
 
@@ -346,6 +354,7 @@ export class PurchaseTermOrderDocumentsService {
             appendixNo: null,
             deliveryTimeText: order.expectedDate ? `Dự kiến ngày ${this.formatShortDate(order.expectedDate)}` : null,
             deliveryLocation: this.buildDeliveryLocation(order, options.deliveryMode),
+            deliveryMode: options.deliveryMode ?? null,
             paymentMethodText,
             priceBasisNote: this.buildOriginPriceBasisNote(options.originSource, args.priceBasisNote),
             officialPriceNote: 'Đơn giá thanh toán sẽ điều chỉnh khi có giá chính thức của nhà máy',

@@ -18,6 +18,7 @@ enum BackgroundJobType {
   PRICE_BULLETIN_IMPORT_PDF
   SUPPLIER_INVOICE_IMPORT_PDF
   PURCHASE_ORDER_PRINT_BATCH
+  SALES_INVOICE_ISSUE_BATCH
 }
 
 enum BackgroundJobStatus {
@@ -424,6 +425,12 @@ enum SalesInvoiceDocumentType {
   REPLACEMENT
 }
 
+/// Chiều của hóa đơn điều chỉnh: số tiền lưu luôn dương, chiều nói nó cộng hay trừ.
+enum SalesInvoiceAdjustmentDirection {
+  INCREASE
+  DECREASE
+}
+
 enum ReceivableOpenItemStatus {
   OPEN
   PARTIALLY_SETTLED
@@ -514,6 +521,12 @@ enum TermOrderDocumentSourceType {
   DIRECT
 }
 
+/// Nơi giao nhận hàng TERM: tại nhà máy (bill) hay tại kho của mình.
+enum TermDeliveryMode {
+  FACTORY
+  WAREHOUSE
+}
+
 enum TermOrderDocumentStatus {
   ACTIVE
   SUPERSEDED
@@ -527,7 +540,12 @@ enum TermPurchaseFlowType {
 
 enum TermPaymentRequestStatus {
   DRAFT
+  /// Mua hàng đã gửi, chờ ngân hàng lập kế hoạch thanh toán.
+  PENDING_BANK_PLAN
+  /// Kế hoạch thanh toán đã gửi, chờ giám đốc duyệt.
   PENDING_DIRECTOR_APPROVAL
+  /// Đề nghị và kế hoạch đã được duyệt, sẵn sàng chi theo từng đợt.
+  APPROVED
   DIRECTOR_REJECTED
   SUBMITTED
   BANK_VERIFIED
@@ -537,6 +555,26 @@ enum TermPaymentRequestStatus {
   PARTIALLY_PAID
   PAID
   CANCELLED
+}
+
+enum PaymentPlanStatus {
+  DRAFT
+  PENDING_APPROVAL
+  APPROVED
+  REJECTED
+}
+
+enum PaymentPlanMethod {
+  /// Chuyển khoản từ tài khoản công ty.
+  TRANSFER
+  /// Ngân hàng cho vay giải ngân về tài khoản công ty rồi chuyển cho nhà cung cấp.
+  DISBURSEMENT
+}
+
+enum PaymentPlanLineStatus {
+  PLANNED
+  PARTIALLY_PAID
+  PAID
 }
 
 enum TermBankInstructionStatus {
@@ -901,6 +939,7 @@ enum InventoryPostingKind {
   ADJUSTMENT
   SALES_ISSUE
   REVERSAL
+  SALES_RETURN
 }
 
 enum InventoryPostingStatus {
@@ -2199,6 +2238,7 @@ model PurchaseTermOrderDocument {
   appendixNo        String?
   deliveryTimeText  String?
   deliveryLocation  String?
+  deliveryMode      TermDeliveryMode?
   paymentMethodText String?
 
   priceBasisNote    String?
@@ -2295,6 +2335,7 @@ model PurchaseTermPaymentRequest {
   bankInstructions PurchaseTermBankInstruction[]
   batchItems       TermPaymentBatchItem[]
   payments         PaymentRequestPayment[]
+  plan             PaymentRequestPlan?
 
   @@unique([supplierInvoiceId])
   @@index([purchaseOrderId, status])
@@ -2318,7 +2359,8 @@ model PartyBankAccount {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  paymentRequests PurchaseTermPaymentRequest[]
+  paymentRequests  PurchaseTermPaymentRequest[]
+  paymentPlanLines PaymentRequestPlanLine[]
 
   @@unique([partyId, accountNo])
   @@index([partyId, isActive])
@@ -2341,11 +2383,76 @@ model PaymentRequestPayment {
   note                String?
   createdById         String?                    @db.Uuid
   createdAt           DateTime                   @default(now())
+  /// Đợt trong kế hoạch thanh toán mà lần chi này thực hiện; null với đề nghị cũ chưa có kế hoạch.
+  planLineId          String?                    @db.Uuid
+  planLine            PaymentRequestPlanLine?    @relation(fields: [planLineId], references: [id], onDelete: Restrict, onUpdate: Cascade)
 
   reconciliations CommercialPaymentReconciliation[]
 
   @@index([paymentRequestId, paidAt])
   @@index([sourceBankAccountId])
+  @@index([planLineId])
+}
+
+/// Kế hoạch thanh toán do ngân hàng lập cho một đề nghị (đơn TE/TM): chia nhiều đợt, nhiều
+/// tài khoản, chuyển khoản hoặc giải ngân. Giám đốc duyệt đề nghị và kế hoạch cùng lúc.
+/// Điều chỉnh sau khi duyệt tăng `version` và phải duyệt lại; bản cũ lưu trong AuditLog.
+model PaymentRequestPlan {
+  id               String                     @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  paymentRequestId String                     @unique @db.Uuid
+  paymentRequest   PurchaseTermPaymentRequest @relation(fields: [paymentRequestId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  version          Int                        @default(1)
+  status           PaymentPlanStatus          @default(DRAFT)
+  note             String?
+  createdById      String?                    @db.Uuid
+  submittedById    String?                    @db.Uuid
+  submittedAt      DateTime?
+  decidedById      String?                    @db.Uuid
+  decidedAt        DateTime?
+  decisionNote     String?
+  createdAt        DateTime                   @default(now())
+  updatedAt        DateTime                   @updatedAt
+
+  lines PaymentRequestPlanLine[]
+
+  @@index([status])
+}
+
+model PaymentRequestPlanLine {
+  id                        String                @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  planId                    String                @db.Uuid
+  plan                      PaymentRequestPlan    @relation(fields: [planId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  sortOrder                 Int                   @default(0)
+  plannedDate               DateTime              @db.Date
+  amountVnd                 Decimal               @db.Decimal(18, 2)
+  method                    PaymentPlanMethod     @default(TRANSFER)
+  /// Tài khoản công ty chi tiền. Với giải ngân, đây cũng là tài khoản nhận tiền vay.
+  bankAccountId             String                @db.Uuid
+  bankAccount               BankAccount           @relation(fields: [bankAccountId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  lenderBankName            String?
+  creditFacilityRef         String?
+  /// Tài khoản người nhận của đợt này, chọn từ tài khoản của nhà cung cấp; tên ngân hàng và số
+  /// tài khoản được chụp lại để kế hoạch đã duyệt không đổi khi danh mục thay đổi.
+  beneficiaryBankAccountId  String?               @db.Uuid
+  beneficiaryBankAccount    PartyBankAccount?     @relation(fields: [beneficiaryBankAccountId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  beneficiaryBankName       String?
+  beneficiaryAccountNo      String?
+  beneficiaryAccountName    String?
+  status                    PaymentPlanLineStatus @default(PLANNED)
+  note                      String?
+  /// Dòng tiền vào trên sao kê của khoản giải ngân (chỉ với method = DISBURSEMENT).
+  disbursementTransactionId String?               @db.Uuid
+  disbursementTransaction   BankTransaction?      @relation(fields: [disbursementTransactionId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  createdAt                 DateTime              @default(now())
+  updatedAt                 DateTime              @updatedAt
+
+  payments   PaymentRequestPayment[]
+  batchItems TermPaymentBatchItem[]
+
+  @@index([planId, sortOrder])
+  @@index([bankAccountId, plannedDate])
+  @@index([beneficiaryBankAccountId])
+  @@index([disbursementTransactionId])
 }
 
 /// Standalone expense/payment voucher. Unlike PurchaseTermPaymentRequest, this
@@ -2495,6 +2602,13 @@ model TermPaymentBatchItem {
   bankTransactionId String?          @db.Uuid
   bankTransaction   BankTransaction? @relation(fields: [bankTransactionId], references: [id], onDelete: SetNull, onUpdate: Cascade)
 
+  /// Đợt của kế hoạch thanh toán mà dòng bảng kê này chi. Null với bảng kê lập trước khi có kế
+  /// hoạch thanh toán (khi đó một dòng là cả đề nghị).
+  planLineId String?                 @db.Uuid
+  planLine   PaymentRequestPlanLine? @relation(fields: [planLineId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  bankInstructions PurchaseTermBankInstruction[]
+
   supplierName  String
   amountVnd     Decimal @default(0) @db.Decimal(18, 2)
   paidAmountVnd Decimal @default(0) @db.Decimal(18, 2)
@@ -2510,7 +2624,10 @@ model TermPaymentBatchItem {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  @@unique([batchId, paymentRequestId])
+  // Một đề nghị có thể có nhiều đợt trong cùng bảng kê, nên chỉ duy nhất theo đợt.
+  @@unique([batchId, planLineId])
+  @@index([batchId, paymentRequestId])
+  @@index([planLineId, status])
   @@index([paymentRequestId, status])
   @@index([purchaseOrderId, status])
   @@index([bankTransactionId])
@@ -2548,6 +2665,10 @@ model PurchaseTermBankInstruction {
   bankTransactionId String?          @db.Uuid
   bankTransaction   BankTransaction? @relation(fields: [bankTransactionId], references: [id], onDelete: SetNull, onUpdate: Cascade)
 
+  /// Dòng bảng kê mà lệnh này ghép sao kê cho; cần khi một đề nghị chia nhiều đợt.
+  batchItemId String?               @db.Uuid
+  batchItem   TermPaymentBatchItem? @relation(fields: [batchItemId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
   instructionNo          String?
   instructionDate        DateTime? @db.Date
   amountVnd              Decimal   @default(0) @db.Decimal(18, 2)
@@ -2564,6 +2685,7 @@ model PurchaseTermBankInstruction {
 
   @@index([purchaseOrderId, status])
   @@index([paymentRequestId])
+  @@index([batchItemId])
   @@index([bankTransactionId])
   @@index([instructionNo])
   @@index([instructionDate])
@@ -2653,7 +2775,12 @@ model PurchaseShipmentLine {
 model SalesOrder {
   id              String           @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
   legalEntityId   String           @db.Uuid
+  /// Đơn lẻ còn nháp mang số tạm (= draftNo); gửi duyệt mới được cấp số BH chính thức.
   orderNo         String
+  /// Số nháp "N<stt>" của đơn lẻ, giữ nguyên sau khi có số BH để còn tra lại lịch sử gộp/tách.
+  draftNo         String?          @unique
+  /// Đơn nháp đã được gộp vào đơn này (đơn nguồn chuyển CANCELLED, không xóa).
+  mergedIntoOrderId String?        @db.Uuid
   customerPartyId String           @db.Uuid
   kind            SalesOrderKind   @default(DAY_TRADE)
   status          SalesOrderStatus @default(DRAFT)
@@ -2704,6 +2831,7 @@ model SalesOrder {
   lines              SalesOrderLine[]
   reservations       InventoryReservation[]
   deliveries         SalesDelivery[]
+  salesReturns       SalesReturn[]
   purchaseOrders     PurchaseOrder[]             @relation("SalesOrderPurchaseOrders")
   approvalRequests   SalesApprovalRequest[]
   reconciliation     SalesReconciliation?
@@ -2714,7 +2842,14 @@ model SalesOrder {
   warehouseTransfers InventoryMovement[]         @relation("SalesOrderWarehouseTransfers")
   transportRequest   SalesOrderTransportRequest?
 
+  holdReallocationsOut SalesHoldReallocation[] @relation("SalesHoldReallocationDonorOrder")
+  holdReallocationsIn  SalesHoldReallocation[] @relation("SalesHoldReallocationRecipientOrder")
+
+  mergedInto   SalesOrder?  @relation("SalesOrderMerge", fields: [mergedIntoOrderId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  mergedOrders SalesOrder[] @relation("SalesOrderMerge")
+
   @@unique([legalEntityId, orderNo])
+  @@index([mergedIntoOrderId])
   @@index([customerPartyId, status, orderDate])
   @@index([kind, status])
   @@index([contractId])
@@ -2782,9 +2917,11 @@ model SalesOrderLine {
   effectiveDeliveryLineId String? @unique @db.Uuid
 
   // Truck and driver as told by the customer; free text since they are not our fleet.
-  // For SINGLE they are the prefill for the per-warehouse SalesDelivery.
+  // For SINGLE they are the prefill for the SalesDelivery of each warehouse + truck.
   vehiclePlate String?
   driverName   String?
+  /// Số "Đơn 1/2/3…" khách ghi trong tin nhắn — chỉ để đối chiếu với khách, không phải số đơn.
+  customerOrderRef String?
 
   /// Cước thu khách trên đúng dòng hàng. Giá hàng, chiết khấu và cước tách riêng
   /// để báo cáo vận tải không phải suy ngược từ đơn giá bán.
@@ -2804,10 +2941,14 @@ model SalesOrderLine {
   withdrawalLines        SalesLotWithdrawalRequestLine[] @relation("SalesWithdrawalLineOrderLine")
 
   invoiceLines          SalesInvoiceLine[]
+  returnLines           SalesReturnLine[]
   effectiveDeliveryLine SalesDeliveryLine?         @relation("SalesOrderLineEffectiveDelivery", fields: [effectiveDeliveryLineId], references: [id], onDelete: SetNull, onUpdate: Cascade)
   reservationLines      InventoryReservationLine[]
   adjustmentLines       SalesOrderAdjustmentLine[]
   purchaseAllocations   SalesPurchaseAllocation[]
+
+  holdReallocationsOut SalesHoldReallocation[] @relation("SalesHoldReallocationDonorLine")
+  holdReallocationsIn  SalesHoldReallocation[] @relation("SalesHoldReallocationRecipientLine")
 
   @@unique([salesOrderId, lineNo])
   @@index([productId])
@@ -3032,6 +3173,106 @@ model SalesLotAdjustment {
   position SalesLotPosition @relation(fields: [salesLotPositionId], references: [id], onDelete: Restrict, onUpdate: Cascade)
 
   @@index([salesLotPositionId, status])
+}
+
+/// PLANNED: người duyệt đã chọn nguồn nhưng đơn nhận chưa duyệt xong — chưa đụng tồn.
+/// PENDING_BACKFILL / PARTIALLY_BACKFILLED: đã lấy hàng, đơn bị lấy còn chờ bù.
+/// BACKFILLED: đã bù đủ (hoặc phần còn lại không cần bù nữa). CANCELLED: kế hoạch bị bỏ.
+enum SalesHoldReallocationStatus {
+  PLANNED
+  PENDING_BACKFILL
+  PARTIALLY_BACKFILLED
+  BACKFILLED
+  CANCELLED
+}
+
+/// Phiếu phân bổ lại hàng giữ: hàng của công ty đang giữ cho đơn A (đã duyệt, chưa xuất kho)
+/// được chuyển sang giữ cho đơn B. Hàng không rời bồn nên không có bút toán kho; phiếu này
+/// là chứng từ duy nhất cho biết đơn A đang chờ bù bao nhiêu và lô bù vào lãi hay lỗ.
+model SalesHoldReallocation {
+  id                        String                      @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  reallocationNo            String                      @unique
+  status                    SalesHoldReallocationStatus @default(PLANNED)
+  donorSalesOrderId         String                      @db.Uuid
+  donorSalesOrderLineId     String                      @db.Uuid
+  recipientSalesOrderId     String                      @db.Uuid
+  recipientSalesOrderLineId String                      @db.Uuid
+  plannedQty                Decimal                     @db.Decimal(24, 6)
+  /// Lượng đã thực chuyển từ đơn bị lấy sang đơn nhận (= tổng các dòng theo lô).
+  takenQty                  Decimal                     @default(0) @db.Decimal(24, 6)
+  backfilledQty             Decimal                     @default(0) @db.Decimal(24, 6)
+  /// Phần không còn phải bù: đơn bị lấy đã hủy, trả về chờ duyệt hoặc giảm lượng.
+  waivedQty                 Decimal                     @default(0) @db.Decimal(24, 6)
+  /// Lấy từ đơn lô ĐÃ xuất hóa đơn: hàng của khách gửi tại kho. Tồn kho kế toán thấp hơn tồn
+  /// thực tế cho tới khi hóa đơn mua của hàng bù được ghi sổ.
+  donorInvoiced             Boolean                     @default(false)
+  note                      String?
+  createdById               String?                     @db.Uuid
+  executedById              String?                     @db.Uuid
+  executedAt                DateTime?                   @db.Timestamptz(6)
+  closedAt                  DateTime?                   @db.Timestamptz(6)
+  version                   Int                         @default(1)
+  createdAt                 DateTime                    @default(now()) @db.Timestamptz(6)
+  updatedAt                 DateTime                    @updatedAt @db.Timestamptz(6)
+
+  donorOrder     SalesOrder                      @relation("SalesHoldReallocationDonorOrder", fields: [donorSalesOrderId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  donorLine      SalesOrderLine                  @relation("SalesHoldReallocationDonorLine", fields: [donorSalesOrderLineId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  recipientOrder SalesOrder                      @relation("SalesHoldReallocationRecipientOrder", fields: [recipientSalesOrderId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  recipientLine  SalesOrderLine                  @relation("SalesHoldReallocationRecipientLine", fields: [recipientSalesOrderLineId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  lines          SalesHoldReallocationLine[]
+  backfills      SalesHoldReallocationBackfill[]
+
+  @@index([donorSalesOrderLineId, status])
+  @@index([recipientSalesOrderLineId, status])
+  @@index([donorSalesOrderId, status])
+  @@index([recipientSalesOrderId, status])
+  @@index([status, createdAt])
+}
+
+/// Lô đã lấy của đơn bị lấy, kèm giá vốn của lô tại thời điểm lấy (mốc so sánh khi bù).
+model SalesHoldReallocationLine {
+  id                String   @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  reallocationId    String   @db.Uuid
+  lineNo            Int
+  warehouseId       String   @db.Uuid
+  ownerPartyId      String   @db.Uuid
+  inventoryLotId    String   @db.Uuid
+  actualQty         Decimal  @db.Decimal(24, 6)
+  v15Qty            Decimal? @db.Decimal(24, 6)
+  unitCost          Decimal  @db.Decimal(24, 8)
+  costIsProvisional Boolean  @default(false)
+
+  reallocation SalesHoldReallocation @relation(fields: [reallocationId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  lot          InventoryLot          @relation(fields: [inventoryLotId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@unique([reallocationId, lineNo])
+  @@index([inventoryLotId])
+}
+
+/// Lô được giữ lại cho đơn bị lấy để bù, kèm giá vốn của lô bù lúc bù.
+model SalesHoldReallocationBackfill {
+  id                String   @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  reallocationId    String   @db.Uuid
+  warehouseId       String   @db.Uuid
+  ownerPartyId      String   @db.Uuid
+  inventoryLotId    String   @db.Uuid
+  actualQty         Decimal  @db.Decimal(24, 6)
+  /// Giá vốn bù mỗi đơn vị = giá lô + cước chuyển kho + hao hụt (hai phần sau chỉ có khi lô
+  /// được chuyển từ kho khác về). Chỉ dùng cho báo cáo quản trị, không đổi giá vốn sổ sách.
+  unitCost          Decimal  @db.Decimal(24, 8)
+  freightUnitCost   Decimal  @default(0) @db.Decimal(24, 8)
+  lossUnitCost      Decimal  @default(0) @db.Decimal(24, 8)
+  /// Phiếu chuyển kho đã mang lô này tới (khi bù bằng hàng kho khác).
+  sourceMovementId  String?  @db.Uuid
+  costIsProvisional Boolean  @default(false)
+  reservationLineId String?  @db.Uuid
+  createdAt         DateTime @default(now()) @db.Timestamptz(6)
+
+  reallocation SalesHoldReallocation @relation(fields: [reallocationId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  lot          InventoryLot          @relation(fields: [inventoryLotId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([reallocationId])
+  @@index([inventoryLotId])
 }
 
 /// A draw against an existing LOT order. It never creates a new sales order (nguyên tắc 1);
@@ -3316,9 +3557,12 @@ model SalesInvoice {
   salesOrderId        String? @db.Uuid
   withdrawalRequestId String? @db.Uuid
 
-  documentType      SalesInvoiceDocumentType @default(ORIGINAL)
-  originalInvoiceId String?                  @db.Uuid
-  status            SalesInvoiceStatus       @default(DRAFT)
+  documentType           SalesInvoiceDocumentType         @default(ORIGINAL)
+  originalInvoiceId      String?                          @db.Uuid
+  /// Chỉ có ở hóa đơn ADJUSTMENT: phiếu điều chỉnh đơn bán sinh ra nó và chiều tăng/giảm.
+  salesOrderAdjustmentId String?                          @db.Uuid
+  adjustmentDirection    SalesInvoiceAdjustmentDirection?
+  status                 SalesInvoiceStatus               @default(DRAFT)
 
   legalEntityId        String  @db.Uuid
   customerPartyId      String  @db.Uuid
@@ -3356,22 +3600,24 @@ model SalesInvoice {
   createdAt   DateTime @default(now()) @db.Timestamptz(6)
   updatedAt   DateTime @updatedAt @db.Timestamptz(6)
 
-  salesOrder         SalesOrder?                @relation(fields: [salesOrderId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  withdrawalRequest  SalesLotWithdrawalRequest? @relation(fields: [withdrawalRequestId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  legalEntity        LegalEntity                @relation(fields: [legalEntityId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  customer           Party                      @relation("SalesInvoiceCustomer", fields: [customerPartyId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  accountantEmployee Employee?                  @relation("SalesInvoiceAccountant", fields: [accountantEmployeeId], references: [id], onDelete: SetNull, onUpdate: Cascade)
-  originalInvoice    SalesInvoice?              @relation("SalesInvoiceCorrection", fields: [originalInvoiceId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  corrections        SalesInvoice[]             @relation("SalesInvoiceCorrection")
-  lines              SalesInvoiceLine[]
-  issuances          SalesInvoiceIssuance[]
-  receivableItems    ReceivableOpenItem[]
+  salesOrder           SalesOrder?                @relation(fields: [salesOrderId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  withdrawalRequest    SalesLotWithdrawalRequest? @relation(fields: [withdrawalRequestId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  legalEntity          LegalEntity                @relation(fields: [legalEntityId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  customer             Party                      @relation("SalesInvoiceCustomer", fields: [customerPartyId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  accountantEmployee   Employee?                  @relation("SalesInvoiceAccountant", fields: [accountantEmployeeId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  originalInvoice      SalesInvoice?              @relation("SalesInvoiceCorrection", fields: [originalInvoiceId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  corrections          SalesInvoice[]             @relation("SalesInvoiceCorrection")
+  salesOrderAdjustment SalesOrderAdjustment?      @relation(fields: [salesOrderAdjustmentId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  lines                SalesInvoiceLine[]
+  issuances            SalesInvoiceIssuance[]
+  receivableItems      ReceivableOpenItem[]
 
   @@index([customerPartyId, status, invoiceDate])
   @@index([accountantEmployeeId, status, invoiceDate])
   @@index([salesOrderId])
   @@index([withdrawalRequestId])
   @@index([originalInvoiceId])
+  @@index([salesOrderAdjustmentId])
 }
 
 model SalesInvoiceLine {
@@ -3396,6 +3642,9 @@ model SalesInvoiceLine {
   netAmount      Decimal  @db.Decimal(24, 4)
   taxAmount      Decimal  @default(0) @db.Decimal(24, 4)
   lineTotal      Decimal  @db.Decimal(24, 4)
+  /// Dòng của hóa đơn điều chỉnh: true = qty là lượng tăng/giảm; false = chỉ chỉnh đơn giá,
+  /// qty chỉ là lượng làm căn cứ tính tiền. Hóa đơn gốc luôn false.
+  adjustsQty     Boolean  @default(false)
 
   invoice      SalesInvoice       @relation(fields: [salesInvoiceId], references: [id], onDelete: Cascade, onUpdate: Cascade)
   orderLine    SalesOrderLine     @relation(fields: [salesOrderLineId], references: [id], onDelete: Restrict, onUpdate: Cascade)
@@ -3633,26 +3882,114 @@ model SalesDelivery {
   // Correction after POSTED voids this row and creates a revision (spec v1.2 §9).
   revisionOfId String? @unique @db.Uuid
 
+  /// Lệnh xuất BỔ SUNG sinh từ phiếu điều chỉnh (khách tăng lượng sau khi hàng đã xuất).
+  /// Được miễn quy tắc "đơn lấy 1 lần chỉ xuất 1 lần" vì đây là phần tăng thêm đã duyệt.
+  salesOrderAdjustmentId String? @db.Uuid
+
   createdById String?  @db.Uuid
   version     Int      @default(1)
   createdAt   DateTime @default(now()) @db.Timestamptz(6)
   updatedAt   DateTime @updatedAt @db.Timestamptz(6)
 
-  salesOrder          SalesOrder                 @relation(fields: [salesOrderId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  withdrawalRequest   SalesLotWithdrawalRequest? @relation(fields: [withdrawalRequestId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  warehouse           Warehouse                  @relation(fields: [warehouseId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  vehicle             Vehicle?                   @relation(fields: [vehicleId], references: [id], onDelete: SetNull, onUpdate: Cascade)
-  driver              Driver?                    @relation(fields: [driverId], references: [id], onDelete: SetNull, onUpdate: Cascade)
-  revisionOf          SalesDelivery?             @relation("SalesDeliveryRevision", fields: [revisionOfId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  revisedBy           SalesDelivery?             @relation("SalesDeliveryRevision")
-  lines               SalesDeliveryLine[]
-  posting             InventoryPosting?          @relation("SalesDeliveryPosting")
-  reconciliationLines SalesReconciliationLine[]
+  salesOrderAdjustment SalesOrderAdjustment?      @relation(fields: [salesOrderAdjustmentId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  returns              SalesReturn[]
+  salesOrder           SalesOrder                 @relation(fields: [salesOrderId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  withdrawalRequest    SalesLotWithdrawalRequest? @relation(fields: [withdrawalRequestId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  warehouse            Warehouse                  @relation(fields: [warehouseId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  vehicle              Vehicle?                   @relation(fields: [vehicleId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  driver               Driver?                    @relation(fields: [driverId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  revisionOf           SalesDelivery?             @relation("SalesDeliveryRevision", fields: [revisionOfId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  revisedBy            SalesDelivery?             @relation("SalesDeliveryRevision")
+  lines                SalesDeliveryLine[]
+  posting              InventoryPosting?          @relation("SalesDeliveryPosting")
+  reconciliationLines  SalesReconciliationLine[]
 
   @@index([salesOrderId, status])
   @@index([warehouseId, status, plannedAt])
   @@index([vehicleId])
   @@index([driverId])
+  @@index([salesOrderAdjustmentId])
+}
+
+enum SalesReturnStatus {
+  PENDING
+  POSTED
+  CANCELLED
+}
+
+/// Phiếu nhập hàng bán bị trả lại: khách giảm lượng SAU khi hàng đã xuất. Luôn trỏ về đúng lệnh
+/// xuất gốc; kho xác nhận số thực nhận và hàng nhập lại đúng các lô, đúng giá vốn đã xuất.
+model SalesReturn {
+  id                     String            @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  returnNo               String            @unique
+  salesOrderId           String            @db.Uuid
+  salesOrderAdjustmentId String?           @db.Uuid
+  salesDeliveryId        String            @db.Uuid
+  warehouseId            String            @db.Uuid
+  status                 SalesReturnStatus @default(PENDING)
+  reason                 String
+  note                   String?
+  receiptDocNo           String?
+  receivedAt             DateTime?         @db.Timestamptz(6)
+  confirmedById          String?           @db.Uuid
+  confirmedAt            DateTime?         @db.Timestamptz(6)
+  cancelledById          String?           @db.Uuid
+  cancelledAt            DateTime?         @db.Timestamptz(6)
+  cancelReason           String?
+  createdById            String?           @db.Uuid
+  version                Int               @default(1)
+  createdAt              DateTime          @default(now()) @db.Timestamptz(6)
+  updatedAt              DateTime          @updatedAt @db.Timestamptz(6)
+
+  salesOrder           SalesOrder            @relation(fields: [salesOrderId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  salesOrderAdjustment SalesOrderAdjustment? @relation(fields: [salesOrderAdjustmentId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  delivery             SalesDelivery         @relation(fields: [salesDeliveryId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  warehouse            Warehouse             @relation(fields: [warehouseId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  lines                SalesReturnLine[]
+  posting              InventoryPosting?     @relation("SalesReturnPosting")
+
+  @@index([salesOrderId, status])
+  @@index([warehouseId, status, createdAt])
+  @@index([salesDeliveryId])
+  @@index([salesOrderAdjustmentId])
+}
+
+model SalesReturnLine {
+  id                  String   @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  salesReturnId       String   @db.Uuid
+  lineNo              Int
+  salesOrderLineId    String   @db.Uuid
+  salesDeliveryLineId String   @db.Uuid
+  /// Lượng khách báo trả; kho xác nhận số thực nhận (có thể khác do đo đạc).
+  requestedActualQty  Decimal  @db.Decimal(24, 6)
+  actualQty           Decimal? @db.Decimal(24, 6)
+  v15Qty              Decimal? @db.Decimal(24, 6)
+  temperatureC        Decimal? @db.Decimal(8, 3)
+
+  salesReturn    SalesReturn                @relation(fields: [salesReturnId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  orderLine      SalesOrderLine             @relation(fields: [salesOrderLineId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  deliveryLine   SalesDeliveryLine          @relation(fields: [salesDeliveryLineId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  lotAllocations SalesReturnLotAllocation[]
+
+  @@unique([salesReturnId, lineNo])
+  @@index([salesDeliveryLineId])
+  @@index([salesOrderLineId])
+}
+
+/// Lô nhận lại cho mỗi dòng trả — luôn là lô đã xuất ở lệnh gốc, để giá vốn đi đúng lớp.
+model SalesReturnLotAllocation {
+  id                String   @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  salesReturnLineId String   @db.Uuid
+  inventoryLotId    String   @db.Uuid
+  ownerPartyId      String   @db.Uuid
+  actualQty         Decimal  @db.Decimal(24, 6)
+  v15Qty            Decimal? @db.Decimal(24, 6)
+
+  returnLine SalesReturnLine @relation(fields: [salesReturnLineId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  lot        InventoryLot    @relation(fields: [inventoryLotId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@unique([salesReturnLineId, inventoryLotId])
+  @@index([inventoryLotId])
 }
 
 model SalesDeliveryLine {
@@ -3681,6 +4018,7 @@ model SalesDeliveryLine {
   lotAllocations     SalesDeliveryLotAllocation[]
   reconciliationLine SalesReconciliationLine?
   invoiceLines       SalesInvoiceLine[]
+  returnLines        SalesReturnLine[]
 
   @@unique([salesDeliveryId, lineNo])
   @@index([salesOrderLineId])
@@ -4371,6 +4709,8 @@ model BankAccount {
   transactions                  BankTransaction[]
   termPaymentBatches            TermPaymentBatch[]
   paymentRequestPayments        PaymentRequestPayment[]
+  paymentRequestPlanLines       PaymentRequestPlanLine[]
+  openingBalanceLines           OpeningBalanceBankLine[]
   generalPaymentRequestPayments GeneralPaymentRequestPayment[]
   legalEntity                   LegalEntity?                   @relation(fields: [legalEntityId], references: [id], onDelete: Restrict, onUpdate: Cascade)
 
@@ -4475,13 +4815,14 @@ model BankTransaction {
   import      BankStatementImport?    @relation(fields: [importId], references: [id], onDelete: SetNull, onUpdate: Cascade)
   purpose     BankTransactionPurpose? @relation(fields: [purposeId], references: [id], onDelete: SetNull, onUpdate: Cascade)
 
-  payableAllocations            PayableAllocation[]
-  receivableAllocations         ReceivableAllocation[]
-  customerReceipt               CustomerReceipt?
-  termBankInstructions          PurchaseTermBankInstruction[]
-  termPaymentBatchItems         TermPaymentBatchItem[]
-  generalPaymentReconciliations GeneralPaymentReconciliation[]
+  payableAllocations               PayableAllocation[]
+  receivableAllocations            ReceivableAllocation[]
+  customerReceipt                  CustomerReceipt?
+  termBankInstructions             PurchaseTermBankInstruction[]
+  termPaymentBatchItems            TermPaymentBatchItem[]
+  generalPaymentReconciliations    GeneralPaymentReconciliation[]
   commercialPaymentReconciliations CommercialPaymentReconciliation[]
+  disbursementPlanLines            PaymentRequestPlanLine[]
 
   isConfirmed Boolean   @default(false)
   confirmedAt DateTime?
@@ -5080,6 +5421,7 @@ model Party {
   expectedSuppliesOwned         ExpectedSupply[]
   reconciliationTemplates       ReconciliationTemplate[]
   reconciliationSessions        WarehouseReconciliation[]
+  dailyStockReconciliations     DailyStockReconciliation[]
   reconciliationNormalizedLines ReconciliationNormalizedLine[]
   productAliases                ProductAlias[]
   reconciliationSnapshotLines   ReconciliationSnapshotLine[]
@@ -5205,7 +5547,9 @@ model Warehouse {
   stockAdjustments             StockAdjustment[]
   expectedSupplies             ExpectedSupply[]
   reconciliationSessions       WarehouseReconciliation[]
+  dailyStockReconciliations    DailyStockReconciliation[]
   salesDeliveries              SalesDelivery[]
+  salesReturns                 SalesReturn[]
   salesOrderLines              SalesOrderLine[]                @relation("SalesOrderLineWarehouse")
   salesOrderIssueLines         SalesOrderLine[]                @relation("SalesOrderLineIssueWarehouse")
   salesWithdrawalLines         SalesLotWithdrawalRequestLine[]
@@ -5215,9 +5559,32 @@ model Warehouse {
   commercialLotWithdrawals     CommercialLotWithdrawal[]       @relation("CommercialLotDestinationWarehouse")
   commercialLotWithdrawalLines CommercialLotWithdrawalLine[]   @relation("CommercialLotWithdrawalLineDestinationWarehouse")
 
+  lossRates WarehouseLossRate[]
+
   @@unique([legalEntityId, code])
   @@index([status, name])
   @@index([areaId, status, name])
+}
+
+/// Nhóm hàng xăng dầu dùng cho tỷ lệ hao hụt theo kho.
+enum FuelProductGroup {
+  DIESEL
+  GASOLINE
+}
+
+/// Tỷ lệ hao hụt khi rút hàng khỏi kho (lượng được rút = lên bồn x (1 - tỷ lệ)), theo kho và nhóm dầu/xăng.
+model WarehouseLossRate {
+  id                      String           @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  warehouseId             String           @db.Uuid
+  productGroup            FuelProductGroup
+  withdrawLossRatePercent Decimal          @db.Decimal(7, 4)
+  note                    String?
+  createdAt               DateTime         @default(now())
+  updatedAt               DateTime         @updatedAt
+
+  warehouse Warehouse @relation(fields: [warehouseId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@unique([warehouseId, productGroup])
 }
 
 model WarehousePartyAssignment {
@@ -5236,20 +5603,26 @@ model WarehousePartyAssignment {
 }
 
 model GoodsReceiptLine {
-  id                   String   @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
-  goodsReceiptId       String   @db.Uuid
+  id                   String    @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  goodsReceiptId       String    @db.Uuid
   lineNo               Int
-  purchaseOrderLineId  String?  @db.Uuid
-  productId            String   @db.Uuid
-  ownerPartyId         String   @db.Uuid
-  actualQty            Decimal  @db.Decimal(24, 6)
-  v15Qty               Decimal? @db.Decimal(24, 6)
-  temperatureC         Decimal? @db.Decimal(8, 3)
-  density              Decimal? @db.Decimal(14, 8)
-  billQty              Decimal? @db.Decimal(24, 6)
-  tankQty              Decimal? @db.Decimal(24, 6)
-  temporaryWithdrawQty Decimal? @db.Decimal(24, 6)
-  billToTankLossQty    Decimal? @db.Decimal(24, 6)
+  purchaseOrderLineId  String?   @db.Uuid
+  productId            String    @db.Uuid
+  ownerPartyId         String    @db.Uuid
+  actualQty            Decimal   @db.Decimal(24, 6)
+  v15Qty               Decimal?  @db.Decimal(24, 6)
+  temperatureC         Decimal?  @db.Decimal(8, 3)
+  density              Decimal?  @db.Decimal(14, 8)
+  billQty              Decimal?  @db.Decimal(24, 6)
+  tankQty              Decimal?  @db.Decimal(24, 6)
+  temporaryWithdrawQty Decimal?  @db.Decimal(24, 6)
+  billToTankLossQty    Decimal?  @db.Decimal(24, 6)
+  billQtyV15           Decimal?  @db.Decimal(24, 6)
+  tankQtyV15           Decimal?  @db.Decimal(24, 6)
+  billToTankLossQtyV15 Decimal?  @db.Decimal(24, 6)
+  billDate             DateTime? @db.Date
+  tankDate             DateTime? @db.Date
+  factoryBarrelQty     Decimal?  @db.Decimal(24, 6)
   sourceLineRef        String?
 
   goodsReceipt         GoodsReceipt               @relation(fields: [goodsReceiptId], references: [id], onDelete: Restrict, onUpdate: Cascade)
@@ -5281,10 +5654,10 @@ model InventoryLot {
   openingBalanceLineId String?                 @unique @db.Uuid
   createdAt            DateTime                @default(now()) @db.Timestamptz(6)
 
-  receiptLine                 GoodsReceiptLine?            @relation(fields: [receiptLineId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  product                     Product                      @relation(fields: [productId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  originOwner                 Party                        @relation("InventoryLotOriginOwner", fields: [originOwnerPartyId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  supplier                    Party?                       @relation("InventoryLotSupplier", fields: [supplierPartyId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  receiptLine                 GoodsReceiptLine?               @relation(fields: [receiptLineId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  product                     Product                         @relation(fields: [productId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  originOwner                 Party                           @relation("InventoryLotOriginOwner", fields: [originOwnerPartyId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  supplier                    Party?                          @relation("InventoryLotSupplier", fields: [supplierPartyId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   ledgerEntries               InventoryLedgerEntry[]
   stockBalances               StockBalance[]
   reservationLines            InventoryReservationLine[]
@@ -5296,6 +5669,9 @@ model InventoryLot {
   landedCostAllocations       LandedCostAllocation[]
   costLayers                  InventoryCostLayer[]
   salesDeliveryLotAllocations SalesDeliveryLotAllocation[]
+  salesReturnLotAllocations   SalesReturnLotAllocation[]
+  holdReallocationLines       SalesHoldReallocationLine[]
+  holdReallocationBackfills   SalesHoldReallocationBackfill[]
 
   @@index([productId, receivedAt])
   @@index([originOwnerPartyId, productId])
@@ -5320,6 +5696,7 @@ model InventoryPosting {
   stockAdjustmentId     String?                @unique @db.Uuid
   salesDeliveryId       String?                @unique @db.Uuid
   openingBalanceBatchId String?                @unique @db.Uuid
+  salesReturnId         String?                @unique @db.Uuid
 
   reversalOf        InventoryPosting?      @relation("InventoryPostingReversal", fields: [reversalOfId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   reversedBy        InventoryPosting?      @relation("InventoryPostingReversal")
@@ -5329,6 +5706,7 @@ model InventoryPosting {
   ownershipTransfer OwnershipTransfer?     @relation("OwnershipTransferPosting", fields: [ownershipTransferId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   stockAdjustment   StockAdjustment?       @relation("StockAdjustmentPosting", fields: [stockAdjustmentId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   salesDelivery     SalesDelivery?         @relation("SalesDeliveryPosting", fields: [salesDeliveryId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  salesReturn       SalesReturn?           @relation("SalesReturnPosting", fields: [salesReturnId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   entries           InventoryLedgerEntry[]
 
   @@index([effectiveAt, id])
@@ -5832,6 +6210,51 @@ model ExpectedSupplyAllocation {
   @@index([receiptLineId])
 }
 
+/// Daily document comparison only. Closing never posts stock or storage losses.
+model DailyStockReconciliation {
+  id          String    @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  warehouseId String    @db.Uuid
+  supplierId  String    @db.Uuid
+  dateFrom    String    @db.VarChar(10)
+  dateTo      String    @db.VarChar(10)
+  mode        String    @db.VarChar(10)
+  status      String    @default("DRAFT") @db.VarChar(16)
+  version     Int       @default(1)
+  payload     Json
+  /// Row counters kept in sync with payload.results, for the session list.
+  totalRows   Int       @default(0)
+  matchedRows Int       @default(0)
+  pendingRows Int       @default(0)
+  createdById String?   @db.Uuid
+  closedById  String?   @db.Uuid
+  closedAt    DateTime? @db.Timestamptz(6)
+  createdAt   DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt   DateTime  @updatedAt @db.Timestamptz(6)
+
+  warehouse Warehouse                        @relation(fields: [warehouseId], references: [id], onDelete: Restrict)
+  supplier  Party                            @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  imports   DailyStockReconciliationImport[]
+
+  @@unique([warehouseId, supplierId, dateFrom, dateTo, mode])
+  @@index([warehouseId, dateFrom, dateTo])
+  @@index([supplierId, status])
+}
+
+/// Immutable, protected original files and import options; replacement resets decisions.
+model DailyStockReconciliationImport {
+  id          String                   @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  sessionId   String                   @db.Uuid
+  fileName    String
+  checksum    String                   @db.VarChar(64)
+  source      Bytes
+  options     Json
+  createdById String?                  @db.Uuid
+  createdAt   DateTime                 @default(now()) @db.Timestamptz(6)
+  session     DailyStockReconciliation @relation(fields: [sessionId], references: [id], onDelete: Restrict)
+
+  @@unique([sessionId, checksum])
+}
+
 model ReconciliationTemplate {
   id              String       @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
   code            String
@@ -6182,11 +6605,21 @@ model SalesOrderAdjustment {
   decidedAt                   DateTime?           @db.Timestamptz(6)
   decisionNote                String?
   appliedAt                   DateTime?           @db.Timestamptz(6)
+  /// Lúc hóa đơn điều chỉnh của phiếu được phát hành (xong phần "Điều chỉnh HĐ").
+  invoiceCorrectedAt          DateTime?           @db.Timestamptz(6)
+  /// Lúc kho xong phần của phiếu (xuất bổ sung / nhập trả) — xong phần "Điều chỉnh kho".
+  warehouseCorrectedAt        DateTime?           @db.Timestamptz(6)
+  /// Xe / lái xe cho lần xuất bổ sung; bỏ trống thì lấy theo lệnh xuất gốc.
+  supplementaryVehiclePlate   String?
+  supplementaryDriverName     String?
   createdAt                   DateTime            @default(now()) @db.Timestamptz(6)
   updatedAt                   DateTime            @updatedAt @db.Timestamptz(6)
 
   salesOrder SalesOrder                 @relation(fields: [salesOrderId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   lines      SalesOrderAdjustmentLine[]
+  invoices   SalesInvoice[]
+  deliveries SalesDelivery[]
+  returns    SalesReturn[]
 
   @@index([salesOrderId, status, createdAt])
 }
@@ -6352,6 +6785,7 @@ model OpeningBalanceBatch {
 
   inventoryLines OpeningBalanceInventoryLine[]
   debtLines      OpeningBalanceDebtLine[]
+  bankLines      OpeningBalanceBankLine[]
 
   @@index([status, cutoverDate])
   @@index([legalEntityId, cutoverDate])
@@ -6393,6 +6827,27 @@ model OpeningBalanceInventoryLine {
   @@index([batchId, kind])
   @@index([warehouseId, productId])
   @@index([warehouseAreaId, productId])
+}
+
+/// Số dư tiền của một tài khoản ngân hàng tại đầu ngày chốt của đợt. Báo cáo "Tiền tại ngân hàng"
+/// lấy số này (ở đợt đã ghi sổ, ngày chốt gần nhất) cộng tiền vào trừ tiền ra từ ngày chốt.
+model OpeningBalanceBankLine {
+  id            String   @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  batchId       String   @db.Uuid
+  lineNo        Int
+  bankAccountId String   @db.Uuid
+  currency      String   @default("VND") @db.Char(3)
+  /// Có thể âm khi tài khoản thấu chi.
+  amount        Decimal  @db.Decimal(24, 4)
+  note          String?
+  createdAt     DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt     DateTime @updatedAt @db.Timestamptz(6)
+
+  batch       OpeningBalanceBatch @relation(fields: [batchId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  bankAccount BankAccount         @relation(fields: [bankAccountId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@unique([batchId, bankAccountId])
+  @@index([bankAccountId])
 }
 
 model OpeningBalanceDebtLine {

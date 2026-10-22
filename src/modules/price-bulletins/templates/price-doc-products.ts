@@ -9,11 +9,16 @@
  * giữ cả loại đã ngừng bán (A95III), nhưng bảng giá niêm yết thì không được có nó. Thêm
  * hoặc bỏ mặt hàng khỏi bảng giá = sửa đúng danh sách này.
  */
-export const PRICE_DOC_PRODUCTS: ReadonlyArray<{ code: string; label: string }> = [
-    { code: 'E10III', label: 'Xăng E10 RON 95-III' },
-    { code: 'E5II', label: 'Xăng E5 RON 92-II' },
-    { code: 'DO05SII', label: 'Dầu DO 0,05S-II' },
-    { code: 'DO01SV', label: 'Dầu DO 0,001S-V' },
+export const PRICE_DOC_PRODUCTS: ReadonlyArray<{
+    code: string
+    label: string
+    /** Tên in trên ảnh thông báo gửi khách — cách viết dễ đọc theo ấn phẩm của phòng kinh doanh. */
+    noticeLabel: string
+}> = [
+    { code: 'E10III', label: 'Xăng E10 RON 95-III', noticeLabel: 'Xăng E10 RON95 - Mức 3' },
+    { code: 'E5II', label: 'Xăng E5 RON 92-II', noticeLabel: 'Xăng E5 RON92 - Mức 2' },
+    { code: 'DO05SII', label: 'Dầu DO 0,05S-II', noticeLabel: 'Dầu DO 0,05S - Mức 2' },
+    { code: 'DO01SV', label: 'Dầu DO 0,001S-V', noticeLabel: 'Dầu DO 0,001S - Mức 5' },
 ]
 
 const BY_CODE = new Map(PRICE_DOC_PRODUCTS.map((item, index) => [item.code, { ...item, index }]))
@@ -21,6 +26,11 @@ const BY_CODE = new Map(PRICE_DOC_PRODUCTS.map((item, index) => [item.code, { ..
 /** Tên in trên văn bản; mặt hàng chưa khai báo thì giữ nguyên tên trong danh mục. */
 export function priceDocProductName(code: string | null | undefined, fallback: string) {
     return (code && BY_CODE.get(code)?.label) || fallback
+}
+
+/** Tên in trên ảnh thông báo gửi khách; chưa khai báo thì lùi về tên văn bản như trên. */
+export function priceNoticeProductName(code: string | null | undefined, fallback: string) {
+    return (code && BY_CODE.get(code)?.noticeLabel) || priceDocProductName(code, fallback)
 }
 
 /** Vị trí trong bảng in. Mặt hàng chưa khai báo xếp sau tất cả những cái đã khai. */

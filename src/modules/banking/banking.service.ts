@@ -128,7 +128,10 @@ export class BankingService {
                 customerReceipt: { select: { id: true } },
             },
         })
-        const allowed = rows.filter((row) => !row.payableAllocations.length && !row.receivableAllocations.length && !row.customerReceipt).map((row) => row.id)
+        const matched = await this.matchedTransactionIds(ids)
+        const allowed = rows
+            .filter((row) => !row.payableAllocations.length && !row.receivableAllocations.length && !row.customerReceipt && !matched.has(row.id))
+            .map((row) => row.id)
         if (allowed.length) {
             await this.prisma.bankTransaction.updateMany({
                 where: { id: { in: allowed } },
@@ -143,6 +146,40 @@ export class BankingService {
             })
         }
         return { ignoredIds: allowed, skippedIds: ids.filter((id) => !allowed.includes(id)) }
+    }
+
+    /**
+     * Dòng sao kê đang ghép với một hồ sơ chi (Mua TM, chi khác, bảng kê TERM) hoặc là dòng tiền vào
+     * của một đợt giải ngân. Bỏ qua các dòng này sẽ để lại bản ghi ghép "mồ côi".
+     */
+    private async matchedTransactionIds(ids: string[]) {
+        if (!ids.length) return new Set<string>()
+        const [commercial, general, term, disbursement] = await Promise.all([
+            this.prisma.commercialPaymentReconciliation.findMany({
+                where: { bankTransactionId: { in: ids }, reversedAt: null },
+                select: { bankTransactionId: true },
+            }),
+            this.prisma.generalPaymentReconciliation.findMany({
+                where: { bankTransactionId: { in: ids }, reversedAt: null },
+                select: { bankTransactionId: true },
+            }),
+            this.prisma.purchaseTermBankInstruction.findMany({
+                where: { bankTransactionId: { in: ids }, status: { not: 'CANCELLED' } },
+                select: { bankTransactionId: true },
+            }),
+            this.prisma.paymentRequestPlanLine.findMany({
+                where: { disbursementTransactionId: { in: ids } },
+                select: { disbursementTransactionId: true },
+            }),
+        ])
+        return new Set<string>(
+            [
+                ...commercial.map((row) => row.bankTransactionId),
+                ...general.map((row) => row.bankTransactionId),
+                ...term.map((row) => row.bankTransactionId),
+                ...disbursement.map((row) => row.disbursementTransactionId),
+            ].filter((id): id is string => !!id),
+        )
     }
 
     private legacyAllocation(allocation: any) {
@@ -799,6 +836,12 @@ export class BankingService {
         if (!item) throw new NotFoundException('BANK_TRANSACTION_NOT_FOUND')
         if (item.payableAllocations.length || item.receivableAllocations.length) {
             throw new BadRequestException('BANK_TRANSACTION_HAS_ALLOCATIONS')
+        }
+        if ((await this.matchedTransactionIds([id])).size) {
+            throw new BadRequestException({
+                code: 'BANK_TRANSACTION_HAS_ALLOCATIONS',
+                message: 'Giao dịch này đang ghép với một hồ sơ chi hoặc khoản giải ngân. Hãy gỡ ghép trước khi bỏ qua.',
+            })
         }
         return this.prisma.bankTransaction.update({
             where: { id },

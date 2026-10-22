@@ -749,7 +749,20 @@ export class ShipCharterService {
             where: { id },
             include: {
                 purchaseOrder: {
-                    include: { lines: { include: { product: true, receivingWarehouse: true } }, termProfile: true },
+                    include: {
+                        lines: { include: { product: true, receivingWarehouse: true } },
+                        termProfile: true,
+                        // Số mua hàng đã tạm tính trên bảng giá, để vận hành đối chiếu khi đăng ký.
+                        pricingRuns: {
+                            orderBy: { createdAt: 'desc' },
+                            select: {
+                                stages: {
+                                    where: { stageType: 'ESTIMATE' },
+                                    select: { insuranceAmountVnd: true, inspectionFeeVnd: true },
+                                },
+                            },
+                        },
+                    },
                 },
                 shipment: true,
                 appendix: { include: { contract: true } },
@@ -763,8 +776,15 @@ export class ShipCharterService {
                 agentRegistrations: { include: { agent: true }, orderBy: { createdAt: 'desc' } },
             },
         })
+        const estimate = order.purchaseOrder?.pricingRuns.flatMap((run) => run.stages)[0]
         return {
             ...order,
+            termEstimate: estimate
+                ? {
+                      insuranceVnd: Number(estimate.insuranceAmountVnd ?? 0),
+                      inspectionVnd: Number(estimate.inspectionFeeVnd ?? 0),
+                  }
+                : null,
             termShipmentId: order.shipmentId,
             termShipment: order.shipment,
             vesselDocumentCheck: order.vessel ? this.buildDocumentCheck(order.vessel.id, order.vessel.documents, order.vessel.documentFileUrl) : null,
@@ -865,6 +885,8 @@ export class ShipCharterService {
                 dischargePort: shipment?.dischargePort ?? firstLine?.receivingWarehouse?.name,
                 laycanFrom: shipment?.etd ?? purchaseOrder.expectedDate,
                 laycanTo: shipment?.eta ?? purchaseOrder.expectedDate,
+                // Hàng TERM đi tàu luôn mua bảo hiểm hàng hóa theo chuyến.
+                insuranceRequired: true,
                 status: ShipCharterOrderStatus.DRAFT,
             },
             include: { purchaseOrder: true, shipment: true, vessel: true, product: true, receivingWarehouse: true },

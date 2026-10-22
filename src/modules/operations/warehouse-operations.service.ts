@@ -1,7 +1,13 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import {
   CommercialLotWithdrawalStatus,
   ExpectedSupplyStatus,
+  GoodsReceiptStatus,
   InventoryDocumentStatus,
   InventoryMovementStatus,
   InventoryMovementType,
@@ -13,6 +19,12 @@ import {
 } from '@prisma/client';
 import { PrismaService } from 'src/infra/prisma/prisma.service';
 import { InventoryCoreService } from 'src/modules/inventory/inventory-core.service';
+import { SalesDeliveriesService } from 'src/modules/sales/sales-deliveries.service';
+import { SalesHoldReallocationService } from 'src/modules/sales/sales-hold-reallocation.service';
+import {
+  SalesWarehouseScopeService,
+  type ScopedActor,
+} from 'src/modules/sales/sales-warehouse-scope.service';
 import {
   AllocateExpectedInventoryDto,
   CreateExpectedInventoryDto,
@@ -32,7 +44,18 @@ export class WarehouseOperationsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly inventory: InventoryCoreService,
+    private readonly salesDeliveries: SalesDeliveriesService,
+    private readonly scope: SalesWarehouseScopeService,
+    private readonly holdReallocations: SalesHoldReallocationService,
   ) {}
+
+  /**
+   * Người chỉ phụ trách một số kho không được thao tác tồn ở kho khác. Lời gọi nội bộ không
+   * có actor thì bỏ qua; người có phạm vi toàn hệ thống cũng không bị giới hạn.
+   */
+  private assertWarehouseScope(actor: ScopedActor | undefined, warehouseId: string) {
+    if (actor) this.scope.assertCanAct(actor, warehouseId);
+  }
 
   private page(q: PageQueryDto) {
     const page = Math.max(Number(q.page ?? 1) || 1, 1);
@@ -274,37 +297,11 @@ export class WarehouseOperationsService {
         })
       : [];
     const lotIds = stockRows.map((row) => row.inventoryLotId);
-    const [reservedByLotRows, pendingByLotRows, blockedByLotRows, expectedRows] = await Promise.all(
+    // Lượng giữ/chờ/khóa theo lô phải tính riêng từng kho và chủ hàng: cùng một lô có thể
+    // nằm ở nhiều kho sau khi chuyển kho.
+    const [lotRestrictions, expectedRows] = await Promise.all(
       [
-        lotIds.length
-          ? this.prisma.inventoryReservationLine.groupBy({
-              by: ['inventoryLotId'],
-              where: { inventoryLotId: { in: lotIds }, activeActualQty: { gt: 0 } },
-              _sum: { activeActualQty: true },
-            })
-          : [],
-        lotIds.length
-          ? this.prisma.inventoryPendingRelease.groupBy({
-              by: ['inventoryLotId'],
-              where: {
-                inventoryLotId: { in: lotIds },
-                status: { in: ['ACTIVE', 'PARTIALLY_RELEASED'] },
-                activeActualQty: { gt: 0 },
-              },
-              _sum: { activeActualQty: true },
-            })
-          : [],
-        lotIds.length
-          ? this.prisma.inventoryBlock.groupBy({
-              by: ['inventoryLotId'],
-              where: {
-                inventoryLotId: { in: lotIds },
-                status: { in: ['ACTIVE', 'PARTIALLY_RELEASED'] },
-                activeActualQty: { gt: 0 },
-              },
-              _sum: { activeActualQty: true },
-            })
-          : [],
+        this.inventory.lotRestrictions(this.prisma, lotIds),
         this.prisma.expectedSupply.findMany({
           where: {
             status: { in: ['OPEN', 'PARTIALLY_FULFILLED'] },
@@ -340,20 +337,6 @@ export class WarehouseOperationsService {
         }),
       ],
     );
-    const decimalMap = (
-      rows: Array<{
-        inventoryLotId: string | null;
-        _sum: { activeActualQty: Prisma.Decimal | null };
-      }>,
-    ) =>
-      new Map(
-        rows
-          .filter((row): row is typeof row & { inventoryLotId: string } => !!row.inventoryLotId)
-          .map((row) => [row.inventoryLotId, new Prisma.Decimal(row._sum.activeActualQty ?? 0)]),
-      );
-    const reservedByLot = decimalMap(reservedByLotRows);
-    const pendingByLot = decimalMap(pendingByLotRows);
-    const blockedByLot = decimalMap(blockedByLotRows);
     const availabilityByKey = new Map(
       items.map((item) => [`${item.warehouseId}:${item.productId}:${item.ownerPartyId}`, item]),
     );
@@ -363,9 +346,7 @@ export class WarehouseOperationsService {
       )!;
       const unavailableQty = Prisma.Decimal.min(
         stock.actualQty,
-        (reservedByLot.get(stock.inventoryLotId) ?? new Prisma.Decimal(0))
-          .plus(pendingByLot.get(stock.inventoryLotId) ?? 0)
-          .plus(blockedByLot.get(stock.inventoryLotId) ?? 0),
+        lotRestrictions(stock).unavailable,
       );
       return {
         id: `physical:${stock.inventoryLotId}:${stock.warehouseId}`,
@@ -454,14 +435,68 @@ export class WarehouseOperationsService {
         supplierTotalsByAvailability.set(key, suppliers);
       }
     }
+    // Cam kết chưa có hàng: lượng các đơn bán đang chờ bù tại kho này (hàng giữ của chúng đã
+    // được phân bổ lại cho đơn khác). Tồn tự do ở đây được ưu tiên bù cho các đơn đó.
+    const awaitingBackfill = await this.prisma.salesHoldReallocation.findMany({
+      where: {
+        status: { in: ['PENDING_BACKFILL', 'PARTIALLY_BACKFILLED'] },
+        donorLine: { issueWarehouseId: { in: [...new Set(items.map((item) => item.warehouseId))] } },
+      },
+      select: {
+        takenQty: true,
+        backfilledQty: true,
+        waivedQty: true,
+        donorLine: { select: { issueWarehouseId: true, productId: true } },
+      },
+    });
+    const awaitingBackfillByKey = new Map<string, Prisma.Decimal>();
+    for (const row of awaitingBackfill) {
+      const key = `${row.donorLine.issueWarehouseId}:${row.donorLine.productId}`;
+      const outstanding = Prisma.Decimal.max(
+        row.takenQty.minus(row.backfilledQty).minus(row.waivedQty),
+        0,
+      );
+      awaitingBackfillByKey.set(
+        key,
+        (awaitingBackfillByKey.get(key) ?? new Prisma.Decimal(0)).plus(outstanding),
+      );
+    }
+
+    // Bảng chi tiết tồn theo lô: lượng chờ bù là con số của cả kho × mặt hàng, nên chỉ gắn vào
+    // MỘT dòng lô (lô cũ nhất) của mỗi kho × mặt hàng để cộng dồn theo kho/mặt hàng vẫn đúng.
+    const oldestLotRowByKey = new Map<string, number>();
+    stockRows.forEach((stock, index) => {
+      const key = `${stock.warehouseId}:${stock.productId}`;
+      const current = oldestLotRowByKey.get(key);
+      if (current === undefined || stock.lot.receivedAt < stockRows[current].lot.receivedAt) {
+        oldestLotRowByKey.set(key, index);
+      }
+    });
+
     return {
-      matrixItems: [...physicalMatrixItems, ...expectedMatrixItems],
+      matrixItems: [
+        ...physicalMatrixItems.map((row, index) => {
+          const stock = stockRows[index];
+          const key = `${stock.warehouseId}:${stock.productId}`;
+          return {
+            ...row,
+            awaitingBackfillQty:
+              oldestLotRowByKey.get(key) === index
+                ? (awaitingBackfillByKey.get(key) ?? new Prisma.Decimal(0))
+                : new Prisma.Decimal(0),
+          };
+        }),
+        ...expectedMatrixItems,
+      ],
       items: items.map((item) => {
         const availableQty = new Prisma.Decimal(item.onHandActualQty)
           .minus(item.pendingActualQty)
           .minus(item.blockedActualQty);
         return {
           ...item,
+          awaitingBackfillQty:
+            awaitingBackfillByKey.get(`${item.warehouseId}:${item.productId}`) ??
+            new Prisma.Decimal(0),
           supplierLocationId: item.warehouseId,
           supplierLocation: item.warehouse,
           ownerCustomer: item.owner,
@@ -1038,7 +1073,22 @@ export class WarehouseOperationsService {
           ? ExpectedSupplyStatus.FULFILLED
           : (q.status as ExpectedSupplyStatus)
       : undefined;
-    const where: Prisma.ExpectedSupplyWhereInput = { ...(status ? { status } : {}) };
+    const keyword = q.keyword?.trim();
+    const contains = keyword ? { contains: keyword, mode: 'insensitive' as const } : undefined;
+    const where: Prisma.ExpectedSupplyWhereInput = {
+      ...(status ? { status } : {}),
+      ...(contains ? {
+        OR: [
+          { expectedNo: contains },
+          { product: { name: contains } },
+          { product: { code: contains } },
+          { warehouse: { name: contains } },
+          { warehouse: { code: contains } },
+          { warehouseArea: { name: contains } },
+          { warehouseArea: { code: contains } },
+        ],
+      } : {}),
+    };
     const [items, total] = await this.prisma.$transaction([
       this.prisma.expectedSupply.findMany({
         where,
@@ -1067,6 +1117,8 @@ export class WarehouseOperationsService {
 
   async allocateExpected(id: string, dto: AllocateExpectedInventoryDto) {
     return this.prisma.$transaction(async (tx) => {
+      // Khóa nguồn dự kiến: hai người cùng phân bổ không được cùng đọc một số còn lại.
+      await tx.$queryRaw`SELECT "id" FROM "ExpectedSupply" WHERE "id" = ${id}::uuid FOR UPDATE`;
       const supply = await tx.expectedSupply.findUnique({ where: { id } });
       if (!supply) throw new NotFoundException('Expected supply not found');
       if (
@@ -1086,9 +1138,17 @@ export class WarehouseOperationsService {
               : { warehouse: { areaId: supply.warehouseAreaId } }),
           },
         },
-        include: { goodsReceipt: { select: { warehouseId: true } } },
+        include: { goodsReceipt: { select: { warehouseId: true, status: true } } },
       });
       if (!receiptLine) throw new BadRequestException('MATCHING_RECEIPT_LINE_NOT_FOUND');
+      // Phiếu nhập nháp chưa có hàng trong kho (và có thể bị hủy): chưa được coi là hàng đã về.
+      if (receiptLine.goodsReceipt.status !== GoodsReceiptStatus.CONFIRMED) {
+        throw new BadRequestException({
+          code: 'EXPECTED_ALLOCATION_RECEIPT_NOT_CONFIRMED',
+          message: 'Chỉ phân bổ được từ phiếu nhập kho đã xác nhận.',
+        });
+      }
+      await tx.$queryRaw`SELECT "id" FROM "GoodsReceiptLine" WHERE "id" = ${receiptLine.id}::uuid FOR UPDATE`;
       const existing = await tx.expectedSupplyAllocation.findUnique({
         where: {
           expectedSupplyId_receiptLineId: { expectedSupplyId: id, receiptLineId: receiptLine.id },
@@ -1099,8 +1159,22 @@ export class WarehouseOperationsService {
       const remaining = new Prisma.Decimal(supply.expectedActualQty).minus(
         supply.fulfilledActualQty,
       );
-      if (allocated.greaterThan(remaining) || allocated.greaterThan(receiptLine.actualQty)) {
-        throw new BadRequestException('Allocated quantity exceeds remainder');
+      // Một dòng nhận chỉ đáp ứng được tổng cộng đúng lượng đã nhận, tính trên MỌI nguồn dự
+      // kiến nó đã được phân bổ — không thì 100 lít nhận về "đáp ứng" được nhiều hơn 100.
+      const alreadyAllocated = await tx.expectedSupplyAllocation.aggregate({
+        where: { receiptLineId: receiptLine.id },
+        _sum: { actualQty: true },
+      });
+      const receiptRemaining = new Prisma.Decimal(receiptLine.actualQty).minus(
+        alreadyAllocated._sum.actualQty ?? 0,
+      );
+      if (allocated.greaterThan(remaining) || allocated.greaterThan(receiptRemaining)) {
+        throw new BadRequestException({
+          code: 'EXPECTED_ALLOCATION_EXCEEDS_REMAINDER',
+          message: 'Lượng phân bổ vượt phần còn lại của nguồn dự kiến hoặc của dòng nhận hàng.',
+          expectedRemainingQty: remaining,
+          receiptRemainingQty: Prisma.Decimal.max(receiptRemaining, 0),
+        });
       }
       const allocation = await tx.expectedSupplyAllocation.create({
         data: {
@@ -1213,7 +1287,8 @@ export class WarehouseOperationsService {
     };
   }
 
-  async createReservation(dto: CreateWarehouseReservationDto) {
+  async createReservation(dto: CreateWarehouseReservationDto, actor?: ScopedActor) {
+    this.assertWarehouseScope(actor, dto.supplierLocationId);
     return this.prisma.$transaction(async (tx) => {
       const warehouse = await this.warehouseContext(tx, dto.supplierLocationId);
       const existing = await tx.inventoryReservation.findUnique({
@@ -1282,7 +1357,11 @@ export class WarehouseOperationsService {
     });
   }
 
-  async changeReservation(id: string, requestedStatus: WarehouseReservationStatus) {
+  async changeReservation(
+    id: string,
+    requestedStatus: WarehouseReservationStatus,
+    actor?: ScopedActor,
+  ) {
     const target = requestedStatus as unknown as ReservationStatus;
     if (target === ReservationStatus.ACTIVE) {
       return this.prisma.inventoryReservation.findUniqueOrThrow({
@@ -1310,8 +1389,25 @@ export class WarehouseOperationsService {
       ) {
         throw new BadRequestException('RESERVATION_IS_NOT_ACTIVE');
       }
+      // Lượng giữ của đơn bán / phiếu rút do luồng bán hàng quản (duyệt, xuất, hủy đơn). Nhả
+      // hay đánh dấu "đã dùng" ở đây làm đơn vẫn hiện đã giữ trong khi hàng đã thành tồn bán
+      // được. Giao diện đã ẩn nút, nhưng ẩn nút không chặn được lời gọi API trực tiếp.
+      if (
+        reservation.withdrawalRequestId ||
+        reservation.lines.some((line) => line.salesOrderLineId || line.withdrawalRequestLineId)
+      ) {
+        throw new BadRequestException({
+          code: 'RESERVATION_MANAGED_BY_SALES_FLOW',
+          message:
+            'Phiếu giữ này thuộc đơn bán hoặc phiếu rút. Hãy xử lý trên đơn bán (hủy, trả về chờ duyệt, điều chỉnh) thay vì nhả trực tiếp.',
+        });
+      }
+      for (const warehouseId of new Set(reservation.lines.map((line) => line.warehouseId))) {
+        this.assertWarehouseScope(actor, warehouseId);
+      }
       for (const line of reservation.lines) {
-        if (!line.activeActualQty.isPositive()) continue;
+        // Decimal coi 0 là số dương nên phải so sánh tường minh với 0.
+        if (!line.activeActualQty.greaterThan(0)) continue;
         const args = {
           reservationLineId: line.id,
           actualQty: line.activeActualQty,
@@ -1470,13 +1566,21 @@ export class WarehouseOperationsService {
     const keyword = q.keyword?.trim();
     const where: Prisma.InventoryMovementWhereInput = {
       type: InventoryMovementType.WAREHOUSE_TRANSFER,
-      ...(this.movementStatus(q.status) ? { status: this.movementStatus(q.status) } : {}),
+      // "Đang chuyển" on screen also covers movements that have partly arrived (see transferStatus).
+      ...(q.status === WarehouseTransferStatus.IN_TRANSIT
+        ? { status: { in: [InventoryMovementStatus.IN_TRANSIT, InventoryMovementStatus.PARTIALLY_ARRIVED] } }
+        : this.movementStatus(q.status)
+          ? { status: this.movementStatus(q.status) }
+          : {}),
       ...(keyword
         ? {
             OR: [
               { movementNo: { contains: keyword, mode: 'insensitive' } },
               { fromWarehouse: { name: { contains: keyword, mode: 'insensitive' } } },
+              { fromWarehouse: { code: { contains: keyword, mode: 'insensitive' } } },
               { toWarehouse: { name: { contains: keyword, mode: 'insensitive' } } },
+              { toWarehouse: { code: { contains: keyword, mode: 'insensitive' } } },
+              { salesOrder: { orderNo: { contains: keyword, mode: 'insensitive' } } },
             ],
           }
         : {}),
@@ -1538,10 +1642,12 @@ export class WarehouseOperationsService {
     return lines;
   }
 
-  async saveTransfer(dto: UpsertWarehouseTransferDto, id?: string) {
+  async saveTransfer(dto: UpsertWarehouseTransferDto, id?: string, actor?: ScopedActor) {
     if (dto.fromSupplierLocationId === dto.toSupplierLocationId) {
       throw new BadRequestException('TRANSFER_WAREHOUSES_MUST_BE_DIFFERENT');
     }
+    // Lập phiếu là việc của kho đi; kho đến chỉ xác nhận nhận hàng.
+    this.assertWarehouseScope(actor, dto.fromSupplierLocationId);
     const transferFee = new Prisma.Decimal(dto.transferFee ?? 0);
     if (dto.chargeCustomer && !transferFee.greaterThan(0)) {
       throw new BadRequestException({
@@ -1760,11 +1866,21 @@ export class WarehouseOperationsService {
           include: { lot: true },
           orderBy: [{ lot: { receivedAt: 'asc' } }, { id: 'asc' }],
         });
+        // Tổng kho đủ hàng bán được chưa nói lên lô nào còn tự do: mỗi lô chỉ được lấy phần
+        // chưa giữ cho đơn bán, chưa chờ hóa đơn và không bị khóa. Lấy theo tồn thực của lô
+        // sẽ mang đi hàng đang giữ/hạn chế và để lại số dư hạn chế trỏ vào lô không còn hàng.
+        const restrictions = await this.inventory.lotRestrictions(
+          tx,
+          stocks.map((stock) => stock.inventoryLotId),
+        );
         let remaining = requested.qty;
         let remainingV15 = requested.qtyV15;
         for (const stock of stocks) {
-          if (!remaining.isPositive()) break;
-          const take = Prisma.Decimal.min(remaining, stock.actualQty);
+          // Decimal coi 0 là số dương nên phải so sánh tường minh với 0.
+          if (!remaining.greaterThan(0)) break;
+          const freeQty = stock.actualQty.minus(restrictions(stock).unavailable);
+          const take = Prisma.Decimal.min(remaining, freeQty);
+          if (!take.greaterThan(0)) continue;
           const isLast = take.equals(remaining);
           const takeV15 =
             remainingV15 == null
@@ -1788,8 +1904,14 @@ export class WarehouseOperationsService {
           remaining = remaining.minus(take);
           if (remainingV15 != null) remainingV15 = remainingV15.minus(takeV15 ?? 0);
         }
-        if (remaining.isPositive()) {
-          throw new BadRequestException({ code: 'STOCK_LOT_ALLOCATION_FAILED', productId });
+        if (remaining.greaterThan(0)) {
+          throw new BadRequestException({
+            code: 'STOCK_LOT_ALLOCATION_FAILED',
+            message:
+              'Tổng tồn bán được đủ nhưng các lô không còn đủ phần tự do để chuyển (có lượng giữ hoặc khóa không gắn lô).',
+            productId,
+            shortageQty: remaining,
+          });
         }
       }
 
@@ -1833,8 +1955,14 @@ export class WarehouseOperationsService {
     });
   }
 
+  /** Khóa dòng phiếu chuyển để hai người không cùng xuất hoặc cùng nhận một phiếu. */
+  private async lockMovement(tx: Prisma.TransactionClient, id: string) {
+    await tx.$queryRaw`SELECT "id" FROM "InventoryMovement" WHERE "id" = ${id}::uuid FOR UPDATE`;
+  }
+
   private async dispatchMovement(id: string) {
     await this.prisma.$transaction(async (tx) => {
+      await this.lockMovement(tx, id);
       const movement = await tx.inventoryMovement.findUnique({
         where: { id },
         include: {
@@ -1850,6 +1978,67 @@ export class WarehouseOperationsService {
       }
       if (!movement.fromWarehouseId)
         throw new BadRequestException('MOVEMENT_SOURCE_WAREHOUSE_REQUIRED');
+      const fromWarehouseId = movement.fromWarehouseId;
+
+      // Phiếu chuyển thường chỉ được mang đi phần tự do của từng lô. Từ lúc lập phiếu tới lúc
+      // xuất, đơn bán có thể đã giữ đúng lô này — kiểm tra lại dưới cùng khóa với luồng giữ
+      // hàng bán để không chuyển mất hàng của đơn.
+      const plainLines = movement.lines.filter((line) => !line.salesReservationLineId);
+      if (plainLines.length) {
+        const lockKeys = [
+          ...new Set(
+            plainLines.map(
+              (line) =>
+                `sales-fifo:${fromWarehouseId}:${line.productId}:${line.ownerPartyId}:${line.inventoryLotId}`,
+            ),
+          ),
+        ].sort();
+        for (const lockKey of lockKeys) {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`;
+        }
+        const lotIds = plainLines.map((line) => line.inventoryLotId);
+        const [stocks, restrictions] = await Promise.all([
+          tx.stockBalance.findMany({
+            where: { warehouseId: fromWarehouseId, inventoryLotId: { in: lotIds } },
+          }),
+          this.inventory.lotRestrictions(tx, lotIds),
+        ]);
+        const plannedByLot = new Map<
+          string,
+          { ownerPartyId: string; inventoryLotId: string; qty: Prisma.Decimal }
+        >();
+        for (const line of plainLines) {
+          const key = `${line.ownerPartyId}:${line.inventoryLotId}`;
+          const current = plannedByLot.get(key);
+          if (current) current.qty = current.qty.plus(line.plannedActualQty);
+          else
+            plannedByLot.set(key, {
+              ownerPartyId: line.ownerPartyId,
+              inventoryLotId: line.inventoryLotId,
+              qty: new Prisma.Decimal(line.plannedActualQty),
+            });
+        }
+        for (const planned of plannedByLot.values()) {
+          const stock = stocks.find(
+            (row) =>
+              row.ownerPartyId === planned.ownerPartyId &&
+              row.inventoryLotId === planned.inventoryLotId,
+          );
+          const freeQty = stock
+            ? stock.actualQty.minus(restrictions(stock).unavailable)
+            : new Prisma.Decimal(0);
+          if (planned.qty.greaterThan(freeQty)) {
+            throw new ConflictException({
+              code: 'TRANSFER_LOT_NO_LONGER_FREE',
+              message:
+                'Lô trên phiếu chuyển đã bị giữ, khóa hoặc xuất bớt sau khi lập phiếu. Hủy phiếu này và lập phiếu mới để hệ thống chọn lại lô.',
+              inventoryLotId: planned.inventoryLotId,
+              plannedQty: planned.qty,
+              freeQty: Prisma.Decimal.max(freeQty, 0),
+            });
+          }
+        }
+      }
 
       const dispatchedAt = new Date();
       const dispatch = await tx.inventoryDispatch.create({
@@ -1876,6 +2065,8 @@ export class WarehouseOperationsService {
           idempotencyKey: `movement:${movement.id}:transfer-release:${line.id}`,
           occurredAt: dispatchedAt,
           reason: movement.transferReason ?? 'Chuyển lượng giữ của đơn bán sang kho mới',
+          // Hàng chỉ đang đi đường: phiếu giữ phải còn hiệu lực để giữ lại ở kho đến.
+          keepReservationOpen: true,
         });
       }
       await this.inventory.post(tx, {
@@ -1905,8 +2096,9 @@ export class WarehouseOperationsService {
     return this.transfer(id);
   }
 
-  private async arriveMovement(id: string, actualArrivalDate?: string) {
+  private async arriveMovement(id: string, actualArrivalDate?: string, actor?: ScopedActor) {
     await this.prisma.$transaction(async (tx) => {
+      await this.lockMovement(tx, id);
       const movement = await tx.inventoryMovement.findUnique({
         where: { id },
         include: {
@@ -1963,10 +2155,43 @@ export class WarehouseOperationsService {
           v15QtyDelta: line.v15Qty,
         })),
       });
+      // Hàng đi đường mà đơn đã hủy hoặc bị trả về chờ duyệt thì không giữ lại nữa: hàng tới
+      // kho mới là tồn bán được bình thường.
+      const linkedOrder = movement.salesOrderId
+        ? await tx.salesOrder.findUnique({
+            where: { id: movement.salesOrderId },
+            select: { status: true, approvedAt: true },
+          })
+        : null;
+      const orderStillOpen =
+        !!linkedOrder?.approvedAt &&
+        !['DRAFT', 'PENDING_REVIEW', 'REJECTED', 'CANCELLED', 'COMPLETED'].includes(
+          linkedOrder.status,
+        );
+      const reopenedReservationIds = new Set<string>();
       const movedSalesOrderLineIds = new Set<string>();
+      const movedWithdrawalLineIds = new Set<string>();
       for (const line of movement.lines) {
         const source = line.salesReservationLine;
         if (!source) continue;
+        const reservationStatus = source.reservation.status;
+        const reservationOpen =
+          reservationStatus === ReservationStatus.DRAFT ||
+          reservationStatus === ReservationStatus.ACTIVE;
+        // "Đã dùng"/"nhả một phần" vẫn giữ lại được: phiếu chỉ tạm hết dòng đang giữ (phiếu
+        // chuyển cũ đóng phiếu giữ ngay lúc xuất, hoặc các dòng khác của phiếu đã xuất bán
+        // xong trong lúc hàng đi đường). Đã nhả hẳn/hủy/hết hạn thì thôi.
+        const reservationReopenable =
+          reservationStatus === ReservationStatus.CONSUMED ||
+          reservationStatus === ReservationStatus.PARTIALLY_RELEASED;
+        if (!orderStillOpen || (!reservationOpen && !reservationReopenable)) continue;
+        if (reservationReopenable && !reopenedReservationIds.has(source.reservationId)) {
+          await tx.inventoryReservation.update({
+            where: { id: source.reservationId },
+            data: { status: ReservationStatus.ACTIVE, version: { increment: 1 } },
+          });
+          reopenedReservationIds.add(source.reservationId);
+        }
         const maxLine = await tx.inventoryReservationLine.aggregate({
           where: { reservationId: source.reservationId },
           _max: { lineNo: true },
@@ -1994,6 +2219,9 @@ export class WarehouseOperationsService {
           reason: movement.transferReason ?? 'Giữ lại hàng cho đơn bán tại kho mới',
         });
         if (source.salesOrderLineId) movedSalesOrderLineIds.add(source.salesOrderLineId);
+        if (source.withdrawalRequestLineId) {
+          movedWithdrawalLineIds.add(source.withdrawalRequestLineId);
+        }
       }
       if (movement.salesOrderId && movedSalesOrderLineIds.size) {
         await tx.salesOrderLine.updateMany({
@@ -2006,14 +2234,37 @@ export class WarehouseOperationsService {
             receivingWarehouseAreaId: null,
           },
         });
+        if (movedWithdrawalLineIds.size) {
+          await tx.salesLotWithdrawalRequestLine.updateMany({
+            where: { id: { in: [...movedWithdrawalLineIds] } },
+            data: { warehouseId: movement.toWarehouseId },
+          });
+        }
         await tx.salesOrder.update({
           where: { id: movement.salesOrderId },
           data: { version: { increment: 1 } },
         });
+        // Lệnh xuất đang chờ phải đi theo hàng: để nguyên thì kho cũ vẫn thấy việc mà không
+        // còn hàng, còn kho mới có hàng giữ mà không có lệnh để xuất.
+        if (movement.fromWarehouseId) {
+          await this.salesDeliveries.moveOpenDeliveriesToWarehouse(tx, {
+            salesOrderId: movement.salesOrderId,
+            fromWarehouseId: movement.fromWarehouseId,
+            toWarehouseId: movement.toWarehouseId,
+            salesOrderLineIds: [...movedSalesOrderLineIds],
+            reason: `Đổi kho theo phiếu chuyển ${movement.movementNo}`,
+          });
+        }
       }
       await tx.inventoryArrival.update({
         where: { id: arrival.id },
         data: { status: InventoryDocumentStatus.POSTED, version: { increment: 1 } },
+      });
+      // Hàng chuyển về từ kho khác: bù ngay cho các phiếu bán vượt đang chờ bù tại đây, trước
+      // khi đơn mới nào kịp giữ. Giá vốn bù được cộng cước và hao hụt của phiếu chuyển này.
+      await this.holdReallocations.backfillOpen(tx, {
+        productIds: [...new Set(movement.lines.map((line) => line.productId))],
+        actor: { userId: actor?.userId ?? null },
       });
       await tx.expectedSupply.updateMany({
         where: {
@@ -2077,14 +2328,27 @@ export class WarehouseOperationsService {
     id: string,
     status: WarehouseTransferStatus,
     actualArrivalDate?: string,
+    actor?: ScopedActor,
   ) {
+    if (actor && status !== WarehouseTransferStatus.DRAFT) {
+      const movement = await this.prisma.inventoryMovement.findUnique({
+        where: { id },
+        select: { fromWarehouseId: true, toWarehouseId: true },
+      });
+      // Nhận hàng là việc của kho đến; xác nhận, xuất chuyển và hủy là việc của kho đi.
+      const warehouseId =
+        status === WarehouseTransferStatus.COMPLETED
+          ? movement?.toWarehouseId
+          : movement?.fromWarehouseId;
+      if (warehouseId) this.assertWarehouseScope(actor, warehouseId);
+    }
     if (status === WarehouseTransferStatus.CONFIRMED) {
       await this.confirmMovement(id);
       return this.transfer(id);
     }
     if (status === WarehouseTransferStatus.IN_TRANSIT) return this.dispatchMovement(id);
     if (status === WarehouseTransferStatus.COMPLETED)
-      return this.arriveMovement(id, actualArrivalDate);
+      return this.arriveMovement(id, actualArrivalDate, actor);
     if (status === WarehouseTransferStatus.CANCELLED) return this.cancelMovement(id);
     if (status === WarehouseTransferStatus.DRAFT) return this.transfer(id);
     throw new BadRequestException('WAREHOUSE_TRANSFER_STATUS_NOT_SUPPORTED');

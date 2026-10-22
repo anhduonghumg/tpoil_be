@@ -28,6 +28,7 @@ export type InventoryPostingSource = {
     ownershipTransferId?: string
     stockAdjustmentId?: string
     salesDeliveryId?: string
+    salesReturnId?: string
 }
 
 type RestrictionKind = 'PENDING_RELEASE' | 'BLOCK'
@@ -70,6 +71,73 @@ export class InventoryCoreService {
             FOR UPDATE
         `)
         if (!rows.length) throw new NotFoundException('Inventory reservation line not found')
+    }
+
+    /**
+     * Lượng đang giữ / chờ giải phóng / khóa của từng lô TẠI từng kho và chủ hàng.
+     *
+     * Một lô nằm được ở nhiều kho (sau chuyển kho) và nhiều chủ hàng (sau chuyển quyền sở
+     * hữu), nên gom riêng theo mã lô sẽ trừ lượng giữ ở kho B vào tồn của kho A. Mọi nơi
+     * tính "khả dụng theo lô" phải đi qua đây để không lệch nhau.
+     */
+    async lotRestrictions(tx: Prisma.TransactionClient, inventoryLotIds: string[]) {
+        const zero = new Prisma.Decimal(0)
+        const lotIds = [...new Set(inventoryLotIds)]
+        if (!lotIds.length) {
+            return () => ({ reserved: zero, pending: zero, blocked: zero, unavailable: zero })
+        }
+        const activeStatuses = [RestrictionStatus.ACTIVE, RestrictionStatus.PARTIALLY_RELEASED]
+        const [reserved, pending, blocked] = await Promise.all([
+            tx.inventoryReservationLine.groupBy({
+                by: ['inventoryLotId', 'warehouseId', 'ownerPartyId'],
+                where: { inventoryLotId: { in: lotIds }, activeActualQty: { gt: 0 } },
+                _sum: { activeActualQty: true },
+            }),
+            tx.inventoryPendingRelease.groupBy({
+                by: ['inventoryLotId', 'warehouseId', 'ownerPartyId'],
+                where: {
+                    inventoryLotId: { in: lotIds },
+                    status: { in: activeStatuses },
+                    activeActualQty: { gt: 0 },
+                },
+                _sum: { activeActualQty: true },
+            }),
+            tx.inventoryBlock.groupBy({
+                by: ['inventoryLotId', 'warehouseId', 'ownerPartyId'],
+                where: {
+                    inventoryLotId: { in: lotIds },
+                    status: { in: activeStatuses },
+                    activeActualQty: { gt: 0 },
+                },
+                _sum: { activeActualQty: true },
+            }),
+        ])
+        const key = (row: { warehouseId: string; ownerPartyId: string; inventoryLotId: string | null }) =>
+            `${row.warehouseId}:${row.ownerPartyId}:${row.inventoryLotId}`
+        const toMap = (
+            rows: Array<{
+                warehouseId: string
+                ownerPartyId: string
+                inventoryLotId: string | null
+                _sum: { activeActualQty: Prisma.Decimal | null }
+            }>,
+        ) => new Map(rows.map((row) => [key(row), this.decimal(row._sum.activeActualQty)]))
+        const reservedByKey = toMap(reserved)
+        const pendingByKey = toMap(pending)
+        const blockedByKey = toMap(blocked)
+
+        return (row: { warehouseId: string; ownerPartyId: string; inventoryLotId: string }) => {
+            const rowKey = key(row)
+            const reservedQty = reservedByKey.get(rowKey) ?? zero
+            const pendingQty = pendingByKey.get(rowKey) ?? zero
+            const blockedQty = blockedByKey.get(rowKey) ?? zero
+            return {
+                reserved: reservedQty,
+                pending: pendingQty,
+                blocked: blockedQty,
+                unavailable: reservedQty.plus(pendingQty).plus(blockedQty),
+            }
+        }
     }
 
     private aggregateLines(lines: InventoryPostingLineInput[]) {
@@ -530,7 +598,7 @@ export class InventoryCoreService {
             throw new ConflictException({ code: 'RESERVATION_EXCEEDS_REQUESTED_QTY' })
         }
         const v15Qty = args.v15Qty == null ? null : this.decimal(args.v15Qty)
-        if (line.requestedV15Qty == null && v15Qty?.isPositive()) {
+        if (line.requestedV15Qty == null && v15Qty?.greaterThan(0)) {
             throw new ConflictException({ code: 'RESERVATION_V15_NOT_REQUESTED' })
         }
         if (line.requestedV15Qty != null && !v15Qty?.isPositive()) {
@@ -590,6 +658,12 @@ export class InventoryCoreService {
             occurredAt: Date
             actorId?: string | null
             reason?: string | null
+            /**
+             * Chuyển kho gắn đơn bán nhả lượng giữ ở kho đi rồi giữ lại ở kho đến trên CÙNG
+             * phiếu giữ. Trong lúc hàng đi đường phiếu không còn dòng nào đang giữ, nhưng
+             * đóng nó thành "đã dùng" thì bước nhận hàng không giữ lại được nữa.
+             */
+            keepReservationOpen?: boolean
         },
     ) {
         const existing = await tx.inventoryReservationEvent.findUnique({
@@ -672,7 +746,7 @@ export class InventoryCoreService {
         // A sales issue consumes reservation lines one by one. Once none remains,
         // close the parent hold as CONSUMED as well; otherwise the reservation screen
         // misleadingly keeps showing it as active and exposes obsolete actions.
-        if (remainingActiveLines === 0) {
+        if (remainingActiveLines === 0 && !args.keepReservationOpen) {
             await tx.inventoryReservation.updateMany({
                 where: {
                     id: line.reservationId,

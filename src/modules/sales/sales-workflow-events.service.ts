@@ -9,6 +9,7 @@ export type SalesWorkflowEntityType =
     | 'SALES_INVOICE'
     | 'SALES_RECONCILIATION'
     | 'SALES_ORDER_ADJUSTMENT'
+    | 'SALES_RETURN'
 
 export type SalesWorkflowEventInput = {
     entityType: SalesWorkflowEntityType

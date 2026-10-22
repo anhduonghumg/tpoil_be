@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common'
+import { BadRequestException, ConflictException, ForbiddenException, Injectable } from '@nestjs/common'
 import * as bcrypt from 'bcrypt'
 import { PinoLogger } from 'nestjs-pino'
 import { AppException } from 'src/common/errors/app-exception'
@@ -79,6 +79,40 @@ export class AuthService {
             const message = e instanceof Error ? e.message : String(e)
             this.logger.warn({ msg: 'record_attempt_failed', email, err: message })
         }
+    }
+
+    async updateProfile(userId: string, name: string) {
+        const result = await this.prisma.user.updateMany({
+            where: { id: userId, isActive: true },
+            data: { name: name.trim() },
+        })
+        if (!result.count) throw new ForbiddenException('Tài khoản không còn hoạt động')
+        return this.findUserById(userId)
+    }
+
+    async changePassword(userId: string, currentPassword: string, newPassword: string) {
+        const user = await this.prisma.user.findUnique({
+            where: { id: userId },
+            select: { password: true, isActive: true },
+        })
+        if (!user?.isActive) throw new ForbiddenException('Tài khoản không còn hoạt động')
+        // A wrong current password is a form error, not an expired login session.
+        if (!await bcrypt.compare(currentPassword, user.password)) {
+            throw new BadRequestException('Mật khẩu hiện tại không đúng')
+        }
+        if (await bcrypt.compare(newPassword, user.password)) {
+            throw new BadRequestException('Mật khẩu mới phải khác mật khẩu hiện tại')
+        }
+        const password = await bcrypt.hash(newPassword, 10)
+        // Do not overwrite another password change/reset that completed while hashing.
+        const result = await this.prisma.user.updateMany({
+            where: { id: userId, isActive: true, password: user.password },
+            data: { password },
+        })
+        if (!result.count) {
+            throw new ConflictException('Mật khẩu đã thay đổi. Vui lòng nhập lại mật khẩu hiện tại')
+        }
+        return { ok: true }
     }
 
     // async recordAttempt(identifier: string, ok: boolean, ip?: string, ua?: string): Promise<void> {

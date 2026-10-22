@@ -1,5 +1,7 @@
-import { Body, Controller, Get, Param, Patch, Post, Put, Query, UseGuards } from '@nestjs/common'
+import { Body, Controller, Get, Param, Patch, Post, Put, Query, Req, UseGuards } from '@nestjs/common'
 import { ShipCharterOrderStatus } from '@prisma/client'
+import type { Request } from 'express'
+import type { ScopedActor } from 'src/modules/sales/sales-warehouse-scope.service'
 import { RequirePermissions } from 'src/common/auth/permissions.decorator'
 import { PermissionsGuard } from 'src/common/auth/permissions.guard'
 import { PERMISSIONS } from 'src/common/auth/permissions.constant'
@@ -53,6 +55,15 @@ import { WarehouseDashboardService } from './warehouse-dashboard.service'
 import { RoadOperationsService } from './road-operations.service'
 import { ShipCharterService } from './ship-charter.service'
 import { WarehouseOperationsService } from './warehouse-operations.service'
+
+function actorFrom(req: Request): ScopedActor {
+    const auth = (req.session as any)?.auth
+    return {
+        userId: auth?.userId ?? (req as any).user?.id ?? null,
+        permissions: auth?.permissions ?? [],
+        scopes: auth?.scopes ?? [],
+    }
+}
 
 @Controller('operations')
 @UseGuards(LoggedInGuard, PermissionsGuard)
@@ -498,14 +509,18 @@ export class OperationsController {
 
     @Post('warehouse-reservations')
     @RequirePermissions(PERMISSIONS.operations.warehouseManage)
-    createReservation(@Body() dto: CreateWarehouseReservationDto) {
-        return this.warehouse.createReservation(dto)
+    createReservation(@Body() dto: CreateWarehouseReservationDto, @Req() req: Request) {
+        return this.warehouse.createReservation(dto, actorFrom(req))
     }
 
     @Patch('warehouse-reservations/:id/:status')
     @RequirePermissions(PERMISSIONS.operations.warehouseManage)
-    changeReservation(@Param('id') id: string, @Param('status') status: WarehouseReservationStatus) {
-        return this.warehouse.changeReservation(id, status)
+    changeReservation(
+        @Param('id') id: string,
+        @Param('status') status: WarehouseReservationStatus,
+        @Req() req: Request,
+    ) {
+        return this.warehouse.changeReservation(id, status, actorFrom(req))
     }
 
     @Get('warehouse-transfers')
@@ -520,20 +535,24 @@ export class OperationsController {
 
     @Post('warehouse-transfers')
     @RequirePermissions(PERMISSIONS.operations.warehouseManage)
-    createTransfer(@Body() dto: UpsertWarehouseTransferDto) {
-        return this.warehouse.saveTransfer(dto)
+    createTransfer(@Body() dto: UpsertWarehouseTransferDto, @Req() req: Request) {
+        return this.warehouse.saveTransfer(dto, undefined, actorFrom(req))
     }
 
     @Put('warehouse-transfers/:id')
     @RequirePermissions(PERMISSIONS.operations.warehouseManage)
-    updateTransfer(@Param('id') id: string, @Body() dto: UpsertWarehouseTransferDto) {
-        return this.warehouse.saveTransfer(dto, id)
+    updateTransfer(@Param('id') id: string, @Body() dto: UpsertWarehouseTransferDto, @Req() req: Request) {
+        return this.warehouse.saveTransfer(dto, id, actorFrom(req))
     }
 
     @Patch('warehouse-transfers/:id/status')
     @RequirePermissions(PERMISSIONS.operations.warehouseManage)
-    changeTransferStatus(@Param('id') id: string, @Body() dto: ChangeWarehouseTransferStatusDto) {
-        return this.warehouse.changeTransferStatus(id, dto.status, dto.actualArrivalDate)
+    changeTransferStatus(
+        @Param('id') id: string,
+        @Body() dto: ChangeWarehouseTransferStatusDto,
+        @Req() req: Request,
+    ) {
+        return this.warehouse.changeTransferStatus(id, dto.status, dto.actualArrivalDate, actorFrom(req))
     }
 
     @Get('vehicles')

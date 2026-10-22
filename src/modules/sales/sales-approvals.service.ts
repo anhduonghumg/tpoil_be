@@ -22,6 +22,7 @@ import {
 import { ListSalesApprovalsQueryDto } from './dto/sales-order.dto'
 import { SalesReservationService } from './sales-reservation.service'
 import { SalesWithdrawalsService } from './sales-withdrawals.service'
+import { SalesHoldReallocationService } from './sales-hold-reallocation.service'
 import { salesLineNetAmount, salesLineNetUnitPrice } from './sales-order-amount'
 
 /**
@@ -50,6 +51,7 @@ export class SalesApprovalsService {
         private readonly notificationOutbox: NotificationOutboxService,
         private readonly reservations: SalesReservationService,
         private readonly withdrawals: SalesWithdrawalsService,
+        private readonly holdReallocations: SalesHoldReallocationService,
     ) {}
 
     async list(query: ListSalesApprovalsQueryDto, actor: SalesActor) {
@@ -314,32 +316,81 @@ export class SalesApprovalsService {
                 }
             }
         }
-        const supplierPreviewByLine = new Map<string, Awaited<ReturnType<SalesReservationService['previewSupplierChoices']>>>()
+        const supplierPreviewByLine = new Map<
+            string,
+            Awaited<ReturnType<SalesReservationService['previewSupplierChoices']>> & {
+                /** Tồn tự do tại đây đang được ưu tiên bù cho các đơn chờ bù. */
+                owedQty?: string
+            }
+        >()
         if (previewLines.size) {
             await this.prisma.$transaction(async (tx) => {
                 for (const [lineId, line] of previewLines) {
-                    supplierPreviewByLine.set(
-                        lineId,
-                        await this.reservations.previewSupplierChoices(
-                            tx,
-                            {
-                                warehouseId: line.warehouseId,
-                                warehouseAreaId: line.warehouseAreaId,
-                                productId: line.productId,
-                                ownerPartyId: line.ownerPartyId,
-                                supplySource: line.supplySource,
-                            },
-                            line.orderedActualQty,
-                        ),
+                    const preview = await this.reservations.previewSupplierChoices(
+                        tx,
+                        {
+                            warehouseId: line.warehouseId,
+                            warehouseAreaId: line.warehouseAreaId,
+                            productId: line.productId,
+                            ownerPartyId: line.ownerPartyId,
+                            supplySource: line.supplySource,
+                        },
+                        line.orderedActualQty,
                     )
+                    // Tồn tự do được ưu tiên bù cho các đơn đang chờ bù (hàng giữ của chúng đã
+                    // phân bổ lại cho đơn khác) trước khi tới đơn mới. Không trừ phần này thì
+                    // màn duyệt báo đủ hàng mà bấm duyệt lại bị chặn vì thiếu tồn.
+                    const owed = await this.holdReallocations.owedQty(tx, line)
+                    if (!owed.greaterThan(0)) {
+                        supplierPreviewByLine.set(lineId, preview)
+                        continue
+                    }
+                    const freeQty = preview.supplierOptions
+                        .filter((option) => option.supplySource === line.supplySource)
+                        .reduce((sum, option) => sum.plus(option.availableQty), new Prisma.Decimal(0))
+                    const requestedQty = new Prisma.Decimal(line.orderedActualQty)
+                    const availableQty = Prisma.Decimal.min(
+                        requestedQty,
+                        Prisma.Decimal.max(freeQty.minus(owed), 0),
+                    )
+                    supplierPreviewByLine.set(lineId, {
+                        ...preview,
+                        availableQty: availableQty.toString(),
+                        shortageQty: requestedQty.minus(availableQty).toString(),
+                        owedQty: owed.toString(),
+                    })
                 }
             })
         }
+        // Yêu cầu đã duyệt: tính sẵn lý do không trả về chờ duyệt được để màn hình
+        // mờ nút ngay, thay vì để người dùng bấm rồi mới nhận lỗi.
+        const reopenOrderIds = [
+            ...new Set(
+                rows
+                    .filter((row) => row.status === SalesApprovalStatus.APPROVED && row.salesOrderId)
+                    .map((row) => row.salesOrderId!),
+            ),
+        ]
+        const reopenBlockByOrder = new Map<string, string | null>()
+        if (reopenOrderIds.length) {
+            await this.prisma.$transaction(async (tx) => {
+                for (const orderId of reopenOrderIds) {
+                    const block = await this.workflow.findReturnToReviewBlock(tx, orderId)
+                    reopenBlockByOrder.set(orderId, block?.message ?? null)
+                }
+            })
+        }
+        const holdPlansByLine = await this.holdReallocations.plansForLines(this.prisma, [...previewLines.keys()])
+
         return {
             items: rows.map((row) => ({
                 ...row,
                 typeLabel: APPROVAL_TYPE_LABELS[row.type],
                 canDecide: decidableTypes.includes(row.type),
+                returnToPendingBlockedReason:
+                    row.status === SalesApprovalStatus.APPROVED && row.salesOrderId
+                        ? (reopenBlockByOrder.get(row.salesOrderId) ?? null)
+                        : null,
                 salesOrder: row.salesOrder
                     ? {
                           ...row.salesOrder,
@@ -358,6 +409,8 @@ export class SalesApprovalsService {
                                        actualQty: allocation.activeActualQty.toString(),
                                     })),
                                 supplierPreview: supplierPreviewByLine.get(line.id) ?? null,
+                                // Nguồn hàng đang giữ của đơn khác mà người duyệt đã chọn cho dòng này.
+                                holdPlans: holdPlansByLine.get(line.id) ?? [],
                                 lineNetAmount: salesLineNetAmount(line).toString(),
                           })),
                           orderNetAmount: row.salesOrder.lines
@@ -777,9 +830,22 @@ export class SalesApprovalsService {
                 approvalCycle: true,
                 createdById: true,
                 submittedById: true,
+                salesOrder: { select: { orderNo: true, status: true } },
             },
         })
         if (!withdrawal) throw new NotFoundException('SALES_WITHDRAWAL_NOT_FOUND')
+        // Duyệt = giữ hàng từ lô nguồn. Lô đã hủy/hoàn tất thì báo thẳng, thay vì để bước
+        // giữ hàng hỏng với câu "lượng đã giữ không còn đủ" khó hiểu. Từ chối thì vẫn cho.
+        if (
+            decision === 'APPROVED' &&
+            withdrawal.salesOrder &&
+            withdrawal.salesOrder.status !== SalesOrderStatus.CONFIRMED
+        ) {
+            throw new BadRequestException({
+                code: 'WITHDRAWAL_SOURCE_NOT_ACTIVE_LOT',
+                message: `Đơn lô nguồn ${withdrawal.salesOrder.orderNo} không còn hoạt động (${withdrawal.salesOrder.status}) — từ chối phiếu để Sale chọn lô khác.`,
+            })
+        }
         if (
             withdrawal.status !== SalesWithdrawalStatus.PENDING_REVIEW ||
             request.approvalCycle !== withdrawal.approvalCycle

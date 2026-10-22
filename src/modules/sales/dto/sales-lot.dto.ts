@@ -123,6 +123,12 @@ export class ListWithdrawalsQueryDto {
     @IsString()
     status?: string
 
+    /** Số phiếu, số đơn lô, mã/tên khách hoặc biển số xe. */
+    @IsOptional()
+    @IsString()
+    @MaxLength(100)
+    keyword?: string
+
     @IsOptional()
     @IsUUID()
     customerPartyId?: string

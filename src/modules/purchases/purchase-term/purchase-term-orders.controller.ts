@@ -36,8 +36,11 @@ export class PurchaseTermOrdersController {
 
         @Query('limit')
         limit?: string,
+
+        @Query('after')
+        after?: string,
     ) {
-        return this.service.getPlattsAverage(productId, baseDate, limit ? Number(limit) : undefined)
+        return this.service.getPlattsAverage(productId, baseDate, limit ? Number(limit) : undefined, after ? Number(after) : 0)
     }
 
     @Get('vcb-fx-rate')

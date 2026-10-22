@@ -1,0 +1,73 @@
+import { Body, Controller, Get, Param, Post, Put, Query, Req, UseGuards } from '@nestjs/common'
+import type { Request } from 'express'
+import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
+import { PermissionsGuard } from 'src/common/auth/permissions.guard'
+import { RequirePermissions } from 'src/common/auth/permissions.decorator'
+import { PERMISSIONS } from 'src/common/auth/permissions.constant'
+import { SalesHoldReallocationService } from './sales-hold-reallocation.service'
+import type { SalesActor } from './sales-order-workflow.service'
+import {
+    HoldDonorQueryDto,
+    HoldReallocationSummaryQueryDto,
+    ListHoldReallocationsQueryDto,
+    SetHoldReallocationPlansDto,
+} from './dto/sales-hold-reallocation.dto'
+
+function actorFrom(req: Request): SalesActor {
+    const auth = (req.session as any)?.auth
+    return { userId: auth?.userId ?? (req as any).user?.id ?? null, permissions: auth?.permissions ?? [] }
+}
+
+/** Phân bổ lại hàng giữ: bán hàng đang giữ cho đơn khác khi chưa xuất kho, chưa hóa đơn. */
+@UseGuards(LoggedInGuard, PermissionsGuard)
+@Controller('sales-hold-reallocations')
+export class SalesHoldReallocationController {
+    constructor(private readonly service: SalesHoldReallocationService) {}
+
+    /** Danh sách phiếu — mặc định là các phiếu đang chờ bù. */
+    @Get()
+    @RequirePermissions(PERMISSIONS.sales.view)
+    list(@Query() query: ListHoldReallocationsQueryDto) {
+        return this.service.list(query)
+    }
+
+    /** Tổng hợp bán vượt theo kho × mặt hàng của một tháng (YYYY-MM). */
+    @Get('summary')
+    @RequirePermissions(PERMISSIONS.sales.view)
+    summary(@Query() query: HoldReallocationSummaryQueryDto) {
+        return this.service.summary(query.month)
+    }
+
+    /** Các đơn lô khách chưa rút có thể lấy hàng cho một dòng đơn chờ duyệt đang thiếu tồn. */
+    @Get('donors')
+    @RequirePermissions(PERMISSIONS.sales.oversell)
+    donors(@Query() query: HoldDonorQueryDto) {
+        return this.service.donorOptions(query.salesOrderLineId)
+    }
+
+    /** Cho phép bán vượt: chọn đơn lô và lượng lấy; hàng chuyển sang đơn này khi đơn duyệt xong. */
+    @Put('lines/:lineId/plans')
+    @RequirePermissions(PERMISSIONS.sales.oversell)
+    setPlans(@Param('lineId') lineId: string, @Body() dto: SetHoldReallocationPlansDto, @Req() req: Request) {
+        return this.service.setPlans(lineId, dto.plans, actorFrom(req), dto.note)
+    }
+
+    @Get(':id')
+    @RequirePermissions(PERMISSIONS.sales.view)
+    detail(@Param('id') id: string) {
+        return this.service.detail(id)
+    }
+
+    /** Bù tay: thử giữ lại ngay bằng tồn tự do hiện có cho đơn bị lấy. */
+    @Post(':id/backfill')
+    @RequirePermissions(
+        PERMISSIONS.sales.approveOrder,
+        PERMISSIONS.sales.approvePrice,
+        PERMISSIONS.sales.approveCredit,
+        PERMISSIONS.sales.approveException,
+        PERMISSIONS.sales.deliveryConfirm,
+    )
+    backfill(@Param('id') id: string, @Req() req: Request) {
+        return this.service.backfillNow(id, actorFrom(req))
+    }
+}

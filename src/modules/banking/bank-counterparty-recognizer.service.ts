@@ -264,7 +264,14 @@ export class BankCounterpartyRecognizer {
                 termPaymentRequests: {
                     where: {
                         supplierInvoiceId: { not: null },
-                        status: { in: [TermPaymentRequestStatus.BANK_VERIFIED, TermPaymentRequestStatus.PARTIALLY_PAID, TermPaymentRequestStatus.PAID] },
+                        status: {
+                            in: [
+                                TermPaymentRequestStatus.APPROVED,
+                                TermPaymentRequestStatus.BANK_VERIFIED,
+                                TermPaymentRequestStatus.PARTIALLY_PAID,
+                                TermPaymentRequestStatus.PAID,
+                            ],
+                        },
                     },
                     select: {
                         id: true,

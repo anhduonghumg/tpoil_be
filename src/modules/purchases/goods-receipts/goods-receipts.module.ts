@@ -6,6 +6,7 @@ import { GoodsReceiptPostingService } from 'src/modules/inventory/goods-receipt-
 import { InventoryCoreService } from 'src/modules/inventory/inventory-core.service'
 import { PermissionsGuard } from 'src/common/auth/permissions.guard'
 import { SalesOrdersModule } from 'src/modules/sales/sales-orders.module'
+import { SalesWarehouseScopeService } from 'src/modules/sales/sales-warehouse-scope.service'
 
 @Module({
     imports: [SalesOrdersModule],
@@ -14,6 +15,7 @@ import { SalesOrdersModule } from 'src/modules/sales/sales-orders.module'
         GoodsReceiptsService,
         InventoryCoreService,
         GoodsReceiptPostingService,
+        SalesWarehouseScopeService,
         PermissionsGuard,
     ],
     exports: [GoodsReceiptsService],

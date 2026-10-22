@@ -1,0 +1,270 @@
+:root {
+  --green: #10b981;
+  --green-dark: #059669;
+}
+
+.app-root {
+  height: 100vh;
+  min-height: 100vh;
+  height: 100dvh;
+  min-height: 100dvh;
+  overflow: hidden;
+}
+
+/* Keep the application shell fixed while the route content scrolls below the header. */
+.app-root > .ant-layout {
+  min-width: 0;
+  min-height: 0;
+}
+
+/* Make sider a column so the brand stays at top and menu can scroll */
+.app-sider {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+}
+
+/* Logo + thương hiệu */
+.app-brand {
+  /* display: flex; */
+  text-align: center;
+  align-items: center;
+  width: 100%;
+  gap: 10px;
+  height: 56px;
+  padding: 12px;
+  cursor: pointer;
+  margin-bottom: 20px;
+}
+.app-sider .app-brand {
+  flex: 0 0 auto;
+}
+
+.app-workspace {
+  padding: 0 12px 12px;
+  flex: 0 0 auto;
+}
+.app-workspace-label {
+  color: rgba(255, 255, 255, 0.58);
+  font-size: 11px;
+  line-height: 16px;
+  margin-bottom: 6px;
+  text-transform: uppercase;
+}
+.app-workspace-select {
+  width: 100%;
+}
+.app-workspace-select .ant-select-selector {
+  background: rgba(255, 255, 255, 0.08) !important;
+  border-color: rgba(255, 255, 255, 0.18) !important;
+  color: #fff !important;
+}
+.app-workspace-select .ant-select-selection-item {
+  color: #fff !important;
+  font-weight: 600;
+}
+.app-workspace-compact {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  margin: 0 auto;
+  border-radius: 8px;
+  background: rgba(16, 185, 129, 0.22);
+  color: #fff;
+  font-weight: 700;
+}
+
+/* Scroll container for the menu */
+.app-menu-scroll {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding-bottom: 12px;
+  /* Firefox: thanh mảnh, màu chìm vào nền tối thay vì thanh xám mặc định. */
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+  overscroll-behavior: contain;
+}
+
+/* Chrome/Edge: chỉ là một vệt mảnh, và chỉ rõ lên khi con trỏ đang ở trong menu. */
+.app-menu-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.app-menu-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.app-menu-scroll::-webkit-scrollbar-thumb {
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.app-menu-scroll:hover::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.3);
+}
+
+/* Ensure Ant Design internal sider child uses full height so flex works */
+.app-sider > .ant-layout-sider-children,
+.app-sider .ant-layout-sider-children {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+/* Drawer body: allow menu to scroll inside the drawer on mobile */
+.ant-drawer-body .app-menu-scroll {
+  max-height: calc(100vh - 56px);
+}
+.app-logo {
+  width: 104px;
+  height: 40px;
+  border-radius: 8px;
+  object-fit: contain;
+  background: none;
+}
+.app-brand-text {
+  color: #fff !important;
+  margin: 0 !important;
+}
+
+/* Header */
+.app-header {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 56px;
+  padding: 0 12px;
+  background: #fff;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+  position: sticky;
+  top: 0;
+  z-index: 100;
+}
+.app-header .trigger {
+  font-size: 18px;
+  margin-right: 12px;
+  cursor: pointer;
+  color: var(--green-dark);
+}
+.app-header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.app-header-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+/* Quà và chuông là một cụm nút: sát nhau, chỉ tách 12px với avatar. */
+.app-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 0;
+}
+
+.app-search {
+  width: 260px;
+}
+
+.icon-btn {
+  font-size: 18px;
+  padding: 6px;
+  cursor: pointer;
+  border-radius: 8px;
+}
+.icon-btn:hover {
+  background: rgba(0, 0, 0, 0.04);
+}
+
+/* User */
+.app-user {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.app-user-name {
+  font-weight: 500;
+}
+
+/* Content */
+.app-content {
+  flex: 1 1 0;
+  min-height: 0;
+  margin: 16px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+}
+.app-mobile-footer { display: none; }
+.app-card {
+  background: #fff;
+  border-radius: 12px;
+  padding: 16px;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.03);
+}
+
+/* Menu highlight */
+.ant-menu-dark .ant-menu-item-selected,
+.ant-menu-dark .ant-menu-submenu-selected > .ant-menu-submenu-title {
+  background: linear-gradient(135deg, var(--green), var(--green-dark)) !important;
+}
+
+/*
+ * Tiêu đề mục (I. TỔNG QUAN, II. KHAI BÁO...). Mặc định AntD để chữ rất mờ, đọc
+ * như phần bị vô hiệu hóa; ở đây nó là mốc điều hướng nên phải rõ hơn item thường,
+ * và có khoảng thở phía trên để tách hẳn nhóm trước.
+ */
+.app-menu-scroll .ant-menu-dark .ant-menu-item-group-title {
+  padding-top: 4px;
+  color: rgba(255, 255, 255, 0.55);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.app-menu-scroll
+  .ant-menu-dark
+  .ant-menu-item-group
+  + .ant-menu-item-group
+  > .ant-menu-item-group-title {
+  margin-top: 10px;
+}
+
+
+/* Long labels and pending counts share the available width without clipping. */
+.app-menu-scroll { min-height: 0; }
+.app-brand { border: 0; background: transparent; }
+.app-workspace-compact { border: 0; cursor: pointer; }
+.app-workspace-compact:disabled { cursor: default; }
+.app-header .trigger { display: grid; place-items: center; border: 0; background: transparent; width: 36px; height: 36px; flex: 0 0 auto; padding: 0; }
+.app-brand:focus-visible, .app-workspace-compact:focus-visible, .app-header .trigger:focus-visible { outline: 2px solid var(--green); outline-offset: -2px; }
+.app-header-left { min-width: 0; flex: 1; }
+.app-header-left .ant-breadcrumb { min-width: 0; }
+.app-header-right { flex-shrink: 0; }
+.app-menu-task-label { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.app-menu-task-text { flex: 1; min-width: 0; white-space: normal; overflow-wrap: anywhere; line-height: 20px; }
+.app-menu-task-count { flex: 0 0 auto; line-height: 1; }
+.app-menu-task-count .ant-badge-count { background: #b45309; box-shadow: none; }
+.app-menu-scroll .ant-menu:not(.ant-menu-inline-collapsed) .ant-menu-item,
+.app-menu-scroll .ant-menu:not(.ant-menu-inline-collapsed) .ant-menu-submenu-title { height: auto; min-height: 44px; padding-top: 8px; padding-bottom: 8px; line-height: 20px; }
+.app-menu-task-dot { line-height: 1; }
+@media (max-width: 991px) {
+  .app-header { height: calc(48px + env(safe-area-inset-top, 0px)); padding-top: env(safe-area-inset-top, 0px); line-height: 48px; }
+  .app-mobile-footer:not(:empty) { display: block; flex: 0 0 auto; padding: 8px 12px calc(8px + env(safe-area-inset-bottom, 0px)); background: #fff; border-top: 1px solid #e5e7eb; z-index: 100; }
+  .app-content { scroll-padding-bottom: 12px; }
+  .app-user-name { display: none; }
+  .app-header-left .ant-breadcrumb ol { flex-wrap: nowrap; }
+  .app-header-left .ant-breadcrumb li { min-width: 0; }
+  .app-header-left .ant-breadcrumb li:not(:last-child) { display: none; }
+  .app-header-left .ant-breadcrumb li:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .app-header-right { gap: 4px; }
+  .app-content { margin: 8px; }
+}

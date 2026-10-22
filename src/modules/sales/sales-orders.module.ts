@@ -1,4 +1,7 @@
 import { Module } from '@nestjs/common'
+import { BackgroundJobsModule } from '../background-jobs/background-jobs.module'
+import { SalesInvoiceBatchesService } from './sales-invoice-batches.service'
+import { SalesInvoiceBatchesController } from './sales-invoice-batches.controller'
 import { ContractsModule } from '../contracts/contracts.module'
 import { InventoryCoreService } from 'src/modules/inventory/inventory-core.service'
 import { AccountingInventoryService } from 'src/modules/inventory/accounting-inventory.service'
@@ -9,6 +12,8 @@ import { SalesOrdersService } from './sales-orders.service'
 import { SalesApprovalsController } from './sales-approvals.controller'
 import { SalesApprovalsService } from './sales-approvals.service'
 import { SalesDeliveriesController } from './sales-deliveries.controller'
+import { SalesReturnsController } from './sales-returns.controller'
+import { SalesReturnsService } from './sales-returns.service'
 import { SalesDeliveriesService } from './sales-deliveries.service'
 import { SalesReconciliationController } from './sales-reconciliation.controller'
 import { SalesReconciliationService } from './sales-reconciliation.service'
@@ -53,13 +58,17 @@ import { SalesDashboardService } from './sales-dashboard.service'
 import { SalesManagementReportController } from './sales-management-report.controller'
 import { SalesManagementReportService } from './sales-management-report.service'
 import { SalesReceivableOverdueNotificationService } from './sales-receivable-overdue-notification.service'
+import { SalesHoldReallocationController } from './sales-hold-reallocation.controller'
+import { SalesHoldReallocationService } from './sales-hold-reallocation.service'
 
 @Module({
-    imports: [ContractsModule],
+    imports: [ContractsModule, BackgroundJobsModule],
     controllers: [
+        SalesInvoiceBatchesController,
         SalesOrdersController,
         SalesApprovalsController,
         SalesDeliveriesController,
+        SalesReturnsController,
         SalesReconciliationController,
         SalesLotController,
         SalesWithdrawalsController,
@@ -75,8 +84,10 @@ import { SalesReceivableOverdueNotificationService } from './sales-receivable-ov
         SalesOrderAdjustmentsController,
         SalesDashboardController,
         SalesManagementReportController,
+        SalesHoldReallocationController,
     ],
     providers: [
+        SalesInvoiceBatchesService,
         InventoryCoreService,
         AccountingInventoryService,
         PurchaseTermCostLayerService,
@@ -89,6 +100,7 @@ import { SalesReceivableOverdueNotificationService } from './sales-receivable-ov
         SalesWorkflowEventsService,
         SalesReservationService,
         SalesDeliveriesService,
+        SalesReturnsService,
         SalesReconciliationService,
         SalesLotService,
         SalesWithdrawalsService,
@@ -110,8 +122,10 @@ import { SalesReceivableOverdueNotificationService } from './sales-receivable-ov
         SalesDashboardService,
         SalesManagementReportService,
         SalesReceivableOverdueNotificationService,
+        SalesHoldReallocationService,
     ],
     exports: [
+        SalesInvoiceBatchesService,
         SalesOrdersService,
         SalesOrderWorkflowService,
         SalesDeliveriesService,
@@ -122,6 +136,7 @@ import { SalesReceivableOverdueNotificationService } from './sales-receivable-ov
         SalesProfitabilityService,
         SalesAliasService,
         SalesQuickEntryService,
+        SalesHoldReallocationService,
     ],
 })
 export class SalesOrdersModule {}

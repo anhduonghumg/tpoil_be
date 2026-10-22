@@ -1,6 +1,7 @@
-import { BadRequestException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common'
+import { BadRequestException, Injectable, Logger, Optional, ServiceUnavailableException } from '@nestjs/common'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
-import { randomUUID } from 'crypto'
+import { createHash, randomUUID } from 'crypto'
+import { RedisSerialExecutor } from '../queue/redis-serial-executor'
 import { amountInWords } from './amount-in-words'
 
 export type MisaInvoiceLine = {
@@ -19,6 +20,7 @@ export type MisaInvoiceLine = {
 }
 
 export type MisaPublishRequest = {
+    expectedProviderFingerprint?: string
     /** Our internal invoice number — MISA's transaction key, stable across retries. */
     transactionId: string
     invoiceDate: string
@@ -32,6 +34,18 @@ export type MisaPublishRequest = {
     taxTotal: string
     grandTotal: string
     lines: MisaInvoiceLine[]
+    /** Chỉ có ở hóa đơn điều chỉnh: hóa đơn gốc bị điều chỉnh và chiều tăng/giảm. */
+    adjustment?: MisaAdjustmentReference
+}
+
+export type MisaAdjustmentReference = {
+    direction: 'INCREASE' | 'DECREASE'
+    originalInvoiceNo: string
+    originalTemplateNo: string
+    originalSerial: string
+    /** "YYYY-MM-DD" */
+    originalInvoiceDate: string
+    note: string
 }
 
 export type MisaPublishResult = {
@@ -155,15 +169,15 @@ export class MisaClientService {
     private readonly mockPublished = new Map<string, MisaStatusResult>()
     private lastPublishAt = 0
 
-    constructor(private readonly prisma: PrismaService) {}
+    constructor(private readonly prisma: PrismaService, @Optional() private readonly serial?: RedisSerialExecutor) {}
 
     /**
      * Cấu hình lấy từ bảng InvoiceProviderConfig; chưa có dòng nào thì lùi về biến môi
      * trường, để hệ thống đang chạy không đứt trước khi ai đó bấm lưu lần đầu.
      */
-    async config(): Promise<MisaConfig> {
+    async config(forceRefresh = false): Promise<MisaConfig> {
         const now = Date.now()
-        if (this.cachedConfig && now - this.cachedConfig.at < MisaClientService.CONFIG_TTL_MS) {
+        if (!forceRefresh && this.cachedConfig && now - this.cachedConfig.at < MisaClientService.CONFIG_TTL_MS) {
             return this.cachedConfig.value
         }
 
@@ -250,6 +264,7 @@ export class MisaClientService {
         if (this.token && this.token.expiresAt > Date.now() + 60_000) return this.token.value
 
         const response = await fetch(`${cfg.baseUrl}/auth/token`, {
+            signal: AbortSignal.timeout(60_000),
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -303,6 +318,7 @@ export class MisaClientService {
     private async call(cfg: MisaConfig, path: string, payload: unknown) {
         const token = await this.authenticate(cfg)
         const response = await fetch(`${cfg.baseUrl}${path}`, {
+            signal: AbortSignal.timeout(60_000),
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
@@ -329,15 +345,45 @@ export class MisaClientService {
         this.lastPublishAt = Date.now()
     }
 
+    /**
+     * Các trường nối hóa đơn điều chỉnh về hóa đơn gốc, theo InvoiceData trong tài liệu tích
+     * hợp (doc.meinvoice.vn/itg/Doc/Info/InvoiceData.html, mục 3.3):
+     *   ReferenceType   1 = thay thế, 2 = điều chỉnh
+     *   OrgInvoiceType  loại hóa đơn bị điều chỉnh: 1 = NĐ 123, 3 = NĐ 51
+     *   OrgInvTemplateNo / OrgInvSeries / OrgInvNo / OrgInvDate (yyyy-MM-dd)
+     *   InvoiceNote     lý do điều chỉnh
+     *
+     * Tài liệu không có cờ tăng/giảm theo dòng, nên điều chỉnh giảm gửi số tiền âm (xem
+     * buildInvoicePayload). Phần dấu âm và dòng chữ số tiền chưa thử trên sandbox, vì thế
+     * PRODUCTION vẫn bị chặn ở `publish` cho tới khi đặt MISA_ADJUSTMENT_VERIFIED=1.
+     */
+    private adjustmentReferenceFields(reference?: MisaAdjustmentReference) {
+        if (!reference) return {}
+        return {
+            ReferenceType: 2,
+            // Hệ thống chỉ phát hành hóa đơn điện tử theo NĐ 123.
+            OrgInvoiceType: 1,
+            OrgInvTemplateNo: reference.originalTemplateNo,
+            OrgInvSeries: reference.originalSerial,
+            OrgInvNo: reference.originalInvoiceNo,
+            OrgInvDate: reference.originalInvoiceDate,
+            InvoiceNote: reference.note,
+        }
+    }
+
     /** Dựng khối InvoiceData dùng chung cho cả lập nháp lẫn phát hành. */
     private buildInvoicePayload(cfg: MisaConfig, request: MisaPublishRequest) {
         // MISA wants each money field twice: OC = original currency, plain = base currency.
         // Only VND is in scope today (exchange rate 1), so the two are equal.
-        const numeric = (value: string) => Number(value)
+        // Hóa đơn điều chỉnh giảm: mọi số tiền đưa lên MISA mang dấu âm. Trong hệ thống vẫn
+        // lưu số dương kèm chiều (DB bắt grandTotal > 0).
+        const sign = request.adjustment?.direction === 'DECREASE' ? -1 : 1
+        const numeric = (value: string) => sign * Number(value)
         // Tiền hàng sau chiết khấu, gộp từ chính các dòng — không lấy subtotal trừ đi
         // discountTotal, để đầu hóa đơn luôn khớp đúng tổng các dòng bên dưới.
         const netTotal = request.lines.reduce((sum, line) => sum + numeric(line.netAmount), 0)
         const invoice = {
+            ...this.adjustmentReferenceFields(request.adjustment),
             RefID: request.transactionId,
             InvTemplateNo: cfg.templateNo,
             InvSeries: cfg.serial,
@@ -366,10 +412,11 @@ export class MisaClientService {
             TotalAmountOC: numeric(request.grandTotal),
             // MISA in nguyên văn dòng chữ này lên hóa đơn, nên mình phải tự dựng.
             TotalAmountInWords: amountInWords(request.grandTotal),
-            // Per-rate summary block; MISA rejects the invoice without it.
-            TaxRateInfo: this.taxRateSummary(request.lines),
+            // Per-rate summary block (TaxRateInfo, bên dưới); MISA rejects the invoice without it.
+            TaxRateInfo: this.taxRateSummary(request.lines, sign),
             OriginalInvoiceDetail: request.lines.map((line) => {
-                const qty = numeric(line.qty)
+                // Số lượng giữ dương; dấu của điều chỉnh giảm nằm ở tiền và đơn giá.
+                const qty = Number(line.qty)
                 const net = numeric(line.netAmount)
                 const tax = numeric(line.taxAmount)
                 /*
@@ -410,8 +457,17 @@ export class MisaClientService {
     }
 
 
+    private fingerprint(cfg: MisaConfig) {
+        return createHash('sha256').update(JSON.stringify([cfg.environment, cfg.baseUrl, cfg.taxCode, cfg.username, cfg.templateNo, cfg.serial, cfg.signType, cfg.mock])).digest('hex')
+    }
+
+    async providerFingerprint() { return this.fingerprint(await this.config(true)) }
+
     async publish(request: MisaPublishRequest): Promise<MisaPublishResult> {
-        const cfg = await this.config()
+        const cfg = await this.config(!!request.expectedProviderFingerprint)
+        if (request.expectedProviderFingerprint && this.fingerprint(cfg) !== request.expectedProviderFingerprint) {
+            return { ok: false, errorCode: 'MISA_PROVIDER_CHANGED', errorMessage: 'Môi trường/tài khoản/ký hiệu MISA đã đổi sau khi tạo đợt. Chưa gửi hóa đơn này.', transactionId: request.transactionId }
+        }
         if (cfg.mock) {
             const result: MisaStatusResult = {
                 published: true,
@@ -431,7 +487,21 @@ export class MisaClientService {
             }
         }
 
-        await this.respectPublishSpacing(cfg)
+        if (
+            request.adjustment &&
+            cfg.environment === 'PRODUCTION' &&
+            process.env.MISA_ADJUSTMENT_VERIFIED !== '1'
+        ) {
+            // Không đoán mò trên hóa đơn thật: hình dạng payload điều chỉnh phải được thử
+            // trên môi trường TEST trước (xem adjustmentReferenceFields).
+            return {
+                ok: false,
+                errorCode: 'MISA_ADJUSTMENT_NOT_VERIFIED',
+                errorMessage:
+                    'Phát hành hóa đơn điều chỉnh qua MISA chưa được kiểm chứng. Thử trên môi trường TEST rồi đặt MISA_ADJUSTMENT_VERIFIED=1, hoặc lập hóa đơn điều chỉnh trực tiếp trên meInvoice.',
+                transactionId: request.transactionId,
+            }
+        }
 
         /*
          * MỘT lệnh duy nhất, `PublishInvoiceData` để null — đây là hình dạng đã kiểm chứng
@@ -445,12 +515,20 @@ export class MisaClientService {
          * Từng thử tách thành hai lệnh (lập rồi phát hành riêng): lệnh phát hành luôn bị từ
          * chối `InvoiceTemplateNotExist` với mọi SignType và mọi cách truyền mẫu số/ký hiệu.
          */
-        const response = await this.call(cfg, '/invoice', {
-            SignType: cfg.signType,
-            InvoiceData: [this.buildInvoicePayload(cfg, request)],
-            PublishInvoiceData: null,
-        })
-        return this.readInvoiceResult(cfg, response, request.transactionId, 'publish')
+        const send = async () => {
+            const response = await this.call(cfg, '/invoice', {
+                SignType: cfg.signType,
+                InvoiceData: [this.buildInvoicePayload(cfg, request)],
+                PublishInvoiceData: null,
+            })
+            return this.readInvoiceResult(cfg, response, request.transactionId, 'publish')
+        }
+        if (this.serial) {
+            const key = createHash('sha256').update(`${cfg.baseUrl}|${cfg.taxCode}|${cfg.templateNo}|${cfg.serial}`).digest('hex')
+            return this.serial.run(`misa:${key}`, cfg.publishMinGapMs, send)
+        }
+        await this.respectPublishSpacing(cfg)
+        return send()
     }
 
     /**
@@ -540,13 +618,13 @@ export class MisaClientService {
     }
 
     /** One row per VAT rate, summing the lines that carry it. */
-    private taxRateSummary(lines: MisaInvoiceLine[]) {
+    private taxRateSummary(lines: MisaInvoiceLine[], sign = 1) {
         const byRate = new Map<string, { net: number; tax: number }>()
         for (const line of lines) {
             const key = line.taxRateName ?? vatRateName(line.taxRate)
             const current = byRate.get(key) ?? { net: 0, tax: 0 }
-            current.net += Number(line.netAmount)
-            current.tax += Number(line.taxAmount)
+            current.net += sign * Number(line.netAmount)
+            current.tax += sign * Number(line.taxAmount)
             byRate.set(key, current)
         }
         return [...byRate.entries()].map(([rateName, sums]) => ({
@@ -594,6 +672,26 @@ export class MisaClientService {
      * `data` (không phải chuỗi JSON lồng như các endpoint khác). MISA trả URL kể cả với
      * RefID chưa phát hành, nên bên gọi phải tự kiểm tra trạng thái trước.
      */
+    /** Official read-only rendering API; never creates, signs or publishes an invoice.
+     * https://doc.meinvoice.vn/itg/Doc/ViewInvoiceUnPublish.html
+     * The returned PDF URL expires after 30 seconds, so request it on each click.
+     */
+    async previewUrl(request: MisaPublishRequest): Promise<{ url: string; expiresInSeconds: number }> {
+        const cfg = await this.config(true)
+        if (cfg.mock) throw new BadRequestException({ code: 'MISA_PREVIEW_UNAVAILABLE', message: 'Đang dùng chế độ giả lập. Cần kết nối MISA thật để xem trước theo mẫu MISA.' })
+        const { ok, raw } = await this.call(cfg, '/invoice/unpublishview', this.buildInvoicePayload(cfg, request))
+        const body = raw as { success?: boolean; data?: unknown; errorCode?: string } | null
+        if (!ok || body?.success !== true || typeof body.data !== 'string') {
+            throw new BadRequestException({ code: 'MISA_PREVIEW_FAILED', message: 'MISA chưa tạo được bản xem trước. Kiểm tra mẫu hóa đơn hoặc thử lại.', errorCode: body?.errorCode })
+        }
+        let url: URL
+        try { url = new URL(body.data) } catch { throw new BadRequestException('MISA trả đường dẫn xem trước không hợp lệ.') }
+        if (url.protocol !== 'https:' || !(url.hostname === 'meinvoice.vn' || url.hostname.endsWith('.meinvoice.vn'))) {
+            throw new BadRequestException('MISA trả đường dẫn xem trước không hợp lệ.')
+        }
+        return { url: url.href, expiresInSeconds: 30 }
+    }
+
     async viewUrl(transactionId: string): Promise<string | null> {
         const cfg = await this.config()
         if (cfg.mock) {

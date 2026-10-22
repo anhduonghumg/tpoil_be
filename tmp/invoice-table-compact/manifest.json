@@ -1,0 +1,14 @@
+[
+  {
+    "file": "src/features/sales/page/SalesInvoicesPage.tsx",
+    "hash": "c6f666443f9b75c8cf3c707f7fe0b4cac60d9a41b952d6e80afe28094a33786d"
+  },
+  {
+    "file": "src/features/sales/ui/InvoiceBatchProgress.tsx",
+    "hash": "b2d058dfe19cfd0a5e255c384bcb47d867d6310c3f4ac55e7b3afc8506f9a308"
+  },
+  {
+    "file": "src/features/sales/sales-invoices.css",
+    "hash": "efd549e43e2d291b391ca95fde794847f716537d4ab616a245769305d830bef1"
+  }
+]

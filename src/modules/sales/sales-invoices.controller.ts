@@ -8,12 +8,14 @@ import { SalesInvoicesService } from './sales-invoices.service'
 import { ScopedActor } from './sales-warehouse-scope.service'
 import {
     CancelSalesInvoiceDto,
+    CreateAdjustmentInvoiceDto,
     InvoiceSourceDto,
     IssueSalesInvoiceDto,
     ListSalesInvoicesQueryDto,
     ListUnissuedSalesInvoicesQueryDto,
     ActivateInvoiceEnvironmentDto,
     UpdateInvoiceProviderConfigDto,
+    ReviewInvoiceChangeDto,
 } from './dto/sales-invoice.dto'
 
 function actorFrom(req: Request): ScopedActor {
@@ -49,6 +51,18 @@ export class SalesInvoicesController {
         return this.service.preview(dto)
     }
 
+    @Post('misa-preview')
+    @RequirePermissions(PERMISSIONS.sales.invoiceView, PERMISSIONS.sales.invoiceIssue)
+    misaPreview(@Body() dto: InvoiceSourceDto) {
+        return this.service.misaPreview(dto)
+    }
+
+    @Post(':id/misa-preview')
+    @RequirePermissions(PERMISSIONS.sales.invoiceView, PERMISSIONS.sales.invoiceIssue)
+    draftMisaPreview(@Param('id') id: string) {
+        return this.service.draftMisaPreview(id)
+    }
+
     /** Cấu hình MISA đang chạy. Phải khai TRƯỚC ':id', không thì bị nuốt thành một id. */
     @Get('settings')
     @RequirePermissions(PERMISSIONS.sales.invoiceView, PERMISSIONS.sales.invoiceIssue)
@@ -77,6 +91,18 @@ export class SalesInvoicesController {
         return this.service.documentUrl(id)
     }
 
+    @Get(':id/accounting-change')
+    @RequirePermissions(PERMISSIONS.sales.invoiceView, PERMISSIONS.sales.invoiceIssue, PERMISSIONS.sales.view, PERMISSIONS.sales.approveOrder, PERMISSIONS.sales.deliveryConfirm, PERMISSIONS.operations.warehouseManage)
+    accountingChange(@Param('id') id: string, @Req() req: Request) {
+        return this.service.accountingChange(id, actorFrom(req))
+    }
+
+    @Post(':id/accounting-change/review')
+    @RequirePermissions(PERMISSIONS.sales.view, PERMISSIONS.sales.approveOrder)
+    reviewAccountingChange(@Param('id') id: string, @Body() dto: ReviewInvoiceChangeDto, @Req() req: Request) {
+        return this.service.reviewAccountingChange(id, dto, actorFrom(req))
+    }
+
     @Get(':id')
     @RequirePermissions(PERMISSIONS.sales.invoiceView, PERMISSIONS.sales.invoiceIssue)
     detail(@Param('id') id: string) {
@@ -88,6 +114,13 @@ export class SalesInvoicesController {
     @RequirePermissions(PERMISSIONS.sales.invoiceIssue)
     createDraft(@Body() dto: InvoiceSourceDto, @Req() req: Request) {
         return this.service.createDraft(dto, actorFrom(req))
+    }
+
+    /** Hóa đơn điều chỉnh nháp (tăng và/hoặc giảm) cho một phiếu điều chỉnh đơn bán đã duyệt. */
+    @Post('adjustments')
+    @RequirePermissions(PERMISSIONS.sales.invoiceIssue)
+    createAdjustmentDrafts(@Body() dto: CreateAdjustmentInvoiceDto, @Req() req: Request) {
+        return this.service.createAdjustmentDrafts(dto.salesOrderAdjustmentId, actorFrom(req))
     }
 
     @Post(':id/issue')

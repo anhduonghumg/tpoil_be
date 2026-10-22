@@ -1,19 +1,53 @@
 import { Type } from 'class-transformer'
 import {
     IsBoolean,
+    IsDateString,
     IsEnum,
     IsInt,
     IsNotEmpty,
+    IsNumber,
     IsOptional,
     IsString,
     IsUUID,
     Max,
     MaxLength,
     Min,
+    IsArray,
+    ArrayMaxSize,
+    ValidateNested,
+    Matches,
+    IsDefined,
 } from 'class-validator'
 import { InvoiceEnvironment, SalesInvoiceStatus } from '@prisma/client'
 
 /** Exactly one source: a SINGLE order as a whole, or one LOT draw. */
+export class InvoiceLineEditDto {
+    @IsOptional()
+    @IsInt()
+    @Min(1)
+    @Max(200)
+    sourceLineNo?: number
+
+    @IsUUID()
+    salesOrderLineId!: string
+
+    @IsOptional()
+    @IsUUID()
+    salesDeliveryLineId?: string | null
+
+    @IsString()
+    @Matches(/^\d{1,16}(?:\.\d{1,6})?$/)
+    qty!: string
+
+    @IsString()
+    @Matches(/^-?\d{1,16}(?:\.\d{1,8})?$/)
+    discountUnitPrice!: string
+
+    @IsOptional()
+    @IsBoolean()
+    omitted?: boolean
+}
+
 export class InvoiceSourceDto {
     @IsOptional()
     @IsUUID()
@@ -22,9 +56,108 @@ export class InvoiceSourceDto {
     @IsOptional()
     @IsUUID()
     withdrawalRequestId?: string
+
+    @IsOptional()
+    @IsString()
+    @Matches(/^[a-f0-9]{64}$/)
+    expectedFingerprint?: string
+
+    @IsOptional()
+    @IsUUID()
+    requestId?: string
+
+    @IsOptional()
+    @IsString()
+    @MaxLength(1000)
+    changeReason?: string
+
+    @IsOptional()
+    @IsArray()
+    @ArrayMaxSize(200)
+    @ValidateNested({ each: true })
+    @Type(() => InvoiceLineEditDto)
+    lineEdits?: InvoiceLineEditDto[]
 }
 
-export class ListSalesInvoicesQueryDto {
+export class ReviewInvoiceChangeDto {
+    @IsUUID()
+    changeId!: string
+
+    @IsOptional()
+    @IsUUID()
+    previousDecisionId?: string | null
+
+    @IsEnum({ CONFIRMED: 'CONFIRMED', REJECTED: 'REJECTED' })
+    decision!: 'CONFIRMED' | 'REJECTED'
+
+    @IsOptional()
+    @IsString()
+    @MaxLength(1000)
+    reason?: string
+}
+
+export class InvoiceBatchItemDto {
+    @IsDefined()
+    @ValidateNested()
+    @Type(() => InvoiceSourceDto)
+    source!: InvoiceSourceDto
+
+    @IsOptional()
+    @IsBoolean()
+    overrideMissingPurchaseInvoice?: boolean
+}
+
+export class CreateInvoiceBatchDto {
+    @IsUUID()
+    requestId!: string
+
+    @IsArray()
+    @ArrayMaxSize(1000)
+    @ValidateNested({ each: true })
+    @Type(() => InvoiceBatchItemDto)
+    items!: InvoiceBatchItemDto[]
+}
+
+export class CreateAdjustmentInvoiceDto {
+    @IsUUID()
+    salesOrderAdjustmentId!: string
+}
+
+export class InvoiceColumnFiltersDto {
+    @IsOptional()
+    @IsString()
+    @MaxLength(200)
+    orderNo?: string
+
+    @IsOptional()
+    @IsString()
+    @MaxLength(200)
+    productKeyword?: string
+
+    @IsOptional()
+    @IsDateString()
+    orderDateFrom?: string
+
+    @IsOptional()
+    @IsDateString()
+    orderDateTo?: string
+
+    @IsOptional()
+    @Type(() => Number)
+    @IsNumber()
+    minTotal?: number
+
+    @IsOptional()
+    @Type(() => Number)
+    @IsNumber()
+    maxTotal?: number
+}
+
+export class ListSalesInvoicesQueryDto extends InvoiceColumnFiltersDto {
+    @IsOptional()
+    @IsString()
+    @MaxLength(200)
+    invoiceNo?: string
     @IsOptional()
     @IsEnum(SalesInvoiceStatus)
     status?: SalesInvoiceStatus
@@ -60,7 +193,7 @@ export class ListSalesInvoicesQueryDto {
 }
 
 /** Sources that have reached the invoicing stage but do not yet have a live original invoice. */
-export class ListUnissuedSalesInvoicesQueryDto {
+export class ListUnissuedSalesInvoicesQueryDto extends InvoiceColumnFiltersDto {
     @IsOptional()
     @IsUUID()
     customerPartyId?: string
@@ -89,6 +222,11 @@ export class CancelSalesInvoiceDto {
 }
 
 export class IssueSalesInvoiceDto {
+    @IsOptional()
+    @IsString()
+    @Matches(/^[a-f0-9]{64}$/)
+    expectedProviderFingerprint?: string
+
     /** Kế toán xác nhận phát hành đầu ra khi hóa đơn đầu vào đối ứng chưa được ghi sổ. */
     @IsOptional()
     @IsBoolean()

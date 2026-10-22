@@ -28,7 +28,9 @@ export class GeneralPaymentRequestsController {
         const roles = (actor?.roles ?? []).map((role: any) => typeof role === 'string' ? role : `${role.code ?? ''} ${role.name ?? ''}`).join(' ')
         return /bank|ngân hàng|ngan hang|system-admin|admin|quản trị|quan tri/i.test(roles)
             || permissions.includes('system.rbac.admin')
-            || permissions.some((code: string) => code.startsWith('banking.'))
+            // Quyền chỉ xem (banking.view) không được kiểm tra hồ sơ hay ghi nhận chi.
+            || permissions.includes('banking.update')
+            || permissions.includes('banking.create')
     }
 
     @Get()
@@ -74,6 +76,19 @@ export class GeneralPaymentRequestsController {
     recordPayment(@Param('id') id: string, @Body() dto: RecordGeneralPaymentDto, @Req() req: Request) {
         if (!this.canManageBankPayment((req as any).session?.auth)) throw new ForbiddenException('BANK_PAYMENT_PROCESSING_FORBIDDEN')
         return this.service.recordPayment(id, dto, (req as any).user?.id)
+    }
+
+    @Post(':id/cancel')
+    cancel(@Param('id') id: string, @Body() dto: ReverseGeneralPaymentReconciliationDto, @Req() req: Request) {
+        const actor = (req as any).session?.auth
+        if (!this.canManageBankPayment(actor) && !this.canApprove(actor)) throw new ForbiddenException('BANK_PAYMENT_PROCESSING_FORBIDDEN')
+        return this.service.cancel(id, dto.reason, (req as any).user?.id)
+    }
+
+    @Post(':id/payments/:paymentId/remove')
+    removePayment(@Param('id') id: string, @Param('paymentId') paymentId: string, @Body() dto: ReverseGeneralPaymentReconciliationDto, @Req() req: Request) {
+        if (!this.canManageBankPayment((req as any).session?.auth)) throw new ForbiddenException('BANK_PAYMENT_PROCESSING_FORBIDDEN')
+        return this.service.removePayment(id, paymentId, dto.reason, (req as any).user?.id)
     }
 
     @Get('reconciliation-queue')

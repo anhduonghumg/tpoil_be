@@ -14,11 +14,13 @@ type TemplateDefinition = {
 export type NotificationKind = 'ACTION' | 'ALERT' | 'UPDATE'
 
 function notificationTab(eventType: string): string {
+    if (eventType.startsWith('operations.')) return 'OPERATIONS'
     if (eventType.startsWith('purchase.payment.')) return 'FINANCE'
     if (eventType.startsWith('purchase.')) return 'PURCHASES'
     if (
         eventType.startsWith('sales.transport.') ||
-        eventType.startsWith('sales.delivery.')
+        eventType.startsWith('sales.delivery.') ||
+        eventType.startsWith('sales.return.')
     ) {
         return 'OPERATIONS'
     }
@@ -66,12 +68,28 @@ const TEMPLATES: Record<string, TemplateDefinition> = {
         body: 'Đơn {{orderNo}} đã có hóa đơn và cần lập đề nghị thanh toán.',
         action: 'VIEW_PURCHASE_PAYMENT',
     },
+    'purchase.payment.plan_requested': {
+        moduleCode: 'purchases',
+        category: 'PURCHASE_PAYMENT',
+        severity: 'WARNING',
+        title: 'Đề nghị {{requestNo}} cần lập kế hoạch thanh toán',
+        body: 'Mua hàng đã gửi đề nghị thanh toán của đơn {{orderNo}}. Ngân hàng lập kế hoạch thanh toán để trình duyệt.',
+        action: 'PLAN_PURCHASE_PAYMENT',
+    },
+    'purchase.payment.cancelled': {
+        moduleCode: 'purchases',
+        category: 'PURCHASE_PAYMENT',
+        severity: 'WARNING',
+        title: 'Đề nghị {{requestNo}} đã bị hủy',
+        body: 'Đề nghị thanh toán của đơn {{orderNo}} đã bị hủy: {{cancelReason}}',
+        action: 'VIEW_PURCHASE_PAYMENT',
+    },
     'purchase.payment.approval_requested': {
         moduleCode: 'purchases',
         category: 'PURCHASE_PAYMENT_APPROVAL',
         severity: 'WARNING',
         title: 'Đề nghị thanh toán {{requestNo}} chờ duyệt',
-        body: 'Đề nghị thanh toán của đơn {{orderNo}} đang chờ giám đốc duyệt.',
+        body: 'Đề nghị và kế hoạch thanh toán của đơn {{orderNo}} đang chờ giám đốc duyệt.',
         action: 'REVIEW_PURCHASE_PAYMENT',
     },
     'purchase.payment.approved': {
@@ -79,7 +97,7 @@ const TEMPLATES: Record<string, TemplateDefinition> = {
         category: 'PURCHASE_PAYMENT',
         severity: 'SUCCESS',
         title: 'Đề nghị {{requestNo}} đã được duyệt',
-        body: 'Đề nghị thanh toán của đơn {{orderNo}} đã được duyệt và chuyển ngân hàng.',
+        body: 'Đề nghị và kế hoạch thanh toán của đơn {{orderNo}} đã được duyệt, ngân hàng chi theo từng đợt.',
         action: 'PROCESS_PURCHASE_PAYMENT',
     },
     'purchase.payment.rejected': {
@@ -87,7 +105,7 @@ const TEMPLATES: Record<string, TemplateDefinition> = {
         category: 'PURCHASE_PAYMENT',
         severity: 'ERROR',
         title: 'Đề nghị {{requestNo}} bị từ chối',
-        body: 'Đề nghị thanh toán của đơn {{orderNo}} cần được kiểm tra lại.',
+        body: 'Đề nghị thanh toán của đơn {{orderNo}} bị từ chối: {{rejectReason}}',
         action: 'EDIT_PURCHASE_PAYMENT',
     },
     'purchase.payment.resubmitted': {
@@ -210,6 +228,14 @@ const TEMPLATES: Record<string, TemplateDefinition> = {
         body: 'Đơn bán cho khách {{customerName}} đã bị hủy. {{reasonSummary}}',
         action: 'VIEW_SALES_ORDER',
     },
+    'operations.charter.term_costs_estimated': {
+        moduleCode: 'operations',
+        category: 'SHIP_CHARTER',
+        severity: 'WARNING',
+        title: 'Đơn TERM {{orderNo}}: mua hàng đã dự tính bảo hiểm, giám định',
+        body: 'Bảo hiểm {{insuranceText}}, giám định {{inspectionText}}. Cần đăng ký bảo hiểm/giám định trên lệnh thuê tàu {{charterOrderNo}}.',
+        action: 'VIEW_SHIP_CHARTER_ORDER',
+    },
     'sales.transport.requested': {
         moduleCode: 'operations',
         category: 'SALES_TRANSPORT',
@@ -232,6 +258,22 @@ const TEMPLATES: Record<string, TemplateDefinition> = {
         severity: 'WARNING',
         title: 'Đơn bán {{orderNo}} chưa giữ đủ hàng',
         body: 'Khách {{customerName}}. {{shortageSummary}}',
+        action: 'VIEW_SALES_ORDER',
+    },
+    'sales.order.hold_reallocated': {
+        moduleCode: 'sales',
+        category: 'SALES_ORDER',
+        severity: 'WARNING',
+        title: 'Đơn bán {{orderNo}} đang chờ bù {{qty}}',
+        body: 'Khách {{customerName}}. Hàng đang giữ đã được phân bổ lại cho đơn {{recipientOrderNo}} theo phiếu {{reallocationNo}}. Đơn được ưu tiên bù khi có hàng về.',
+        action: 'VIEW_SALES_ORDER',
+    },
+    'sales.order.hold_backfilled': {
+        moduleCode: 'sales',
+        category: 'SALES_ORDER',
+        severity: 'SUCCESS',
+        title: 'Đơn bán {{orderNo}} đã được bù {{qty}}',
+        body: 'Khách {{customerName}}. {{backfillSummary}}',
         action: 'VIEW_SALES_ORDER',
     },
     'sales.delivery.ready': {
@@ -281,6 +323,18 @@ const TEMPLATES: Record<string, TemplateDefinition> = {
         title: 'Yêu cầu rút {{requestNo}} đã bị hủy',
         body: '{{reasonSummary}}',
         action: 'VIEW_SALES_WITHDRAWAL',
+    },
+    'sales.invoice.accounting_changed': {
+        moduleCode: 'sales', category: 'SALES_INVOICE', severity: 'WARNING',
+        title: 'Kế toán thay đổi nội dung hóa đơn {{invoiceNo}}',
+        body: '{{reasonSummary}}. Sale/quản lý xác nhận lại; hóa đơn được phép phát hành ngay.',
+        action: 'VIEW_SALES_INVOICE_CHANGE',
+    },
+    'sales.invoice.accounting_reviewed': {
+        moduleCode: 'sales', category: 'SALES_INVOICE', severity: 'INFO',
+        title: '{{decisionLabel}} thay đổi hóa đơn {{invoiceNo}}',
+        body: '{{reasonSummary}}. Xác nhận này không thay đổi trạng thái phát hành hóa đơn.',
+        action: 'VIEW_SALES_INVOICE_CHANGE',
     },
     'sales.invoice.issued': {
         moduleCode: 'sales',
@@ -361,6 +415,30 @@ const TEMPLATES: Record<string, TemplateDefinition> = {
         title: 'Kho {{warehouseName}} đã xuất theo lệnh {{deliveryNo}}',
         body: 'Đơn {{orderNo}} — khách {{customerName}} đã xuất kho, chuyển bước đối soát.',
         action: 'VIEW_SALES_DELIVERY',
+    },
+    'sales.return.requested': {
+        moduleCode: 'sales',
+        category: 'SALES_RETURN',
+        severity: 'WARNING',
+        title: 'Phiếu nhập trả {{returnNo}} chờ kho {{warehouseName}} nhận hàng',
+        body: 'Đơn {{orderNo}} — khách {{customerName}} trả lại {{qtySummary}} theo phiếu điều chỉnh {{adjustmentNo}}.',
+        action: 'CONFIRM_SALES_RETURN',
+    },
+    'sales.return.posted': {
+        moduleCode: 'sales',
+        category: 'SALES_RETURN',
+        severity: 'SUCCESS',
+        title: 'Kho {{warehouseName}} đã nhận hàng trả theo phiếu {{returnNo}}',
+        body: 'Đơn {{orderNo}} — khách {{customerName}}: thực nhận {{qtySummary}}.',
+        action: 'VIEW_SALES_RETURN',
+    },
+    'sales.return.cancelled': {
+        moduleCode: 'sales',
+        category: 'SALES_RETURN',
+        severity: 'INFO',
+        title: 'Phiếu nhập trả {{returnNo}} đã hủy',
+        body: 'Đơn {{orderNo}}: {{reasonSummary}}',
+        action: 'VIEW_SALES_RETURN',
     },
     'sales.delivery.returned': {
         moduleCode: 'sales',

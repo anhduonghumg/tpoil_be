@@ -216,9 +216,19 @@ export class SalesIssuePostingService {
                 new Prisma.Decimal(0),
             )
             if (actualQty.greaterThan(held)) {
+                // Hàng giữ của dòng này có thể đã được phân bổ lại cho đơn khác và đang chờ bù.
+                const awaiting = await tx.salesHoldReallocation.findMany({
+                    where: {
+                        donorSalesOrderLineId: deliveryLine.salesOrderLineId,
+                        status: { in: ['PENDING_BACKFILL', 'PARTIALLY_BACKFILLED'] },
+                    },
+                    select: { reallocationNo: true },
+                })
                 throw new ConflictException({
-                    code: 'SALES_ISSUE_EXCEEDS_RESERVED_QTY',
-                    message: `Dòng ${deliveryLine.lineNo}: thực xuất ${actualQty} vượt lượng đã giữ ${held}.`,
+                    code: awaiting.length ? 'SALES_ISSUE_AWAITING_BACKFILL' : 'SALES_ISSUE_EXCEEDS_RESERVED_QTY',
+                    message: awaiting.length
+                        ? `Dòng ${deliveryLine.lineNo}: đang chờ bù hàng theo phiếu ${awaiting.map((row) => row.reallocationNo).join(', ')} — hiện chỉ giữ ${held}, chưa xuất được ${actualQty}. Lệnh xuất mở lại khi hàng bù về.`
+                        : `Dòng ${deliveryLine.lineNo}: thực xuất ${actualQty} vượt lượng đã giữ ${held}.`,
                     reservedQty: held.toString(),
                     issuedQty: actualQty.toString(),
                 })
@@ -335,6 +345,172 @@ export class SalesIssuePostingService {
     }
 
     /**
+     * Hàng bán bị trả lại (phiếu nhập trả đã được kho xác nhận). Hàng nhập lại ĐÚNG các lô đã
+     * xuất ở lệnh gốc — lô xuất sau nhận lại trước — không vượt lượng lô đó đã xuất trừ phần
+     * đã nhận trả trước đó; giá vốn trả về đúng đơn giá lúc xuất.
+     *
+     * Không đụng hàng giữ: hàng trả về kho là tồn khả dụng bình thường.
+     */
+    async postReturn(
+        tx: Prisma.TransactionClient,
+        args: {
+            salesReturnId: string
+            lines: Array<{
+                salesReturnLineId: string
+                actualQty: Prisma.Decimal | number | string
+                v15Qty?: Prisma.Decimal | number | string | null
+            }>
+            effectiveAt: Date
+            actorId?: string | null
+        },
+    ) {
+        const salesReturn = await tx.salesReturn.findUniqueOrThrow({
+            where: { id: args.salesReturnId },
+            include: {
+                lines: {
+                    include: {
+                        deliveryLine: {
+                            include: {
+                                orderLine: { select: { productId: true } },
+                                lotAllocations: { orderBy: { createdAt: 'desc' } },
+                            },
+                        },
+                    },
+                },
+            },
+        })
+        await this.lock(tx, [
+            `sales-return:${salesReturn.id}`,
+            ...salesReturn.lines.map((line) => `sales-delivery-line-return:${line.salesDeliveryLineId}`),
+        ])
+
+        const inputByLine = new Map(args.lines.map((line) => [line.salesReturnLineId, line]))
+        const postingLines: Array<{
+            warehouseId: string
+            productId: string
+            ownerPartyId: string
+            inventoryLotId: string
+            actualQtyDelta: Prisma.Decimal
+            v15QtyDelta: Prisma.Decimal | null
+        }> = []
+        const costRows: Array<{
+            salesReturnLineId: string
+            salesDeliveryLineId: string
+            inventoryLotId: string
+            ownerPartyId: string
+            actualQty: Prisma.Decimal
+        }> = []
+
+        for (const line of salesReturn.lines) {
+            const input = inputByLine.get(line.id)
+            if (!input) {
+                throw new BadRequestException({
+                    code: 'SALES_RETURN_LINE_MISSING',
+                    message: `Thiếu số thực nhận cho dòng ${line.lineNo}.`,
+                })
+            }
+            const actualQty = this.decimal(input.actualQty)
+            if (actualQty.lessThan(0)) {
+                throw new BadRequestException({
+                    code: 'SALES_RETURN_QTY_INVALID',
+                    message: `Dòng ${line.lineNo}: số thực nhận không được âm.`,
+                })
+            }
+            if (actualQty.isZero()) continue
+
+            // Mỗi lô chỉ nhận lại tối đa phần nó đã xuất ở dòng này, trừ phần đã nhận trả trước.
+            const alreadyReturned = await tx.salesReturnLotAllocation.groupBy({
+                by: ['inventoryLotId'],
+                where: {
+                    returnLine: {
+                        salesDeliveryLineId: line.salesDeliveryLineId,
+                        salesReturn: { status: 'POSTED' },
+                    },
+                },
+                _sum: { actualQty: true },
+            })
+            const returnedByLot = new Map(
+                alreadyReturned.map((row) => [row.inventoryLotId, this.decimal(row._sum.actualQty)]),
+            )
+            const capacity = line.deliveryLine.lotAllocations.map((allocation) => ({
+                allocation,
+                free: Prisma.Decimal.max(
+                    this.decimal(allocation.actualQty).minus(returnedByLot.get(allocation.inventoryLotId) ?? 0),
+                    0,
+                ),
+            }))
+            const returnable = capacity.reduce((sum, row) => sum.plus(row.free), new Prisma.Decimal(0))
+            if (actualQty.greaterThan(returnable)) {
+                throw new BadRequestException({
+                    code: 'SALES_RETURN_EXCEEDS_ISSUED',
+                    message: `Dòng ${line.lineNo}: nhận trả ${actualQty} vượt lượng còn có thể trả của lệnh xuất gốc (${returnable}).`,
+                })
+            }
+
+            const v15Total = input.v15Qty == null ? null : this.decimal(input.v15Qty)
+            let remaining = actualQty
+            let remainingV15 = v15Total
+            const picked = capacity.filter((row) => row.free.greaterThan(0))
+            for (const [index, row] of picked.entries()) {
+                if (!remaining.greaterThan(0)) break
+                const qty = Prisma.Decimal.min(remaining, row.free)
+                const isLast = qty.equals(remaining) || index === picked.length - 1
+                const v15 =
+                    v15Total == null
+                        ? null
+                        : isLast
+                          ? remainingV15
+                          : v15Total.mul(qty).div(actualQty).toDecimalPlaces(6)
+                await tx.salesReturnLotAllocation.create({
+                    data: {
+                        salesReturnLineId: line.id,
+                        inventoryLotId: row.allocation.inventoryLotId,
+                        ownerPartyId: row.allocation.ownerPartyId,
+                        actualQty: qty,
+                        v15Qty: v15,
+                    },
+                })
+                postingLines.push({
+                    warehouseId: salesReturn.warehouseId,
+                    productId: line.deliveryLine.orderLine.productId,
+                    ownerPartyId: row.allocation.ownerPartyId,
+                    inventoryLotId: row.allocation.inventoryLotId,
+                    actualQtyDelta: qty,
+                    v15QtyDelta: v15,
+                })
+                costRows.push({
+                    salesReturnLineId: line.id,
+                    salesDeliveryLineId: line.salesDeliveryLineId,
+                    inventoryLotId: row.allocation.inventoryLotId,
+                    ownerPartyId: row.allocation.ownerPartyId,
+                    actualQty: qty,
+                })
+                remaining = remaining.minus(qty)
+                if (remainingV15 != null && v15 != null) remainingV15 = remainingV15.minus(v15)
+            }
+        }
+
+        if (!postingLines.length) {
+            throw new BadRequestException({
+                code: 'SALES_RETURN_EMPTY',
+                message: 'Phiếu nhập trả phải có ít nhất một dòng nhận hàng lớn hơn 0 — không nhận gì thì hủy phiếu.',
+            })
+        }
+
+        const posting = await this.inventory.post(tx, {
+            postingNo: `SR-${salesReturn.returnNo}`,
+            kind: InventoryPostingKind.SALES_RETURN,
+            idempotencyKey: `sales-return:${salesReturn.id}:post`,
+            effectiveAt: args.effectiveAt,
+            postedById: args.actorId,
+            source: { salesReturnId: salesReturn.id },
+            lines: postingLines,
+        })
+        await this.costLayers.returnConsumeInTx(tx, costRows, args.effectiveAt)
+        return { posting }
+    }
+
+    /**
      * Correction (spec v1.2 §9): undo stock and cost, keeping every ledger append-only.
      * The reservation is NOT restored — a revision takes a fresh hold instead (P0-5).
      */
@@ -402,61 +578,34 @@ export class SalesIssuePostingService {
         })
 
         const lotIds = balances.map((row) => row.inventoryLotId)
-        const [reserved, ownHeld, pending, blocked] = lotIds.length
-            ? await Promise.all([
-                  tx.inventoryReservationLine.groupBy({
-                      by: ['inventoryLotId'],
-                      where: { inventoryLotId: { in: lotIds }, activeActualQty: { gt: 0 } },
-                      _sum: { activeActualQty: true },
-                  }),
-                  tx.inventoryReservationLine.groupBy({
+        // Mọi con số dưới đây chỉ tính tại đúng kho xuất và chủ hàng này: lượng giữ của cùng
+        // lô ở kho khác không liên quan tới hàng kho này xuất được.
+        const [restrictions, ownHeld] = await Promise.all([
+            this.inventory.lotRestrictions(tx, lotIds),
+            lotIds.length
+                ? tx.inventoryReservationLine.groupBy({
                       by: ['inventoryLotId'],
                       where: {
                           inventoryLotId: { in: lotIds },
+                          warehouseId: args.warehouseId,
+                          ownerPartyId: args.ownerPartyId,
                           salesOrderLineId: args.salesOrderLineId,
                           activeActualQty: { gt: 0 },
                       },
                       _sum: { activeActualQty: true },
-                  }),
-                  tx.inventoryPendingRelease.groupBy({
-                      by: ['inventoryLotId'],
-                      where: {
-                          inventoryLotId: { in: lotIds },
-                          status: { in: ['ACTIVE', 'PARTIALLY_RELEASED'] },
-                          activeActualQty: { gt: 0 },
-                      },
-                      _sum: { activeActualQty: true },
-                  }),
-                  tx.inventoryBlock.groupBy({
-                      by: ['inventoryLotId'],
-                      where: {
-                          inventoryLotId: { in: lotIds },
-                          status: { in: ['ACTIVE', 'PARTIALLY_RELEASED'] },
-                          activeActualQty: { gt: 0 },
-                      },
-                      _sum: { activeActualQty: true },
-                  }),
-              ])
-            : [[], [], [], []]
-        const sumMap = (rows: Array<{ inventoryLotId: string | null; _sum: { activeActualQty: Prisma.Decimal | null } }>) => {
-            const result = new Map<string, Prisma.Decimal>()
-            for (const row of rows) {
-                if (row.inventoryLotId) result.set(row.inventoryLotId, this.decimal(row._sum.activeActualQty))
-            }
-            return result
+                  })
+                : [],
+        ])
+        const ownHeldByLot = new Map<string, Prisma.Decimal>()
+        for (const row of ownHeld) {
+            if (row.inventoryLotId) ownHeldByLot.set(row.inventoryLotId, this.decimal(row._sum.activeActualQty))
         }
-        const reservedByLot = sumMap(reserved)
-        const ownHeldByLot = sumMap(ownHeld)
-        const pendingByLot = sumMap(pending)
-        const blockedByLot = sumMap(blocked)
         const availableForOrder = new Map(
             balances.map((balance) => [
                 balance.inventoryLotId,
                 Prisma.Decimal.max(
                     this.decimal(balance.actualQty)
-                        .minus(reservedByLot.get(balance.inventoryLotId) ?? 0)
-                        .minus(pendingByLot.get(balance.inventoryLotId) ?? 0)
-                        .minus(blockedByLot.get(balance.inventoryLotId) ?? 0)
+                        .minus(restrictions(balance).unavailable)
                         .plus(ownHeldByLot.get(balance.inventoryLotId) ?? 0),
                     0,
                 ),

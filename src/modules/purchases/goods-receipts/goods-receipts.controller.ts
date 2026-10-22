@@ -13,6 +13,16 @@ import { PermissionsGuard } from 'src/common/auth/permissions.guard'
 import { RequirePermissions } from 'src/common/auth/permissions.decorator'
 import { PERMISSIONS } from 'src/common/auth/permissions.constant'
 import { MODULE_CODES } from 'src/common/constants/modules'
+import type { ScopedActor } from 'src/modules/sales/sales-warehouse-scope.service'
+
+function actorFrom(req: Request): ScopedActor {
+    const auth = (req.session as any)?.auth
+    return {
+        userId: auth?.userId ?? (req as any).user?.id ?? null,
+        permissions: auth?.permissions ?? [],
+        scopes: auth?.scopes ?? [],
+    }
+}
 
 @UseGuards(LoggedInGuard, PermissionsGuard)
 // @UseInterceptors(AuditInterceptor)
@@ -44,12 +54,12 @@ export class GoodsReceiptsController {
     @Post(':id/confirm')
     @RequirePermissions(PERMISSIONS.operations.warehouseManage)
     confirm(@Param('id') id: string, @Req() req: Request) {
-        return this.service.confirm(id, (req as any).user?.id)
+        return this.service.confirm(id, (req as any).user?.id, actorFrom(req))
     }
 
     @Post(':id/void')
     @RequirePermissions(PERMISSIONS.operations.warehouseManage)
     voidRequest(@Param('id') id: string, @Req() req: Request) {
-        return this.service.voidRequest(id, (req as any).user?.id)
+        return this.service.voidRequest(id, (req as any).user?.id, actorFrom(req))
     }
 }

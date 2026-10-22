@@ -408,6 +408,7 @@ export class SalesProfitabilityService {
                     totalCost = totalCost.plus(cost)
                     rows.push({
                         deliveryNo: delivery.deliveryNo,
+                        salesOrderLineId: line.orderLine.id,
                         lineNo: line.orderLine.lineNo,
                         product: line.orderLine.product,
                         inventoryLotId: allocation.inventoryLotId,
@@ -444,6 +445,8 @@ export class SalesProfitabilityService {
             }
         }
 
+        await this.tagHoldReallocations(order.id, rows)
+
         const totalProfit = totalRevenue.minus(totalCost)
         return {
             salesOrder: {
@@ -469,6 +472,94 @@ export class SalesProfitabilityService {
             /** Có phần giá vốn còn là ước tính vì khách chưa rút hết lô. */
             hasEstimatedCost,
             sources: rows,
+        }
+    }
+
+    /**
+     * Đánh dấu các dòng xuất liên quan tới phân bổ lại hàng giữ:
+     *   - BACKFILL: lô được giữ lại để BÙ cho đơn này sau khi hàng giữ ban đầu bị lấy cho đơn
+     *     khác. Kèm chênh lệch giá vốn = (giá vốn lô đã bị lấy − giá vốn thực của lô bù) × lượng;
+     *     âm là bù đắt hơn. Giá vốn sổ sách không đổi — đây chỉ là số liệu quản trị.
+     *   - REALLOCATED_IN: lô đơn này lấy từ hàng đang giữ của đơn khác.
+     */
+    private async tagHoldReallocations(salesOrderId: string, rows: Array<Record<string, unknown>>) {
+        const reallocations = await this.prisma.salesHoldReallocation.findMany({
+            where: {
+                status: { notIn: ['PLANNED', 'CANCELLED'] },
+                OR: [{ donorSalesOrderId: salesOrderId }, { recipientSalesOrderId: salesOrderId }],
+            },
+            include: { lines: true, backfills: true },
+            orderBy: [{ executedAt: 'asc' }, { createdAt: 'asc' }],
+        })
+        if (!reallocations.length) return
+
+        type Bucket = { reallocationNo: string; remaining: Prisma.Decimal; takenUnitCost: Prisma.Decimal }
+        const backfillBuckets = new Map<string, Bucket[]>()
+        const takenBuckets = new Map<string, Bucket[]>()
+        const push = (map: Map<string, Bucket[]>, key: string, bucket: Bucket) =>
+            map.set(key, [...(map.get(key) ?? []), bucket])
+        for (const reallocation of reallocations) {
+            const takenQty = reallocation.lines.reduce((sum, line) => sum.plus(line.actualQty), new Prisma.Decimal(0))
+            const takenValue = reallocation.lines.reduce(
+                (sum, line) => sum.plus(line.unitCost.mul(line.actualQty)),
+                new Prisma.Decimal(0),
+            )
+            const takenUnitCost = takenQty.greaterThan(0) ? takenValue.div(takenQty) : new Prisma.Decimal(0)
+            if (reallocation.donorSalesOrderId === salesOrderId) {
+                for (const backfill of reallocation.backfills) {
+                    push(backfillBuckets, `${reallocation.donorSalesOrderLineId}:${backfill.inventoryLotId}`, {
+                        reallocationNo: reallocation.reallocationNo,
+                        remaining: new Prisma.Decimal(backfill.actualQty),
+                        takenUnitCost,
+                    })
+                }
+            }
+            if (reallocation.recipientSalesOrderId === salesOrderId) {
+                for (const line of reallocation.lines) {
+                    push(takenBuckets, `${reallocation.recipientSalesOrderLineId}:${line.inventoryLotId}`, {
+                        reallocationNo: reallocation.reallocationNo,
+                        remaining: new Prisma.Decimal(line.actualQty),
+                        takenUnitCost,
+                    })
+                }
+            }
+        }
+
+        for (const row of rows) {
+            if (!row.inventoryLotId || !row.salesOrderLineId) continue
+            const key = `${row.salesOrderLineId as string}:${row.inventoryLotId as string}`
+            const rowQty = this.decimal(row.qty as string)
+            if (!rowQty.greaterThan(0)) continue
+            const actualUnitCost = this.decimal(row.cost as string).div(rowQty)
+            for (const [type, buckets] of [
+                ['BACKFILL', backfillBuckets.get(key)],
+                ['REALLOCATED_IN', takenBuckets.get(key)],
+            ] as const) {
+                if (!buckets?.length) continue
+                let remaining = rowQty
+                let matchedQty = new Prisma.Decimal(0)
+                let costVariance = new Prisma.Decimal(0)
+                const reallocationNos = new Set<string>()
+                for (const bucket of buckets) {
+                    if (!remaining.greaterThan(0)) break
+                    const takeQty = Prisma.Decimal.min(remaining, bucket.remaining)
+                    if (!takeQty.greaterThan(0)) continue
+                    bucket.remaining = bucket.remaining.minus(takeQty)
+                    remaining = remaining.minus(takeQty)
+                    matchedQty = matchedQty.plus(takeQty)
+                    costVariance = costVariance.plus(bucket.takenUnitCost.minus(actualUnitCost).mul(takeQty))
+                    reallocationNos.add(bucket.reallocationNo)
+                }
+                if (!matchedQty.greaterThan(0)) continue
+                row.holdSource = {
+                    type,
+                    reallocationNos: [...reallocationNos],
+                    qty: matchedQty.toString(),
+                    // Chỉ lô bù mới có chênh lệch; lô lấy từ đơn khác mang đúng giá vốn của chính nó.
+                    costVariance: type === 'BACKFILL' ? costVariance.toDecimalPlaces(0).toString() : null,
+                }
+                break
+            }
         }
     }
 

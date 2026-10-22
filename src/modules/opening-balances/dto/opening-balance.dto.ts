@@ -205,6 +205,20 @@ export class OpeningDebtLineDto {
     note?: string
 }
 
+export class OpeningBankLineDto {
+    @IsUUID()
+    bankAccountId!: string
+
+    /** Số dư đầu ngày chốt; âm khi tài khoản thấu chi. */
+    @Type(() => Number)
+    @IsNumber()
+    amount!: number
+
+    @IsOptional()
+    @IsString()
+    note?: string
+}
+
 export class ReplaceOpeningBalanceLinesDto {
     @IsArray()
     @ValidateNested({ each: true })

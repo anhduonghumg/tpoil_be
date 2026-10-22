@@ -2,6 +2,7 @@ import { BadRequestException, Body, Controller, Param, Post, UploadedFile, UseIn
 import { FileInterceptor } from '@nestjs/platform-express'
 import { memoryStorage } from 'multer'
 import { CalculateTermPricingDto } from './dto/calculate-term-pricing.dto'
+import { TermBossSheetDto } from './dto/boss-sheet.dto'
 import { PurchaseTermPricingService } from './purchase-term-pricing.service'
 
 @Controller('purchase-terms')
@@ -39,7 +40,7 @@ export class PurchaseTermPricingController {
     }
 
     @Post(':orderId/pricing/boss-sheet')
-    createBossSheetPricing(@Param('orderId') orderId: string, @Body() dto: CalculateTermPricingDto) {
+    createBossSheetPricing(@Param('orderId') orderId: string, @Body() dto: TermBossSheetDto) {
         return this.service.createBossSheet(orderId, dto)
     }
 }

@@ -20,6 +20,8 @@ export type PriceDocRow = {
     productId: string
     /** Tên in trên bảng, ví dụ "Xăng E10 RON95 - Mức 3". */
     productName: string
+    /** Tên in trên ảnh thông báo gửi khách, ví dụ "Xăng E10 RON95 - Mức 3". */
+    noticeName: string
     /** Đơn vị tính, ví dụ "Đồng/lít". */
     uom: string
     cells: PriceDocCell[]

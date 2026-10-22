@@ -46,6 +46,38 @@ export class CreateTermGoodsReceiptDto {
 
     @IsOptional()
     @IsNumber()
+    @Min(0)
+    @Type(() => Number)
+    billQtyV15?: number
+
+    @IsOptional()
+    @IsNumber()
+    @Min(0)
+    @Type(() => Number)
+    tankQtyV15?: number
+
+    @IsOptional()
+    @IsNumber()
+    @Min(0)
+    @Type(() => Number)
+    billToTankLossQtyV15?: number
+
+    @IsOptional()
+    @IsDateString()
+    billDate?: string
+
+    @IsOptional()
+    @IsDateString()
+    tankDate?: string
+
+    @IsOptional()
+    @IsNumber()
+    @Min(0)
+    @Type(() => Number)
+    factoryBarrelQty?: number
+
+    @IsOptional()
+    @IsNumber()
     @Type(() => Number)
     tempC?: number
 

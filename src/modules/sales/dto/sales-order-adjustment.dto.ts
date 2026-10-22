@@ -6,6 +6,7 @@ import {
     IsOptional,
     IsString,
     IsUUID,
+    MaxLength,
     Min,
     ValidateNested,
 } from 'class-validator'
@@ -39,6 +40,17 @@ export class CreateSalesOrderAdjustmentDto {
     @ValidateNested({ each: true })
     @Type(() => CreateSalesOrderAdjustmentLineDto)
     lines!: CreateSalesOrderAdjustmentLineDto[]
+
+    /** Xe / lái xe cho lần xuất bổ sung (khi tăng lượng sau xuất); trống = theo lệnh xuất gốc. */
+    @IsOptional()
+    @IsString()
+    @MaxLength(30)
+    supplementaryVehiclePlate?: string
+
+    @IsOptional()
+    @IsString()
+    @MaxLength(200)
+    supplementaryDriverName?: string
 }
 
 export class DecideSalesOrderAdjustmentDto {

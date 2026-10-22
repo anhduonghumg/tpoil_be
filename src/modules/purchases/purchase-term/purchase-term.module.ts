@@ -22,11 +22,12 @@ import { PrismaModule } from 'src/infra/prisma/prisma.module'
 import { VcbFxRatesModule } from 'src/modules/vcb-fx-rates/vcb-fx-rates.module'
 import { EnvironmentTaxesModule } from 'src/modules/environment-taxes/environment-taxes.module'
 import { UploadModule } from 'src/modules/uploads/uploads.module'
+import { CommercialPaymentsModule } from 'src/modules/purchases/commercial-payments/commercial-payments.module'
 import { GoodsReceiptPostingService } from 'src/modules/inventory/goods-receipt-posting.service'
 import { InventoryCoreService } from 'src/modules/inventory/inventory-core.service'
 
 @Module({
-    imports: [PrismaModule, VcbFxRatesModule, EnvironmentTaxesModule, UploadModule],
+    imports: [PrismaModule, VcbFxRatesModule, EnvironmentTaxesModule, UploadModule, CommercialPaymentsModule],
     controllers: [
         PurchaseTermOrdersController,
         PurchaseTermOrderDocumentsController,

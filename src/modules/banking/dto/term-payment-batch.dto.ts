@@ -29,9 +29,17 @@ export class QueryTermPaymentBatchesDto {
 }
 
 export class CreateTermPaymentBatchDto {
+    /** Đề nghị lập trước khi có kế hoạch thanh toán: cả đề nghị là một dòng bảng kê. */
+    @IsOptional()
     @IsArray()
     @IsUUID(undefined, { each: true })
-    paymentRequestIds!: string[]
+    paymentRequestIds?: string[]
+
+    /** Các đợt của kế hoạch thanh toán đã duyệt: mỗi đợt là một dòng bảng kê. */
+    @IsOptional()
+    @IsArray()
+    @IsUUID(undefined, { each: true })
+    planLineIds?: string[]
 
     @IsOptional()
     @IsUUID()

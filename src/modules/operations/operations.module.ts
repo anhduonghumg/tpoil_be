@@ -9,14 +9,18 @@ import { WarehouseOperationsService } from './warehouse-operations.service'
 import { CustomersModule } from 'src/modules/customers/customers.module'
 import { GoodsReceiptPostingService } from 'src/modules/inventory/goods-receipt-posting.service'
 import { InventoryCoreService } from 'src/modules/inventory/inventory-core.service'
+import { SalesOrdersModule } from 'src/modules/sales/sales-orders.module'
+import { SalesWarehouseScopeService } from 'src/modules/sales/sales-warehouse-scope.service'
 
 @Module({
-    imports: [CustomersModule],
+    // SalesOrdersModule: phiếu chuyển kho gắn đơn bán phải dời lệnh xuất đang chờ sang kho đến.
+    imports: [CustomersModule, SalesOrdersModule],
     controllers: [OperationsController],
     providers: [
         PermissionsGuard,
         InventoryCoreService,
         GoodsReceiptPostingService,
+        SalesWarehouseScopeService,
         ShipCharterService,
         WarehouseOperationsService,
         RoadOperationsService,

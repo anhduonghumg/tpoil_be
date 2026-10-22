@@ -3,6 +3,7 @@ import {
     ConflictException,
     HttpException,
     Injectable,
+    Logger,
     NotFoundException,
 } from '@nestjs/common'
 import {
@@ -12,6 +13,7 @@ import {
     SalesInvoiceStatus,
     SalesOrderKind,
     SalesOrderStatus,
+    SalesReturnStatus,
 } from '@prisma/client'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { NotificationOutboxService } from 'src/modules/notifications/notification-outbox.service'
@@ -25,6 +27,8 @@ import { SalesReconciliationService } from './sales-reconciliation.service'
 import { SalesLotService } from './sales-lot.service'
 import { SalesWithdrawalsService } from './sales-withdrawals.service'
 import { SalesWarehouseScopeService, ScopedActor } from './sales-warehouse-scope.service'
+import { SalesInvoicesService } from './sales-invoices.service'
+import { syncAdjustmentWarehouseState } from './sales-adjustment-progress'
 import {
     ConfirmSalesDeliveryDto,
     ListSalesDeliveriesQueryDto,
@@ -71,6 +75,8 @@ const deliveryDetailInclude = Prisma.validator<Prisma.SalesDeliveryInclude>()({
  */
 @Injectable()
 export class SalesDeliveriesService {
+    private readonly logger = new Logger(SalesDeliveriesService.name)
+
     constructor(
         private readonly prisma: PrismaService,
         private readonly events: SalesWorkflowEventsService,
@@ -82,6 +88,7 @@ export class SalesDeliveriesService {
         private readonly lots: SalesLotService,
         private readonly withdrawals: SalesWithdrawalsService,
         private readonly notificationOutbox: NotificationOutboxService,
+        private readonly invoices: SalesInvoicesService,
     ) {}
 
     private async nextDeliveryNo(tx: Prisma.TransactionClient, date: Date) {
@@ -146,21 +153,25 @@ export class SalesDeliveriesService {
             }
         }
 
-        // Group by issue warehouse: each warehouse gets its own job, its own truck and
-        // eventually its own inventory posting.
-        const byWarehouse = new Map<string, typeof order.lines>()
+        // Group by issue warehouse + truck: each gets its own job and eventually its own
+        // inventory posting. An order merged from the customer's "Đơn 1, 2, 3…" carries
+        // several trucks at the same warehouse — one job per truck, never one plate for all.
+        const byWarehouseAndTruck = new Map<string, typeof order.lines>()
         for (const line of order.lines) {
             if (!line.issueWarehouse) continue
             if (!heldByLine.get(line.id)?.actual.greaterThan(0)) continue
-            const group = byWarehouse.get(line.issueWarehouse.id) ?? []
+            const truck = (line.vehiclePlate ?? '').replace(/[^0-9A-Z]/gi, '').toUpperCase()
+            const key = `${line.issueWarehouse.id}|${truck}|${(line.driverName ?? '').trim().toLowerCase()}`
+            const group = byWarehouseAndTruck.get(key) ?? []
             group.push(line)
-            byWarehouse.set(line.issueWarehouse.id, group)
+            byWarehouseAndTruck.set(key, group)
         }
-        if (!byWarehouse.size) return []
+        if (!byWarehouseAndTruck.size) return []
 
         const created: Array<{ id: string; deliveryNo: string; warehouseId: string; warehouseName: string }> = []
-        for (const [warehouseId, lines] of byWarehouse) {
+        for (const lines of byWarehouseAndTruck.values()) {
             const warehouse = lines[0].issueWarehouse!
+            const warehouseId = warehouse.id
             const deliveryNo = await this.nextDeliveryNo(tx, order.orderDate)
             const delivery = await tx.salesDelivery.create({
                 data: {
@@ -214,6 +225,351 @@ export class SalesDeliveriesService {
             })
         }
         return created
+    }
+
+    /**
+     * Đơn đổi số lượng trước khi xuất (phiếu điều chỉnh đã duyệt): lệnh xuất đang chờ kho phải
+     * mang lượng mới, không thì kho vẫn cân theo số cũ. Lượng kế hoạch = lượng đang giữ của
+     * dòng đơn, cùng cách createForOrder dựng lệnh. Lệnh đổi thì đẩy version (kho đang mở
+     * màn xác nhận theo bản cũ sẽ bị báo xung đột) và báo lại cho kho.
+     *
+     * `createIfMissing`: đơn lấy 1 lần trước đó thiếu hàng nên chưa có lệnh, nay đủ hàng thì
+     * tạo lệnh như lúc duyệt.
+     */
+    async syncOpenDeliveriesWithOrder(
+        tx: Prisma.TransactionClient,
+        orderId: string,
+        actor: ScopedActor,
+        options: { createIfMissing: boolean },
+    ) {
+        const openDeliveries = await tx.salesDelivery.findMany({
+            where: {
+                salesOrderId: orderId,
+                withdrawalRequestId: null,
+                status: { in: [SalesDeliveryStatus.DRAFT, SalesDeliveryStatus.READY, SalesDeliveryStatus.RETURNED] },
+            },
+            include: {
+                lines: true,
+                warehouse: { select: { name: true } },
+                salesOrder: { select: { orderNo: true, customer: { select: { name: true } } } },
+            },
+        })
+        if (!openDeliveries.length) {
+            if (!options.createIfMissing) return { revised: 0, created: 0 }
+            const created = await this.createForOrder(tx, orderId, actor)
+            return { revised: 0, created: created.length }
+        }
+
+        const held = await tx.inventoryReservationLine.findMany({
+            where: {
+                activeActualQty: { gt: 0 },
+                reservation: {
+                    salesOrderId: orderId,
+                    withdrawalRequestId: null,
+                    status: {
+                        in: [ReservationStatus.DRAFT, ReservationStatus.ACTIVE, ReservationStatus.PARTIALLY_RELEASED],
+                    },
+                },
+            },
+            select: { salesOrderLineId: true, activeActualQty: true, activeV15Qty: true },
+        })
+        const heldByLine = new Map<string, { actual: Prisma.Decimal; v15: Prisma.Decimal | null }>()
+        for (const line of held) {
+            if (!line.salesOrderLineId) continue
+            const current = heldByLine.get(line.salesOrderLineId)
+            heldByLine.set(line.salesOrderLineId, {
+                actual: (current?.actual ?? new Prisma.Decimal(0)).plus(line.activeActualQty),
+                v15:
+                    line.activeV15Qty == null && current?.v15 == null
+                        ? null
+                        : (current?.v15 ?? new Prisma.Decimal(0)).plus(line.activeV15Qty ?? 0),
+            })
+        }
+
+        let revised = 0
+        for (const delivery of openDeliveries) {
+            const changes = delivery.lines
+                .map((line) => ({ line, next: heldByLine.get(line.salesOrderLineId) }))
+                .filter(({ line, next }) => next && !new Prisma.Decimal(line.plannedActualQty).equals(next.actual))
+            if (!changes.length) continue
+
+            // Chiếm lệnh trước khi sửa: kho vừa xác nhận xuất (đổi trạng thái/version) thì dừng,
+            // không sửa lượng trên một lệnh đã ghi nhận.
+            const claimed = await tx.salesDelivery.updateMany({
+                where: { id: delivery.id, status: delivery.status, version: delivery.version },
+                data: { version: { increment: 1 } },
+            })
+            if (!claimed.count) {
+                throw new ConflictException({
+                    code: 'SALES_DELIVERY_CHANGED_DURING_ADJUSTMENT',
+                    message: `Lệnh xuất ${delivery.deliveryNo} vừa được kho xử lý — tải lại đơn rồi duyệt lại điều chỉnh.`,
+                })
+            }
+            for (const { line, next } of changes) {
+                await tx.salesDeliveryLine.update({
+                    where: { id: line.id },
+                    data: { plannedActualQty: next!.actual, plannedV15Qty: next!.v15 },
+                })
+            }
+            const nextVersion = delivery.version + 1
+            await this.events.record(tx, {
+                entityType: 'SALES_DELIVERY',
+                entityId: delivery.id,
+                eventType: 'REVISE_QTY',
+                fromStatus: delivery.status,
+                toStatus: delivery.status,
+                actorId: actor.userId,
+                version: nextVersion,
+                reason: 'Cập nhật lượng theo phiếu điều chỉnh đơn bán đã duyệt',
+                metadata: {
+                    lines: changes.map(({ line, next }) => ({
+                        salesDeliveryLineId: line.id,
+                        from: line.plannedActualQty.toString(),
+                        to: next!.actual.toString(),
+                    })),
+                },
+            })
+            if (delivery.status === SalesDeliveryStatus.READY) {
+                await this.emitReady(tx, {
+                    deliveryId: delivery.id,
+                    deliveryNo: delivery.deliveryNo,
+                    version: nextVersion,
+                    warehouseId: delivery.warehouseId,
+                    warehouseName: delivery.warehouse.name,
+                    orderNo: delivery.salesOrder.orderNo,
+                    customerName: delivery.salesOrder.customer.name,
+                    vehiclePlate: delivery.vehiclePlate ?? '',
+                    excludeUserIds: actor.userId ? [actor.userId] : [],
+                })
+            }
+            revised += 1
+        }
+        return { revised, created: 0 }
+    }
+
+    /**
+     * Đơn đổi kho nhận bằng phiếu chuyển kho: hàng đã tới kho mới và được giữ lại ở đó, nên
+     * lệnh xuất đang chờ phải đi theo hàng. Lệnh chỉ gồm các dòng được chuyển thì đổi kho;
+     * lệnh còn dòng ở lại kho cũ thì tách các dòng được chuyển sang một lệnh mới ở kho đến
+     * (mỗi kho một lệnh, một xe, một bút toán kho).
+     */
+    async moveOpenDeliveriesToWarehouse(
+        tx: Prisma.TransactionClient,
+        args: {
+            salesOrderId: string
+            fromWarehouseId: string
+            toWarehouseId: string
+            salesOrderLineIds: string[]
+            reason: string
+            actorId?: string | null
+        },
+    ) {
+        const movedLineIds = new Set(args.salesOrderLineIds)
+        const openDeliveries = await tx.salesDelivery.findMany({
+            where: {
+                salesOrderId: args.salesOrderId,
+                warehouseId: args.fromWarehouseId,
+                status: { in: [SalesDeliveryStatus.DRAFT, SalesDeliveryStatus.READY, SalesDeliveryStatus.RETURNED] },
+                lines: { some: { salesOrderLineId: { in: args.salesOrderLineIds } } },
+            },
+            include: {
+                lines: { orderBy: { lineNo: 'asc' } },
+                salesOrder: {
+                    select: { orderNo: true, orderDate: true, customer: { select: { name: true } } },
+                },
+            },
+        })
+        if (!openDeliveries.length) return { moved: 0, split: 0 }
+        const toWarehouse = await tx.warehouse.findUniqueOrThrow({
+            where: { id: args.toWarehouseId },
+            select: { name: true },
+        })
+
+        let moved = 0
+        let split = 0
+        for (const delivery of openDeliveries) {
+            const movedLines = delivery.lines.filter((line) => movedLineIds.has(line.salesOrderLineId))
+            const wholeDelivery = movedLines.length === delivery.lines.length
+
+            // Chiếm lệnh trước khi sửa: kho vừa xác nhận xuất (đổi trạng thái/version) thì dừng,
+            // không dời một lệnh đã ghi nhận.
+            const claimed = await tx.salesDelivery.updateMany({
+                where: { id: delivery.id, status: delivery.status, version: delivery.version },
+                data: {
+                    version: { increment: 1 },
+                    ...(wholeDelivery ? { warehouseId: args.toWarehouseId } : {}),
+                },
+            })
+            if (!claimed.count) {
+                throw new ConflictException({
+                    code: 'SALES_DELIVERY_CHANGED_DURING_TRANSFER',
+                    message: `Lệnh xuất ${delivery.deliveryNo} vừa được kho xử lý — tải lại rồi nhận hàng chuyển kho lại.`,
+                })
+            }
+
+            let target: { id: string; deliveryNo: string; version: number; status: SalesDeliveryStatus } = {
+                id: delivery.id,
+                deliveryNo: delivery.deliveryNo,
+                version: delivery.version + 1,
+                status: delivery.status,
+            }
+            if (wholeDelivery) {
+                moved += 1
+            } else {
+                const created = await tx.salesDelivery.create({
+                    data: {
+                        deliveryNo: await this.nextDeliveryNo(tx, delivery.salesOrder.orderDate),
+                        salesOrderId: args.salesOrderId,
+                        withdrawalRequestId: delivery.withdrawalRequestId,
+                        salesOrderAdjustmentId: delivery.salesOrderAdjustmentId,
+                        warehouseId: args.toWarehouseId,
+                        status: SalesDeliveryStatus.READY,
+                        plannedAt: delivery.plannedAt,
+                        vehiclePlate: delivery.vehiclePlate,
+                        driverName: delivery.driverName,
+                        vehicleId: delivery.vehicleId,
+                        driverId: delivery.driverId,
+                        createdById: args.actorId ?? null,
+                        note: `Tách từ lệnh xuất ${delivery.deliveryNo}: ${args.reason}`,
+                    },
+                    select: { id: true, deliveryNo: true },
+                })
+                for (const [index, line] of movedLines.entries()) {
+                    await tx.salesDeliveryLine.update({
+                        where: { id: line.id },
+                        data: { salesDeliveryId: created.id, lineNo: index + 1 },
+                    })
+                }
+                await this.events.record(tx, {
+                    entityType: 'SALES_DELIVERY',
+                    entityId: delivery.id,
+                    eventType: 'SPLIT_FOR_TRANSFER',
+                    fromStatus: delivery.status,
+                    toStatus: delivery.status,
+                    actorId: args.actorId ?? null,
+                    version: delivery.version + 1,
+                    reason: args.reason,
+                    metadata: {
+                        movedToDeliveryId: created.id,
+                        salesDeliveryLineIds: movedLines.map((line) => line.id),
+                    },
+                })
+                target = {
+                    id: created.id,
+                    deliveryNo: created.deliveryNo,
+                    version: 1,
+                    status: SalesDeliveryStatus.READY,
+                }
+                split += 1
+            }
+
+            await this.events.record(tx, {
+                entityType: 'SALES_DELIVERY',
+                entityId: target.id,
+                eventType: 'MOVE_WAREHOUSE',
+                fromStatus: delivery.status,
+                toStatus: target.status,
+                actorId: args.actorId ?? null,
+                version: target.version,
+                reason: args.reason,
+                metadata: {
+                    fromWarehouseId: args.fromWarehouseId,
+                    toWarehouseId: args.toWarehouseId,
+                    ...(wholeDelivery ? {} : { splitFromDeliveryId: delivery.id }),
+                },
+            })
+            if (target.status === SalesDeliveryStatus.READY) {
+                await this.emitReady(tx, {
+                    deliveryId: target.id,
+                    deliveryNo: target.deliveryNo,
+                    version: target.version,
+                    warehouseId: args.toWarehouseId,
+                    warehouseName: toWarehouse.name,
+                    orderNo: delivery.salesOrder.orderNo,
+                    customerName: delivery.salesOrder.customer.name,
+                    vehiclePlate: delivery.vehiclePlate ?? '',
+                    excludeUserIds: [],
+                })
+            }
+        }
+        return { moved, split }
+    }
+
+    /**
+     * Lệnh xuất BỔ SUNG cho phần khách tăng sau khi hàng đã xuất (phiếu điều chỉnh đã duyệt).
+     * Hàng đã được giữ riêng trước khi gọi (reserveForSupplementary).
+     */
+    async createSupplementary(
+        tx: Prisma.TransactionClient,
+        args: {
+            salesOrderId: string
+            salesOrderAdjustmentId: string
+            adjustmentNo: string
+            warehouseId: string
+            vehiclePlate: string | null
+            driverName: string | null
+            lines: Array<{
+                salesOrderLineId: string
+                ownerPartyId: string
+                qty: Prisma.Decimal
+                v15Qty: Prisma.Decimal | null
+            }>
+            actor: ScopedActor
+        },
+    ) {
+        const order = await tx.salesOrder.findUniqueOrThrow({
+            where: { id: args.salesOrderId },
+            select: { orderNo: true, orderDate: true, customer: { select: { name: true } } },
+        })
+        const warehouse = await tx.warehouse.findUniqueOrThrow({
+            where: { id: args.warehouseId },
+            select: { name: true },
+        })
+        const delivery = await tx.salesDelivery.create({
+            data: {
+                deliveryNo: await this.nextDeliveryNo(tx, new Date()),
+                salesOrderId: args.salesOrderId,
+                salesOrderAdjustmentId: args.salesOrderAdjustmentId,
+                warehouseId: args.warehouseId,
+                status: SalesDeliveryStatus.READY,
+                plannedAt: new Date(),
+                vehiclePlate: args.vehiclePlate,
+                driverName: args.driverName,
+                note: `Xuất bổ sung theo phiếu điều chỉnh ${args.adjustmentNo}`,
+                createdById: args.actor.userId,
+                lines: {
+                    create: args.lines.map((line, index) => ({
+                        lineNo: index + 1,
+                        salesOrderLineId: line.salesOrderLineId,
+                        ownerPartyId: line.ownerPartyId,
+                        plannedActualQty: line.qty,
+                        plannedV15Qty: line.v15Qty,
+                    })),
+                },
+            },
+            select: { id: true, deliveryNo: true },
+        })
+        await this.events.record(tx, {
+            entityType: 'SALES_DELIVERY',
+            entityId: delivery.id,
+            eventType: 'CREATE_SUPPLEMENTARY',
+            toStatus: SalesDeliveryStatus.READY,
+            actorId: args.actor.userId,
+            version: 1,
+            metadata: { salesOrderId: args.salesOrderId, salesOrderAdjustmentId: args.salesOrderAdjustmentId },
+        })
+        await this.emitReady(tx, {
+            deliveryId: delivery.id,
+            deliveryNo: delivery.deliveryNo,
+            version: 1,
+            warehouseId: args.warehouseId,
+            warehouseName: warehouse.name,
+            orderNo: order.orderNo,
+            customerName: order.customer.name,
+            vehiclePlate: args.vehiclePlate ?? '',
+            excludeUserIds: [],
+        })
+        return delivery
     }
 
     private async emitReady(
@@ -568,7 +924,7 @@ export class SalesDeliveriesService {
         const effectiveAt = dto.issuedAt ? new Date(dto.issuedAt) : new Date()
         if (Number.isNaN(effectiveAt.getTime())) throw new BadRequestException('ISSUED_AT_INVALID')
 
-        await this.prisma.$transaction(async (tx) => {
+        const adjustmentStep = await this.prisma.$transaction(async (tx) => {
             // Chỉ một người được bước vào luồng xác nhận của cùng một lệnh. Dùng try-lock để
             // người bấm sau nhận 409 ngay, không phải chờ transaction của người đầu tiên.
             const lockKey = `sales-delivery-confirm:${id}`
@@ -615,10 +971,18 @@ export class SalesDeliveriesService {
                 })
             }
 
+            // Đơn đang chờ bù (hàng giữ đã được phân bổ lại cho đơn khác): thử bù ngay bằng tồn
+            // tự do trước khi xuất. Phải làm trước khi dòng đơn bị đánh dấu "đã xuất" bên dưới.
+            if (!delivery.withdrawalRequestId) {
+                await this.reservations.topUpIfAwaitingBackfill(tx, delivery.salesOrderId, actor)
+            }
+
             // A SINGLE order line may only be fulfilled once. The conditional update IS the
             // constraint (spec v1.2 P0-2) — zero rows affected means someone got there first.
+            // Lệnh xuất BỔ SUNG (phần khách tăng đã duyệt) được miễn: dòng đã có lần xuất
+            // chính, đây là phần thêm, không phải xuất lại.
             if (delivery.salesOrder.kind === SalesOrderKind.SINGLE) {
-                for (const line of delivery.lines) {
+                for (const line of delivery.salesOrderAdjustmentId ? [] : delivery.lines) {
                     const claimed = await tx.salesOrderLine.updateMany({
                         where: { id: line.salesOrderLineId, effectiveDeliveryLineId: null },
                         data: { effectiveDeliveryLineId: line.id },
@@ -741,8 +1105,28 @@ export class SalesDeliveriesService {
             await this.reconciliation.syncForTarget(tx, reconTarget, actor.userId)
             await this.reconciliation.notifyVariance(tx, reconTarget, actor.userId)
             await this.status.recompute(tx, delivery.salesOrderId)
+            // Lệnh xuất bổ sung xong → cập nhật phần kho của phiếu điều chỉnh.
+            return delivery.salesOrderAdjustmentId
+                ? { adjustmentId: delivery.salesOrderAdjustmentId, ...(await syncAdjustmentWarehouseState(tx, delivery.salesOrderAdjustmentId)) }
+                : null
         })
+        // Hóa đơn điều chỉnh đi theo số THỰC XUẤT, nên chỉ dựng sau khi kho xác nhận. Lỗi ở
+        // đây (ví dụ đối soát chưa xong) không làm hỏng lần xác nhận — kế toán bấm tay sau.
+        if (adjustmentStep?.needsInvoiceDraft) {
+            await this.tryDraftAdjustmentInvoice(adjustmentStep.adjustmentId, actor)
+        }
         return this.detail(id, actor)
+    }
+
+    /** Dựng hóa đơn điều chỉnh nháp sau khi phần kho của phiếu điều chỉnh đã xong. */
+    private async tryDraftAdjustmentInvoice(salesOrderAdjustmentId: string, actor: ScopedActor) {
+        try {
+            await this.invoices.createAdjustmentDrafts(salesOrderAdjustmentId, actor)
+        } catch (error) {
+            this.logger.warn(
+                `Chưa tự dựng được hóa đơn điều chỉnh cho phiếu ${salesOrderAdjustmentId}: ${error instanceof Error ? error.message : String(error)}`,
+            )
+        }
     }
 
     /**
@@ -758,7 +1142,7 @@ export class SalesDeliveriesService {
                 message: 'Hủy lệnh xuất đã ghi nhận bắt buộc nhập lý do.',
             })
         }
-        const revisionId = await this.prisma.$transaction(async (tx) => {
+        const voided = await this.prisma.$transaction(async (tx) => {
             const delivery = await tx.salesDelivery.findUnique({
                 where: { id },
                 include: {
@@ -777,24 +1161,57 @@ export class SalesDeliveriesService {
             // A live invoice means the tax authority already holds a document for these
             // goods; un-issuing them behind its back would leave the two out of step. The
             // invoice must be cancelled or corrected first (spec v1.2 nguyên tắc 8, §9).
+            const invoiceTarget = delivery.withdrawalRequestId
+                ? { withdrawalRequestId: delivery.withdrawalRequestId }
+                : { salesOrderId: delivery.salesOrderId }
+            // Đang gửi MISA hoặc gửi lỗi cũng tính: lần thử lại sẽ hỏi MISA và có thể ghi
+            // nhận một hóa đơn đã ra với số lượng của lệnh xuất sắp bị hủy.
             const liveInvoice = await tx.salesInvoice.findFirst({
                 where: {
-                    status: SalesInvoiceStatus.ISSUED,
-                    ...(delivery.withdrawalRequestId
-                        ? { withdrawalRequestId: delivery.withdrawalRequestId }
-                        : { salesOrderId: delivery.salesOrderId }),
+                    status: {
+                        in: [
+                            SalesInvoiceStatus.ISSUED,
+                            SalesInvoiceStatus.PENDING_ISSUE,
+                            SalesInvoiceStatus.ISSUE_FAILED,
+                        ],
+                    },
+                    ...invoiceTarget,
                 },
-                select: { id: true, invoiceNoInternal: true, misaInvoiceNo: true },
+                select: { id: true, invoiceNoInternal: true, misaInvoiceNo: true, status: true },
             })
             if (liveInvoice) {
                 throw new ConflictException({
                     code: 'SALES_DELIVERY_HAS_LIVE_INVOICE',
-                    message: `Hóa đơn ${liveInvoice.misaInvoiceNo ?? liveInvoice.invoiceNoInternal} đang hiệu lực — phải hủy hoặc điều chỉnh hóa đơn trước khi sửa lệnh xuất.`,
+                    message: `Hóa đơn ${liveInvoice.misaInvoiceNo ?? liveInvoice.invoiceNoInternal} (${liveInvoice.status}) — phải hủy hoặc điều chỉnh hóa đơn trước khi sửa lệnh xuất.`,
                     salesInvoiceId: liveInvoice.id,
+                })
+            }
+            // Đã có hàng trả về theo lệnh này thì đảo toàn bộ lệnh sẽ trả giá vốn/tồn thêm lần
+            // nữa. Phải hủy phiếu nhập trả chưa nhận, hoặc xử lý bằng phiếu nhập trả tiếp theo.
+            const liveReturn = await tx.salesReturn.findFirst({
+                where: { salesDeliveryId: id, status: { not: SalesReturnStatus.CANCELLED } },
+                select: { returnNo: true, status: true },
+            })
+            if (liveReturn) {
+                throw new ConflictException({
+                    code: 'SALES_DELIVERY_HAS_RETURN',
+                    message: `Lệnh xuất đã có phiếu nhập trả ${liveReturn.returnNo} (${liveReturn.status}) — không hủy lệnh xuất được nữa.`,
                 })
             }
 
             const now = new Date()
+            // Hóa đơn nháp dựng từ lượng thực xuất của lệnh này. Không hủy thì lần "Lập hóa
+            // đơn" sau trả lại đúng bản nháp cũ và phát hành với số lượng đã bị hủy.
+            await tx.salesInvoice.updateMany({
+                where: { status: SalesInvoiceStatus.DRAFT, ...invoiceTarget },
+                data: {
+                    status: SalesInvoiceStatus.CANCELLED,
+                    cancelledAt: now,
+                    cancelledById: actor.userId,
+                    cancelReason: `Hủy lệnh xuất ${delivery.deliveryNo}: ${reason}`,
+                    version: { increment: 1 },
+                },
+            })
             await this.issuePosting.reverse(tx, {
                 salesDeliveryId: id,
                 effectiveAt: now,
@@ -844,6 +1261,11 @@ export class SalesDeliveriesService {
                     data: {
                         deliveryNo,
                         salesOrderId: delivery.salesOrderId,
+                        // Lệnh bổ sung của một lần rút vẫn thuộc lần rút đó: ghi nhận xuất tiêu
+                        // hàng giữ của phiếu rút, và đối soát/hóa đơn đi theo phiếu rút.
+                        withdrawalRequestId: delivery.withdrawalRequestId,
+                        // Lệnh bổ sung làm lại vẫn là phần tăng của cùng phiếu điều chỉnh.
+                        salesOrderAdjustmentId: delivery.salesOrderAdjustmentId,
                         warehouseId: delivery.warehouseId,
                         status: SalesDeliveryStatus.READY,
                         plannedAt: delivery.plannedAt,
@@ -879,20 +1301,33 @@ export class SalesDeliveriesService {
                 })
             }
 
+            if (delivery.withdrawalRequestId) {
+                await this.withdrawals.onDeliveryVoided(tx, delivery.withdrawalRequestId, createdRevisionId, actor)
+            }
+            if (delivery.salesOrderAdjustmentId) {
+                // Hủy hẳn phần xuất bổ sung (không làm lại) = phần tăng không xảy ra: trả lượng
+                // đặt của dòng về như trước khi tăng, để đơn khớp với hàng thật đã giao.
+                if (!createdRevisionId) {
+                    for (const line of delivery.lines) {
+                        await tx.salesOrderLine.update({
+                            where: { id: line.salesOrderLineId },
+                            data: { orderedActualQty: { decrement: line.plannedActualQty } },
+                        })
+                    }
+                }
+                await syncAdjustmentWarehouseState(tx, delivery.salesOrderAdjustmentId)
+            }
+            // A revision needs its own hold before the warehouse can work on it (P0-5). Giữ lại
+            // ngay trong CÙNG giao dịch đã trả hàng về tồn: tách sang giao dịch sau thì đơn
+            // khác được duyệt chen vào giữa sẽ lấy mất đúng lượng hàng vừa trả về. Lần rút đã
+            // tự giữ hàng dưới phiếu rút ở onDeliveryVoided.
+            if (createdRevisionId && !delivery.withdrawalRequestId) {
+                await this.reservations.reserveOrder(tx, delivery.salesOrderId, actor)
+            }
             await this.status.recompute(tx, delivery.salesOrderId)
-            return createdRevisionId
+            return { createdRevisionId }
         })
-
-        // A revision needs its own hold before the warehouse can work on it (P0-5).
-        if (revisionId) {
-            await this.prisma.$transaction(async (tx) => {
-                await this.reservations.reserveOrder(tx, (await tx.salesDelivery.findUniqueOrThrow({
-                    where: { id: revisionId },
-                    select: { salesOrderId: true },
-                })).salesOrderId, actor)
-            })
-        }
-        return { voidedId: id, revisionId }
+        return { voidedId: id, revisionId: voided.createdRevisionId }
     }
 
     /** Cancel path: drop jobs that were never worked on. */

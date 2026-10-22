@@ -2,6 +2,8 @@ import { Body, Controller, ForbiddenException, Get, Param, Post, Req, UseGuards 
 import type { Request } from 'express'
 import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
 import { CommercialPaymentsService } from './commercial-payments.service'
+import { PaymentPlansService } from './payment-plans.service'
+import { PaymentPlanReasonDto } from './dto/payment-plan.dto'
 import {
     CreateCommercialPaymentRequestDto,
     PaymentRequestDecisionDto,
@@ -11,7 +13,10 @@ import {
 @UseGuards(LoggedInGuard)
 @Controller('commercial-purchases')
 export class CommercialPaymentsController {
-    constructor(private readonly service: CommercialPaymentsService) {}
+    constructor(
+        private readonly service: CommercialPaymentsService,
+        private readonly paymentPlans: PaymentPlansService,
+    ) {}
 
     private canApprovePaymentRequest(actor: any) {
         const permissions = actor?.permissions ?? []
@@ -26,7 +31,7 @@ export class CommercialPaymentsController {
         const roleNames = (actor?.roles ?? []).map((role: any) => typeof role === 'string' ? role : `${role.code ?? ''} ${role.name ?? ''}`).join(' ')
         const isBankUser = /bank|ngân hàng|ngan hang/i.test(roleNames)
         const isSystemAdmin = /system-admin|admin|quản trị|quan tri/i.test(roleNames)
-        return isBankUser || isSystemAdmin || permissions.includes('system.rbac.admin') || permissions.some((code: string) => code.startsWith('banking.'))
+        return isBankUser || isSystemAdmin || permissions.includes('system.rbac.admin') || permissions.includes('banking.update') || permissions.includes('banking.create')
     }
 
     @Get('payment-requests')
@@ -65,12 +70,19 @@ export class CommercialPaymentsController {
     @Post(':id/payment-requests/:requestId/bank-return')
     bankReturnPaymentRequest(@Param('requestId') requestId: string, @Body() dto: PaymentRequestDecisionDto, @Req() req: Request) {
         if (!this.canManageBankPayment((req as any).session?.auth)) throw new ForbiddenException('BANK_PAYMENT_PROCESSING_FORBIDDEN')
-        return this.service.bankCheckPaymentRequest(requestId, false, dto.note, (req as any).user?.id)
+        // Ngân hàng trả lại ở bước lập kế hoạch, thay cho bước "kiểm tra hồ sơ" trước đây.
+        return this.paymentPlans.returnToPurchasing(requestId, dto.note?.trim() || 'Ngân hàng yêu cầu mua hàng kiểm tra lại', (req as any).user?.id)
     }
 
     @Post(':id/payment-requests/:requestId/payments')
     recordPayment(@Param('requestId') requestId: string, @Body() dto: RecordCommercialPaymentDto, @Req() req: Request) {
         if (!this.canManageBankPayment((req as any).session?.auth)) throw new ForbiddenException('BANK_PAYMENT_PROCESSING_FORBIDDEN')
         return this.service.recordPayment(requestId, dto, (req as any).user?.id)
+    }
+
+    @Post(':id/payment-requests/:requestId/payments/:paymentId/remove')
+    removePayment(@Param('requestId') requestId: string, @Param('paymentId') paymentId: string, @Body() dto: PaymentPlanReasonDto, @Req() req: Request) {
+        if (!this.canManageBankPayment((req as any).session?.auth)) throw new ForbiddenException('BANK_PAYMENT_PROCESSING_FORBIDDEN')
+        return this.service.removePayment(requestId, paymentId, dto.reason, (req as any).user?.id)
     }
 }

@@ -1,0 +1,42 @@
+[
+  {
+    "file": "src/features/sales/types.ts",
+    "hash": "29adfebc1875e7e84122172868392ca78042e320c8bf40c6a130ec733bbbe127"
+  },
+  {
+    "file": "src/features/sales/api.ts",
+    "hash": "24f45eb46198d5598d2f971bac91b3f149f2b73c9723de06c5945028cbe98c63"
+  },
+  {
+    "file": "src/features/sales/page/SalesInvoicesPage.tsx",
+    "hash": "d292e4caede67e9094cbbfd7f231885ba5454cd570c05aad5a2aa0c155753677"
+  },
+  {
+    "file": "src/features/sales/ui/IssueFromSourceModal.tsx",
+    "hash": "ff7ebb113899c8dc88ad10e9d0d3e1f6d915fd505d3bb742b682a55ac8151214"
+  },
+  {
+    "file": "src/features/sales/ui/IssueInvoiceModal.tsx",
+    "hash": "db1bfc28a6f3fa474fad58c1d6287d7bd353e1b310124efc62f801892a4f18fe"
+  },
+  {
+    "file": "src/features/sales/ui/SalesInvoiceDrawer.tsx",
+    "hash": "3f3cefee8687624dd11e0d437060e39c522b384e0dd669132deedd5d3901d331"
+  },
+  {
+    "file": "src/features/sales/ui/issue-invoice-modal.css",
+    "hash": "c62a51bf9b9b07a408caee48dd352237aefe816848d1923a356d9a0264c70d7a"
+  },
+  {
+    "file": "src/features/notifications/notification-navigation.ts",
+    "hash": "f0fbcae95b802751604e97169a795e2ba7a70d7a386ee488fbe1ac803b0ab4f4"
+  },
+  {
+    "file": "src/app/router.tsx",
+    "hash": "3acb4b471c4b563acd004222f8913d661608fd414180e672aa701494890db527"
+  },
+  {
+    "file": "src/config/routes.ts",
+    "hash": "0be10398755288c04f7c0b608ca952e1957f7acf001cc7ee9598a5e229fdfec8"
+  }
+]

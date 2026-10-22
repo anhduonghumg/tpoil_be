@@ -14,7 +14,10 @@ import {
     CreateSalesOrderFromPurchaseDto,
     CreditPreviewQueryDto,
     ListSalesOrdersQueryDto,
+    MergeSalesOrdersDto,
     PrintSalesOrdersDto,
+    SplitSalesOrderDto,
+    SubmitSalesOrdersDto,
     UpdateSalesOrderDto,
 } from './dto/sales-order.dto'
 
@@ -68,6 +71,27 @@ export class SalesOrdersController {
     @Get(':id')
     detail(@Param('id') id: string) {
         return this.service.detail(id)
+    }
+
+    /** Gộp các đơn nháp cùng khách, cùng ngày ("Đơn 1, 2, 3…" của khách) thành một đơn. */
+    @Post('merge')
+    @RequirePermissions(PERMISSIONS.sales.update)
+    merge(@Body() dto: MergeSalesOrdersDto, @Req() req: Request) {
+        return this.workflow.mergeDrafts(dto.ids, actorFrom(req))
+    }
+
+    /** Gửi duyệt nhiều đơn nháp; đơn nào vướng thì nằm lại nháp kèm lý do. */
+    @Post('submit-batch')
+    @RequirePermissions(PERMISSIONS.sales.submit)
+    submitBatch(@Body() dto: SubmitSalesOrdersDto, @Req() req: Request) {
+        return this.workflow.submitMany(dto.ids, actorFrom(req))
+    }
+
+    /** Tách các dòng đã chọn của một đơn nháp sang một đơn nháp mới. */
+    @Post(':id/split')
+    @RequirePermissions(PERMISSIONS.sales.update)
+    split(@Param('id') id: string, @Body() dto: SplitSalesOrderDto, @Req() req: Request) {
+        return this.workflow.splitDraft(id, dto.lineIds, actorFrom(req))
     }
 
     /** Single create endpoint dispatching by kind (spec v1.2 §14). */

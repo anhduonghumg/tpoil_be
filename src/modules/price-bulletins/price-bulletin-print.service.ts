@@ -10,6 +10,7 @@ import {
     priceDocProductName,
     priceDocProductOrder,
     priceDocUnit,
+    priceNoticeProductName,
 } from './templates/price-doc-products'
 
 const PDF_OPTIONS = {
@@ -69,6 +70,7 @@ export class PriceBulletinPrintService {
             const row = byProduct.get(item.product.id) ?? {
                 productId: item.product.id,
                 productName: priceDocProductName(item.product.code, item.product.name),
+                noticeName: priceNoticeProductName(item.product.code, item.product.name),
                 uom: priceDocUnit(item.product.uom),
                 cells: [],
                 regionGap: null,
@@ -144,7 +146,9 @@ export class PriceBulletinPrintService {
         const html = renderPriceNoticeHtml(data)
         const buffer = await this.withPage(html, async (page) => {
             // deviceScaleFactor 2 để ảnh còn nét khi khách phóng to trên điện thoại.
-            await page.setViewport({ width: PRICE_NOTICE_WIDTH, height: 800, deviceScaleFactor: 2 })
+            await page.setViewport({ width: PRICE_NOTICE_WIDTH, height: PRICE_NOTICE_WIDTH, deviceScaleFactor: 2 })
+            // Font nhúng tải bất đồng bộ; chụp trước khi xong thì tiêu đề rơi về font hệ thống.
+            await page.evaluate(() => document.fonts.ready)
             // Chụp đúng thẻ body: fullPage lấy chiều cao lớn nhất giữa nội dung và khung
             // nhìn, nên bảng giá ngắn sẽ thừa ra một dải trắng dưới đáy.
             const body = await page.$('body')

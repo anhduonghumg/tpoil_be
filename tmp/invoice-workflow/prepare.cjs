@@ -1,0 +1,28 @@
+const fs=require('fs'),path=require('path'),crypto=require('crypto');
+const root='D:/code/tpoil/frontend',stage=__dirname;
+const files=['src/features/sales/types.ts','src/features/sales/api.ts','src/features/sales/page/SalesInvoicesPage.tsx','src/features/sales/ui/IssueFromSourceModal.tsx','src/features/sales/ui/IssueInvoiceModal.tsx','src/features/sales/ui/SalesInvoiceDrawer.tsx','src/features/sales/ui/issue-invoice-modal.css','src/features/notifications/notification-navigation.ts','src/app/router.tsx','src/config/routes.ts'];
+const manifest=[];
+for(const file of files){const data=fs.readFileSync(root+'/'+file);const out=stage+'/'+file;fs.mkdirSync(path.dirname(out),{recursive:true});fs.writeFileSync(out,data);manifest.push({file,hash:crypto.createHash('sha256').update(data).digest('hex')});}
+fs.writeFileSync(stage+'/manifest.json',JSON.stringify(manifest,null,2));
+function edit(file,fn){const p=stage+'/'+file;fs.writeFileSync(p,fn(fs.readFileSync(p,'utf8')))}
+edit('src/features/sales/types.ts',s=>s.replace('export type InvoiceSource = { salesOrderId?: string; withdrawalRequestId?: string };',`export type InvoiceLineEdit = { salesOrderLineId: string; salesDeliveryLineId?: string | null; qty: string; discountUnitPrice: string; omitted?: boolean };
+export type InvoiceSource = { salesOrderId?: string; withdrawalRequestId?: string; expectedFingerprint?: string; requestId?: string; changeReason?: string; lineEdits?: InvoiceLineEdit[] };
+export type InvoiceChangeLine = { key: string; description: string; qty: string; discountUnitPrice: string; lineTotal: string };
+export type InvoiceAccountingChange = { id: string; reason: string; actorId: string; occurredAt: string; before: InvoiceChangeLine[]; after: InvoiceChangeLine[]; status: "PENDING" | "CONFIRMED" | "REJECTED"; decisionId: string | null; decisionReason?: string; history: Array<{ id: string; eventType: string; actorId: string; reason?: string; occurredAt: string }> };
+export type InvoiceChangeReview = { invoiceId: string; invoiceNo: string; invoiceStatus: SalesInvoiceStatus; sourceNo?: string; canConfirm: boolean; canReject: boolean; change: InvoiceAccountingChange | null };`).replace('export type SalesInvoicePreview = {','export type SalesInvoicePreview = {\n  sourceFingerprint: string;\n  changed: boolean;').replace('export type SalesInvoice = {','export type SalesInvoice = {\n  accountingChange?: InvoiceAccountingChange | null;'));
+edit('src/config/routes.ts',s=>s.replace('  salesInvoices: {','  salesInvoices: {\n    accountingChange: ["GET", "/sales-invoices/:id/accounting-change"] as RouteTuple,\n    reviewAccountingChange: ["POST", "/sales-invoices/:id/accounting-change/review"] as RouteTuple,'));
+edit('src/features/sales/api.ts',s=>s.replace('  SalesInvoicePreview,','  SalesInvoicePreview,\n  InvoiceChangeReview,').replace('export const SalesInvoicesApi = {',`export const SalesInvoicesApi = {
+  accountingChange: (id: string) => apiCall<ApiResponse<InvoiceChangeReview>>("salesInvoices.accountingChange", { params: { id } }).then(unwrap<InvoiceChangeReview>),
+  reviewAccountingChange: (id: string, data: { changeId: string; previousDecisionId: string | null; decision: "CONFIRMED" | "REJECTED"; reason?: string }) => apiCall<ApiResponse<InvoiceChangeReview>>("salesInvoices.reviewAccountingChange", { params: { id }, data }).then(unwrap<InvoiceChangeReview>),`));
+edit('src/features/sales/ui/IssueFromSourceModal.tsx',()=>`import React from "react";
+import type { UnissuedInvoiceSource } from "../types";
+import { InvoiceIssueWorkspace } from "./InvoiceIssueWorkspace";
+export function IssueFromSourceModal({ row, open, onClose }: { row?: UnissuedInvoiceSource; open: boolean; onClose: () => void }) {
+  return row && open ? <InvoiceIssueWorkspace key={row.id} row={row} onClose={onClose} /> : null;
+}
+`);
+edit('src/features/sales/ui/IssueInvoiceModal.tsx',s=>s.replace('  onConfirm,\n}: {','  onConfirm,\n  confirmText,\n  cancelText,\n}: {').replace('  onConfirm: () => void;','  onConfirm: () => void;\n  confirmText?: string;\n  cancelText?: string;').replace('      okText={isRetry ? "Thử lại" : "Phát hành"}','      okText={confirmText ?? (isRetry ? "Thử lại" : "Phát hành")}').replace('      cancelText="Hủy bỏ"','      cancelText={cancelText ?? "Hủy bỏ"}\n      okButtonProps={{ size: "small" }}\n      cancelButtonProps={{ size: "small", disabled: loading }}\n      closable={!loading}\n      maskClosable={!loading}').replace('      onCancel={onCancel}','      onCancel={() => { if (!loading) onCancel(); }}').replace('      scroll={lines.length > 6 ? { y: 232 } : undefined}','      scroll={{ x: 700, ...(lines.length > 6 ? { y: 232 } : {}) }}'));
+edit('src/features/notifications/notification-navigation.ts',s=>s.replace('  if (item.entityType === "SALES_INVOICE")', '  if (item.entityType === "SALES_INVOICE" && item.entityId && ["sales.invoice.accounting_changed", "sales.invoice.accounting_reviewed"].includes(item.eventType)) return `/sales/invoice-changes/${item.entityId}`;\n  if (item.entityType === "SALES_INVOICE")'));
+edit('src/app/router.tsx',s=>s.replace('import SalesInvoicesPage from','import InvoiceChangeReviewPage from "../features/sales/page/InvoiceChangeReviewPage";\nimport SalesInvoicesPage from').replace('            path: "/sales/invoices",','            path: "/sales/invoice-changes/:id",\n            element: <InvoiceChangeReviewPage />,\n          },\n          {\n            path: "/sales/invoices",'));
+edit('src/features/sales/ui/SalesInvoiceDrawer.tsx',s=>s.replace('  const isDraft =', '  const isDraft =').replace('  return (\n', '  return (\n')); // review link injected after inspection
+console.log('Staged current frontend files with hash guards');

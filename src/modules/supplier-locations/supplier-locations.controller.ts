@@ -1,10 +1,11 @@
-import { Body, Controller, Get, Param, Patch, Post, Query } from '@nestjs/common'
+import { Body, Controller, Get, Param, Patch, Post, Put, Query } from '@nestjs/common'
 import { SupplierLocationsService } from './supplier-locations.service'
 import { ListSupplierLocationsDto } from './dto/list-supplier-locations.dto'
 import { CreateSupplierLocationDto } from './dto/create-supplier-location.dto'
 import { UpdateSupplierLocationDto } from './dto/update-supplier-location.dto'
 import { SupplierLocationsSelectQueryDto } from './dto/supplier-locations-select.dto'
 import { CreateWarehouseAreaDto, UpdateWarehouseAreaDto } from './dto/warehouse-area.dto'
+import { SaveWarehouseLossRatesDto } from './dto/warehouse-loss-rate.dto'
 
 @Controller('supplier-locations')
 export class SupplierLocationsController {
@@ -33,6 +34,16 @@ export class SupplierLocationsController {
     @Patch('areas/:id')
     updateArea(@Param('id') id: string, @Body() dto: UpdateWarehouseAreaDto) {
         return this.service.updateArea(id, dto)
+    }
+
+    @Get('loss-rates')
+    lossRates() {
+        return this.service.listLossRates()
+    }
+
+    @Put('loss-rates')
+    saveLossRates(@Body() dto: SaveWarehouseLossRatesDto) {
+        return this.service.saveLossRates(dto)
     }
 
     @Get(':id')

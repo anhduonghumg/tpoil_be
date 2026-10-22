@@ -57,6 +57,24 @@ export class PurchaseTermOrdersService {
 
         contract: true,
 
+        // Thuê tàu theo chuyến: mua hàng chỉ cần tiền bảo hiểm và giám định (vận hành nhập chi tiết).
+        shipCharterOrders: {
+            where: { status: { not: 'CANCELLED' as const } },
+            orderBy: { createdAt: 'asc' as const },
+            select: {
+                id: true,
+                charterOrderNo: true,
+                status: true,
+                laycanFrom: true,
+                laycanTo: true,
+                freightRateVndPerLiter: true,
+                owner: { select: { name: true } },
+                vessel: { select: { name: true } },
+                insurances: { where: { status: { not: 'CANCELLED' as const } }, select: { premiumAmount: true } },
+                inspections: { where: { status: { not: 'CANCELLED' as const } }, select: { feeAmount: true } },
+            },
+        },
+
         lines: {
             include: {
                 product: true,
@@ -452,6 +470,8 @@ export class PurchaseTermOrdersService {
                         plannedQty: new Prisma.Decimal(totalQty),
                         dischargePort: order.deliveryLocation,
                         laycanTo: order.expectedDate,
+                        // Hàng TERM đi tàu luôn mua bảo hiểm hàng hóa theo chuyến.
+                        insuranceRequired: true,
                         status: 'DRAFT',
                         note: `Tự động sinh từ đơn TERM ${order.orderNo}`,
                     },
@@ -1028,33 +1048,39 @@ export class PurchaseTermOrdersService {
         }
     }
 
-    async getPlattsAverage(productId: string, baseDate: string, limit = 11) {
+    /**
+     * Lấy `limit` ngày giá Platts quanh ngày mốc: `after` ngày có giá sau ngày mốc, phần còn lại là
+     * ngày mốc và các ngày trước đó. Mặc định `after = 0` (N ngày gần nhất tính tới ngày mốc).
+     * Bảng sếp dùng limit 11, after 5: 5 ngày trước, ngày bill, 5 ngày sau.
+     */
+    async getPlattsAverage(productId: string, baseDate: string, limit = 11, after = 0) {
         const take = Math.min(Math.max(Number(limit || 11), 1), 30)
+        const takeAfter = Math.min(Math.max(Number(after || 0), 0), take - 1)
         const to = dayjs(baseDate).endOf('day').toDate()
 
-        const rows = await this.prisma.commodityPriceQuote.findMany({
-            where: {
-                productId,
+        const [beforeRows, afterRows] = await Promise.all([
+            this.prisma.commodityPriceQuote.findMany({
+                where: { productId, quoteDate: { lte: to } },
+                orderBy: { quoteDate: 'desc' },
+                take: take - takeAfter,
+            }),
+            takeAfter
+                ? this.prisma.commodityPriceQuote.findMany({
+                      where: { productId, quoteDate: { gt: to } },
+                      orderBy: { quoteDate: 'asc' },
+                      take: takeAfter,
+                  })
+                : Promise.resolve([]),
+        ])
 
-                quoteDate: {
-                    lte: to,
-                },
-            },
-
-            orderBy: {
-                quoteDate: 'desc',
-            },
-            take,
-        })
-
-        if (!rows.length) {
+        if (!beforeRows.length && !afterRows.length) {
             return {
                 avgPriceUsdPerBbl: null,
                 items: [],
             }
         }
 
-        const sortedRows = [...rows].reverse()
+        const sortedRows = [...beforeRows.reverse(), ...afterRows]
 
         const avg = sortedRows.reduce((sum, x) => sum + Number(x.priceUsdPerBbl || 0), 0) / sortedRows.length
 

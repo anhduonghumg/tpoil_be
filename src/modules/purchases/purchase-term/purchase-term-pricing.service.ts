@@ -1,22 +1,25 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
 
 import {
+    FuelProductGroup,
     FxStage,
     PricingRunStatus,
     PricingSheetRowType,
     PricingSheetValueType,
     PricingStageType,
     Prisma,
-    PurchaseCostType,
     PurchaseBizType,
     PurchaseOrderStatus,
     QtyBasis,
-    TermLogisticsCostStatus,
 } from '@prisma/client'
 
 import { PrismaService } from 'src/infra/prisma/prisma.service'
+import { NotificationOutboxService } from 'src/modules/notifications/notification-outbox.service'
+import { OPERATIONS_NOTIFICATION_EVENTS } from 'src/modules/notifications/notification-events'
 
 import { CalculateTermPricingDto } from './dto/calculate-term-pricing.dto'
+import { TermBossSheetDto } from './dto/boss-sheet.dto'
+import { BossSheetInputs, BossSheetQuantities, buildBossSheetRows, calculateBossSheet } from './boss-sheet.calculator'
 import { createHash } from 'node:crypto'
 import pdf = require('pdf-parse')
 import Tesseract = require('tesseract.js')
@@ -48,7 +51,55 @@ type ImportedPricingFields = {
 
 @Injectable()
 export class PurchaseTermPricingService {
-    constructor(private readonly prisma: PrismaService) {}
+    constructor(
+        private readonly prisma: PrismaService,
+        private readonly notificationOutbox: NotificationOutboxService,
+    ) {}
+
+    /**
+     * Hồ sơ TERM thuê tàu: mua hàng nhập bảo hiểm/giám định trên bảng tạm thì báo vận hành để đăng ký
+     * thật trên lệnh thuê tàu. Mỗi cặp số tiền chỉ báo một lần; sửa số thì báo lại.
+     */
+    private async notifyCharterCostsEstimated(
+        tx: Prisma.TransactionClient,
+        order: any,
+        dto: CalculateTermPricingDto,
+    ) {
+        const insurance = Number(dto.insuranceAmountVnd ?? 0)
+        const inspection = Number(dto.inspectionFeeVnd ?? 0)
+        if (!order.termProfile?.charterRequired || (insurance <= 0 && inspection <= 0)) return
+
+        const charter = await tx.shipCharterOrder.findFirst({
+            where: { purchaseOrderId: order.id, status: { notIn: ['CANCELLED', 'COMPLETED'] } },
+            orderBy: { createdAt: 'asc' },
+            select: { id: true, charterOrderNo: true },
+        })
+        if (!charter) return
+
+        const money = (value: number) => (value > 0 ? `${Math.round(value).toLocaleString('vi-VN')} đ` : 'chưa nhập')
+        const event = OPERATIONS_NOTIFICATION_EVENTS.CHARTER_TERM_COSTS_ESTIMATED
+        await this.notificationOutbox.emit(
+            {
+                eventType: event,
+                aggregateType: 'SHIP_CHARTER_ORDER',
+                aggregateId: charter.id,
+                dedupeKey: `${event}:${charter.id}:${Math.round(insurance)}:${Math.round(inspection)}`,
+                payload: {
+                    entityType: 'SHIP_CHARTER_ORDER',
+                    entityId: charter.id,
+                    orderNo: order.orderNo,
+                    charterOrderNo: charter.charterOrderNo,
+                    insuranceText: money(insurance),
+                    inspectionText: money(inspection),
+                    insuranceVnd: insurance,
+                    inspectionVnd: inspection,
+                    actionRequired: true,
+                    recipientPermissionCodes: ['operations.charter.manage'],
+                },
+            },
+            tx,
+        )
+    }
 
     /*
      * =========================
@@ -543,10 +594,6 @@ export class PurchaseTermPricingService {
         if (stageType === PricingStageType.FINAL && hasFinal) {
             throw new BadRequestException('POSTED_PRICING_IMMUTABLE')
         }
-
-        if (stageType === PricingStageType.BOSS_SHEET && !hasFinal) {
-            throw new BadRequestException('FINAL_STAGE_REQUIRED')
-        }
     }
 
     private async createStageBase(tx: Prisma.TransactionClient, runId: string, order: any, dto: CalculateTermPricingDto, stageType: PricingStageType) {
@@ -765,68 +812,6 @@ export class PurchaseTermPricingService {
         }
     }
 
-    private async createBossSheetLogisticsCosts(tx: Prisma.TransactionClient, purchaseOrderId: string, stageId: string) {
-        const logisticsCosts = await tx.termLogisticsCost.findMany({
-            where: {
-                purchaseOrderId,
-                status: {
-                    in: [TermLogisticsCostStatus.CONFIRMED, TermLogisticsCostStatus.ALLOCATED, TermLogisticsCostStatus.POSTED],
-                },
-            },
-            include: {
-                vendor: true,
-                lines: {
-                    where: {
-                        isCapitalizedToCost: true,
-                    },
-                    orderBy: {
-                        sortOrder: 'asc',
-                    },
-                },
-            },
-            orderBy: {
-                documentDate: 'asc',
-            },
-        })
-
-        const mapCostType = (costType: string): PurchaseCostType => {
-            switch (costType) {
-                case 'INSURANCE':
-                    return PurchaseCostType.INSURANCE
-                case 'INSPECTION':
-                    return PurchaseCostType.INSPECTION
-                case 'STORAGE':
-                    return PurchaseCostType.STORAGE
-                case 'FREIGHT':
-                case 'HANDLING':
-                case 'PIPELINE_FEE':
-                    return PurchaseCostType.TRANSPORT
-                default:
-                    return PurchaseCostType.OTHER
-            }
-        }
-
-        const rows = logisticsCosts.flatMap((cost) =>
-            cost.lines.map((line) => ({
-                stageId,
-                costType: mapCostType(line.costType),
-                name: `${line.costType}${cost.vendor?.name ? ` - ${cost.vendor.name}` : ''}`,
-                amountVnd: line.amountVndBeforeVat ?? new Prisma.Decimal(0),
-                sourceDocNo: cost.documentNo,
-                note: line.note ?? cost.note,
-                sortOrder: line.sortOrder,
-            })),
-        )
-
-        if (!rows.length) {
-            return
-        }
-
-        await tx.purchasePricingStageCost.createMany({
-            data: rows,
-        })
-    }
-
     private toNumber(value: any): number {
         if (value === null || value === undefined) return 0
 
@@ -914,7 +899,11 @@ export class PurchaseTermPricingService {
         const discountVndPerLiter = retailPriceVndPerLiter > 0 ? retailPriceVndPerLiter - sellingUnitPriceVndPerLiter : 0
 
         for (const line of stage.lines) {
-            const qty = this.toNumber(line.qtyV15 ?? line.qtyActual)
+            // Bảng xuất hóa đơn tính theo lượng lên bồn thực tế (L); các bảng khác theo V15.
+            const qty =
+                stage.stageType === PricingStageType.BILL_NORMALIZE
+                    ? this.toNumber(line.qtyActual)
+                    : this.toNumber(line.qtyV15 ?? line.qtyActual)
 
             await tx.purchasePricingStageLine.update({
                 where: { id: line.id },
@@ -1031,7 +1020,7 @@ export class PurchaseTermPricingService {
                 )
                 if (!pricingLine) continue
                 const qty = new Prisma.Decimal(receiptLine.actualQty)
-                if (!qty.isPositive()) continue
+                if (!qty.greaterThan(0)) continue
                 const unitCost = new Prisma.Decimal(pricingLine.unitVndPerLiter ?? 0)
                 const totalCost = qty.mul(unitCost)
                 const existing = await tx.inventoryCostLayer.findUnique({
@@ -1157,10 +1146,6 @@ export class PurchaseTermPricingService {
 
             await this.createCosts(tx, stage.id, dto)
 
-            if (stageType === PricingStageType.BOSS_SHEET) {
-                await this.createBossSheetLogisticsCosts(tx, order.id, stage.id)
-            }
-
             await this.recalculateStage(tx, stage.id)
 
             await this.buildSheetRows(tx, stage.id)
@@ -1178,6 +1163,7 @@ export class PurchaseTermPricingService {
                     },
                 })
             } else if (stageType === PricingStageType.ESTIMATE) {
+                await this.notifyCharterCostsEstimated(tx, order, dto)
                 await tx.purchasePricingRun.update({
                     where: {
                         id: run.id,
@@ -1193,15 +1179,6 @@ export class PurchaseTermPricingService {
                     },
                     data: {
                         status: PricingRunStatus.NORMALIZED,
-                    },
-                })
-            } else if (stageType === PricingStageType.BOSS_SHEET) {
-                await tx.purchasePricingRun.update({
-                    where: {
-                        id: run.id,
-                    },
-                    data: {
-                        status: PricingRunStatus.POSTED,
                     },
                 })
             }
@@ -1564,7 +1541,202 @@ export class PurchaseTermPricingService {
         })
     }
 
-    async createBossSheet(orderId: string, dto: CalculateTermPricingDto) {
-        return this.createStage(orderId, dto, PricingStageType.BOSS_SHEET)
+    /** Số lượng Bảng sếp: cộng từ các phiếu giao nhận đã xác nhận, cả bill là phần mua của mình. */
+    private bossSheetQuantities(order: any): BossSheetQuantities & { perOrderLine: Map<string, { tank: number; tankV15: number | null }> } {
+        const lines = order.receipts.flatMap((receipt: any) => receipt.lines ?? [])
+        const sum = (pick: (line: any) => unknown) => lines.reduce((total: number, line: any) => total + this.toNumber(pick(line)), 0)
+        const sumIfAll = (pick: (line: any) => unknown) =>
+            lines.length && lines.every((line: any) => pick(line) !== null && pick(line) !== undefined) ? sum(pick) : null
+        const tankOf = (line: any) => line.tankQty ?? line.actualQty
+
+        const perOrderLine = new Map<string, { tank: number; tankV15: number | null }>()
+        for (const line of lines) {
+            if (!line.purchaseOrderLineId) continue
+            const current = perOrderLine.get(line.purchaseOrderLineId)
+            const tankV15 = line.tankQtyV15 == null ? null : this.toNumber(line.tankQtyV15)
+            perOrderLine.set(line.purchaseOrderLineId, {
+                tank: (current?.tank ?? 0) + this.toNumber(tankOf(line)),
+                tankV15: (current && current.tankV15 === null) || tankV15 === null ? null : (current?.tankV15 ?? 0) + tankV15,
+            })
+        }
+
+        return {
+            barrels: sum((line) => line.factoryBarrelQty),
+            billQty: sum((line) => line.billQty),
+            billQtyV15: sumIfAll((line) => line.billQtyV15),
+            tankQty: sum(tankOf),
+            tankQtyV15: sumIfAll((line) => line.tankQtyV15),
+            perOrderLine,
+        }
+    }
+
+    /** Nhóm dầu/xăng theo tên sản phẩm ("Dầu Điêzen…", "Xăng RON…"). */
+    private fuelProductGroup(productName?: string | null): FuelProductGroup | null {
+        const name = (productName ?? '').trim().toLowerCase()
+        if (name.startsWith('xăng') || name.startsWith('xang')) return FuelProductGroup.GASOLINE
+        if (name.startsWith('dầu') || name.startsWith('dau') || name.includes('diesel') || name.includes('điêzen')) return FuelProductGroup.DIESEL
+        return null
+    }
+
+    /** Tỷ lệ hao hụt rút hàng mặc định: theo kho nhận của phiếu giao nhận và nhóm dầu/xăng của sản phẩm. */
+    private async defaultWithdrawLossRate(order: any) {
+        const warehouseId = order.receipts[0]?.warehouseId ?? order.lines[0]?.receivingWarehouseId
+        const productGroup = this.fuelProductGroup(order.lines[0]?.product?.name)
+        if (!warehouseId || !productGroup) return 0
+        const rate = await this.prisma.warehouseLossRate.findUnique({
+            where: { warehouseId_productGroup: { warehouseId, productGroup } },
+        })
+        return rate ? Number(rate.withdrawLossRatePercent) : 0
+    }
+
+    /**
+     * Bảng sếp: chỉ cần phiếu giao nhận có bill nhà máy (số thùng, số lượng bill). Không phụ thuộc
+     * bảng chính thức và không đổi trạng thái lần tính giá.
+     */
+    async createBossSheet(orderId: string, dto: TermBossSheetDto) {
+        const order = await this.getOrderForPricing(orderId)
+
+        if (order.status === PurchaseOrderStatus.CANCELLED) {
+            throw new BadRequestException('PURCHASE_ORDER_CANCELLED')
+        }
+
+        const { perOrderLine, ...qty } = this.bossSheetQuantities(order)
+        if (qty.barrels <= 0) throw new BadRequestException('BOSS_SHEET_BILL_BARRELS_REQUIRED')
+        if (qty.billQty <= 0) throw new BadRequestException('BOSS_SHEET_BILL_QTY_REQUIRED')
+
+        const optional = (value?: number | null) => (value === undefined || value === null ? null : Number(value))
+        const input: BossSheetInputs = {
+            priceDays: [...(dto.priceDays ?? [])]
+                .sort((a, b) => a.quoteDate.localeCompare(b.quoteDate))
+                .map((day) => ({ quoteDate: day.quoteDate.slice(0, 10), priceUsdPerBbl: Number(day.priceUsdPerBbl) })),
+            premiumUsdPerBbl: Number(dto.premiumUsdPerBbl ?? order.termProfile?.premiumUsdPerBbl ?? 0),
+            specialConsumptionTaxUsdPerBbl: Number(dto.specialConsumptionTaxUsdPerBbl ?? 0),
+            fxRate: Number(dto.fxRate ?? 0),
+            envFeeVnd: Number(dto.envFeeVnd ?? 0),
+            inspectionInsuranceVnd: Number(dto.inspectionInsuranceVnd ?? 0),
+            fundVndPerLiter: Number(dto.fundVndPerLiter ?? 0),
+            marginFeeVndPerLiter: Number(dto.marginFeeVndPerLiter ?? 0),
+            vatRate: Number(dto.vatRate ?? 0),
+            transportFeeVndPerLiter: Number(dto.transportFeeVndPerLiter ?? 0),
+            storageFeeVndPerLiter: Number(dto.storageFeeVndPerLiter ?? 0),
+            withdrawLossRatePercent: Number(dto.withdrawLossRatePercent ?? (await this.defaultWithdrawLossRate(order))),
+            retailPriceVndPerLiter: optional(dto.retailPriceVndPerLiter),
+            retailPrice2VndPerLiter: optional(dto.retailPrice2VndPerLiter),
+            retailPriceV15VndPerLiter: optional(dto.retailPriceV15VndPerLiter),
+        }
+        const result = calculateBossSheet(qty, input)
+        const rows = buildBossSheetRows(qty, input, result)
+        const decimal = (value: number | null) => (value === null ? null : new Prisma.Decimal(value))
+
+        const stageId = await this.prisma.$transaction(async (tx) => {
+            const run = await this.getOrCreateRun(tx, order, {
+                billDate: dto.billDate,
+                qtyBasisSelected: QtyBasis.ACTUAL,
+            } as CalculateTermPricingDto)
+
+            const stage = await this.createStageBase(
+                tx,
+                run.id,
+                order,
+                {
+                    mopsAvgUsdPerBbl: result.plattsAvgUsdPerBbl,
+                    premiumUsdPerBbl: input.premiumUsdPerBbl,
+                    specialConsumptionTaxUsdPerBbl: input.specialConsumptionTaxUsdPerBbl,
+                    fxRateDate: dto.fxRateDate,
+                    fxStage: FxStage.OFFICIAL,
+                    fxRate: input.fxRate,
+                    billBarrelQty: qty.barrels,
+                    tankQtyLiter: qty.billQty,
+                    retailPriceVndPerLiter: input.retailPriceVndPerLiter ?? undefined,
+                    note: dto.note,
+                } as CalculateTermPricingDto,
+                PricingStageType.BOSS_SHEET,
+            )
+
+            await tx.purchasePricingStage.update({
+                where: { id: stage.id },
+                data: {
+                    inputSnapshot: {
+                        billDate: dto.billDate ?? null,
+                        fxRateDate: dto.fxRateDate ?? null,
+                        retailPriceDate: dto.retailPriceDate ?? null,
+                        ...input,
+                    },
+                    resultSnapshot: { quantities: qty, ...result },
+                    unitUsdPerBbl: new Prisma.Decimal(result.unitUsdPerBbl),
+                    amountUsd: new Prisma.Decimal(result.amountUsd),
+                    paymentAmountUsd: new Prisma.Decimal(result.amountUsd),
+                    billTotalVnd: new Prisma.Decimal(result.amountBeforeTaxVnd),
+                    envTaxAmountVnd: new Prisma.Decimal(input.envFeeVnd),
+                    vatAmountVnd: new Prisma.Decimal(result.vatAmountVnd),
+                    amountVndBeforeTax: new Prisma.Decimal(result.subtotalBeforeVatVnd),
+                    totalAmountVnd: new Prisma.Decimal(result.lotTotalVnd),
+                    unitVndPerLiter: new Prisma.Decimal(result.payPriceVndPerLiter),
+                    sellingUnitPriceVndPerLiter: new Prisma.Decimal(result.payPriceVndPerLiter),
+                    discountVndPerLiter: decimal(result.discountVndPerLiter),
+                },
+            })
+
+            if (input.priceDays.length) {
+                await tx.purchasePricingPriceDay.createMany({
+                    data: input.priceDays.map((day) => ({
+                        stageId: stage.id,
+                        quoteDate: this.toDateOnly(day.quoteDate)!,
+                        priceUsdPerBbl: new Prisma.Decimal(day.priceUsdPerBbl),
+                    })),
+                })
+            }
+
+            // Dòng theo từng mặt hàng: lượng bán tại kho = lên bồn x (1 - hao hụt rút hàng).
+            const keepRatio = 1 - input.withdrawLossRatePercent / 100
+            for (const line of order.lines) {
+                const received = perOrderLine.get(line.id)
+                if (!received) continue
+                const sellQty = received.tank * keepRatio
+                await tx.purchasePricingStageLine.create({
+                    data: {
+                        stageId: stage.id,
+                        purchaseOrderLineId: line.id,
+                        productId: line.productId,
+                        supplierLocationId: line.receivingWarehouseId,
+                        qtyActual: new Prisma.Decimal(sellQty),
+                        qtyV15: decimal(received.tankV15 === null ? null : received.tankV15 * keepRatio),
+                        unitVndPerLiter: new Prisma.Decimal(result.payPriceVndPerLiter),
+                        amountVnd: new Prisma.Decimal(sellQty * result.payPriceVndPerLiter),
+                    },
+                })
+            }
+
+            await tx.purchasePricingSheetRow.createMany({
+                data: rows.map((row, index) => ({
+                    stageId: stage.id,
+                    rowNo: row.stt,
+                    sortOrder: index + 1,
+                    code: row.code,
+                    label: row.label,
+                    rowType: row.code.startsWith('PRICE_DAY')
+                        ? PricingSheetRowType.PRICE_DAY
+                        : row.isInput
+                          ? PricingSheetRowType.INPUT
+                          : PricingSheetRowType.FORMULA,
+                    valueType: PricingSheetValueType.NUMBER,
+                    calculatedValue: decimal(row.value),
+                    unit: row.unit,
+                    note: [
+                        row.value2 != null ? `Giá 2: ${row.value2.toLocaleString('vi-VN', { maximumFractionDigits: 3 })}` : null,
+                        row.valueV15 != null ? `V15: ${row.valueV15.toLocaleString('vi-VN', { maximumFractionDigits: 3 })}` : null,
+                    ]
+                        .filter(Boolean)
+                        .join(' · ') || null,
+                    isInput: row.isInput ?? false,
+                    isBold: row.isBold ?? false,
+                    isHighlighted: row.isHighlighted ?? false,
+                })),
+            })
+
+            return stage.id
+        })
+
+        return this.getStageDetail(stageId)
     }
 }

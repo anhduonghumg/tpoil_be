@@ -62,7 +62,13 @@ const detailInclude = Prisma.validator<Prisma.SalesOrderInclude>()({
         select: {
             id: true,
             status: true,
-            lines: { select: { actualQty: true } },
+            lines: {
+                select: {
+                    actualQty: true,
+                    salesOrderLineId: true,
+                    returnLines: { where: { salesReturn: { status: 'POSTED' } }, select: { actualQty: true } },
+                },
+            },
         },
     },
     invoices: {
@@ -117,6 +123,8 @@ const detailInclude = Prisma.validator<Prisma.SalesOrderInclude>()({
         },
     },
     transportRequest: true,
+    mergedInto: { select: { id: true, orderNo: true, draftNo: true } },
+    mergedOrders: { select: { id: true, orderNo: true, draftNo: true }, orderBy: { createdAt: 'asc' } },
 })
 
 @Injectable()
@@ -167,21 +175,42 @@ export class SalesOrdersService {
         return `${year}${month}`
     }
 
-    async generateOrderNo(customerPartyId: string, orderDate: Date) {
-        const customer = await this.prisma.party.findUnique({
+    /**
+     * Số BH chính thức. Truyền `db` là giao dịch đang mở thì số chỉ bị tiêu khi giao dịch
+     * thành công — gửi duyệt hỏng thì số được trả lại, dãy BH không bị thủng.
+     */
+    async generateOrderNo(
+        customerPartyId: string,
+        orderDate: Date,
+        db: Prisma.TransactionClient | PrismaService = this.prisma,
+    ) {
+        const customer = await db.party.findUnique({
             where: { id: customerPartyId },
             select: { code: true },
         })
         if (!customer?.code?.trim()) throw new BadRequestException('CUSTOMER_CODE_REQUIRED')
 
         const period = this.period(orderDate)
-        const sequence = await this.prisma.documentSequence.upsert({
+        const sequence = await db.documentSequence.upsert({
             where: { moduleCode_period: { moduleCode: 'SALES_ORDER', period } },
             create: { moduleCode: 'SALES_ORDER', period, currentNo: 1 },
             update: { currentNo: { increment: 1 } },
         })
         const customerCode = customer.code.trim().toUpperCase().replace(/[^A-Z0-9]/g, '')
         return `BH${period}${String(sequence.currentNo).padStart(4, '0')}${customerCode}`
+    }
+
+    /**
+     * Số nháp "N<stt>" của đơn lẻ: một dãy chạy mãi, không theo tháng, không gắn mã khách.
+     * Nháp gộp/xóa làm dãy N nhảy số cũng không sao — số chính thức là số BH.
+     */
+    async generateDraftNo(db: Prisma.TransactionClient | PrismaService = this.prisma) {
+        const sequence = await db.documentSequence.upsert({
+            where: { moduleCode_period: { moduleCode: 'SALES_ORDER_DRAFT', period: 'ALL' } },
+            create: { moduleCode: 'SALES_ORDER_DRAFT', period: 'ALL', currentNo: 1 },
+            update: { currentNo: { increment: 1 } },
+        })
+        return `N${sequence.currentNo}`
     }
 
     /** Quantity ordered by the customer versus quantity actually purchased. */
@@ -314,6 +343,28 @@ export class SalesOrdersService {
     }
 
     private mapOrder(order: any) {
+        // Lượng đã xuất thật theo dòng (lệnh xuất cấp đơn đã ghi nhận) và phần khách đã trả lại.
+        // Màn điều chỉnh dựa vào đây: dòng đã xuất thì tăng → xuất bổ sung, giảm → nhập trả.
+        const issuedByLine = new Map<string, Prisma.Decimal>()
+        const returnedByLine = new Map<string, Prisma.Decimal>()
+        for (const delivery of order.deliveries ?? []) {
+            if (delivery.status !== 'POSTED') continue
+            for (const line of delivery.lines ?? []) {
+                if (!line.salesOrderLineId) continue
+                issuedByLine.set(
+                    line.salesOrderLineId,
+                    (issuedByLine.get(line.salesOrderLineId) ?? new Prisma.Decimal(0)).plus(line.actualQty ?? 0),
+                )
+                const returned = (line.returnLines ?? []).reduce(
+                    (sum: Prisma.Decimal, row: any) => sum.plus(row.actualQty ?? 0),
+                    new Prisma.Decimal(0),
+                )
+                returnedByLine.set(
+                    line.salesOrderLineId,
+                    (returnedByLine.get(line.salesOrderLineId) ?? new Prisma.Decimal(0)).plus(returned),
+                )
+            }
+        }
         return {
             ...order,
             lines: (order.lines ?? []).map((line: any) => {
@@ -323,6 +374,8 @@ export class SalesOrdersService {
                 )
                 return {
                     ...line,
+                    issuedQty: (issuedByLine.get(line.id) ?? new Prisma.Decimal(0)).toString(),
+                    returnedQty: (returnedByLine.get(line.id) ?? new Prisma.Decimal(0)).toString(),
                     purchaseProgress: {
                         allocatedQty: allocatedQty.toString(),
                         remainingQty: Prisma.Decimal.max(
@@ -358,6 +411,7 @@ export class SalesOrdersService {
                 ? {
                       OR: [
                           { orderNo: { contains: keyword, mode: 'insensitive' } },
+                          { draftNo: { contains: keyword, mode: 'insensitive' } },
                           { customer: { name: { contains: keyword, mode: 'insensitive' } } },
                       ],
                   }
@@ -390,6 +444,7 @@ export class SalesOrdersService {
                 ? {
                       OR: [
                           { orderNo: { contains: keyword, mode: 'insensitive' } },
+                          { draftNo: { contains: keyword, mode: 'insensitive' } },
                           { customer: { name: { contains: keyword, mode: 'insensitive' } } },
                       ],
                   }
