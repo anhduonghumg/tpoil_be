@@ -3,6 +3,7 @@ import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { createHash, randomUUID } from 'crypto'
 import { RedisSerialExecutor } from '../queue/redis-serial-executor'
 import { amountInWords } from './amount-in-words'
+import { DEFAULT_ADJUST_REPLACE_REASON } from './adjust-replace-reasons'
 
 export type MisaInvoiceLine = {
     lineNo: number
@@ -34,12 +35,17 @@ export type MisaPublishRequest = {
     taxTotal: string
     grandTotal: string
     lines: MisaInvoiceLine[]
-    /** Chỉ có ở hóa đơn điều chỉnh: hóa đơn gốc bị điều chỉnh và chiều tăng/giảm. */
+    /** Chỉ có ở hóa đơn điều chỉnh / thay thế: hóa đơn bị điều chỉnh hoặc bị thay thế. */
     adjustment?: MisaAdjustmentReference
 }
 
 export type MisaAdjustmentReference = {
-    direction: 'INCREASE' | 'DECREASE'
+    /** Mặc định ADJUSTMENT (ReferenceType 2); REPLACEMENT gửi ReferenceType 1. */
+    kind?: 'ADJUSTMENT' | 'REPLACEMENT'
+    /** Chỉ hóa đơn điều chỉnh có chiều; hóa đơn thay thế mang đủ số tiền, luôn dương. */
+    direction?: 'INCREASE' | 'DECREASE'
+    /** Mã lý do theo quy định CQT (adjust-replace-reasons.ts); MISA bắt buộc. */
+    reasonCode?: number | null
     originalInvoiceNo: string
     originalTemplateNo: string
     originalSerial: string
@@ -69,6 +75,7 @@ export type MisaStatusResult = {
     invoiceNo?: string
     templateNo?: string
     serial?: string
+    misaTransactionId?: string
     raw?: unknown
 }
 
@@ -77,6 +84,19 @@ const RETRYABLE_ERROR_CODES = new Set(['InvoiceDuplicated', 'InvoiceNumberNotCon
 
 export function isRetryableMisaError(errorCode?: string | null) {
     return !!errorCode && RETRYABLE_ERROR_CODES.has(errorCode)
+}
+
+/**
+ * Tách mẫu số và ký hiệu của hóa đơn gốc theo đúng dạng MISA nhận (NĐ 123): mẫu số 1 ký tự
+ * ("1"), ký hiệu 6 ký tự ("C26TPL"). MISA trả về khi phát hành có lúc gộp cả hai thành
+ * "1C26TPL" — gửi nguyên chuỗi đó làm OrgInvSeries thì bị từ chối Invalid_[Invoice.OrgInvSeries].
+ */
+export function splitInvoiceSeries(templateNo: string | null | undefined, serial: string | null | undefined) {
+    const raw = (serial ?? '').trim()
+    if (/^\d[A-Z0-9]{6}$/i.test(raw)) {
+        return { templateNo: (templateNo ?? '').trim() || raw[0], series: raw.slice(1) }
+    }
+    return { templateNo: (templateNo ?? '').trim(), series: raw }
 }
 
 /** MISA wraps every payload as a JSON *string* inside the envelope; unwrap defensively. */
@@ -359,15 +379,17 @@ export class MisaClientService {
      */
     private adjustmentReferenceFields(reference?: MisaAdjustmentReference) {
         if (!reference) return {}
+        const { templateNo, series } = splitInvoiceSeries(reference.originalTemplateNo, reference.originalSerial)
         return {
-            ReferenceType: 2,
+            ReferenceType: reference.kind === 'REPLACEMENT' ? 1 : 2,
             // Hệ thống chỉ phát hành hóa đơn điện tử theo NĐ 123.
             OrgInvoiceType: 1,
-            OrgInvTemplateNo: reference.originalTemplateNo,
-            OrgInvSeries: reference.originalSerial,
+            OrgInvTemplateNo: templateNo,
+            OrgInvSeries: series,
             OrgInvNo: reference.originalInvoiceNo,
             OrgInvDate: reference.originalInvoiceDate,
             InvoiceNote: reference.note,
+            AdjustReplaceReasonCode: reference.reasonCode ?? DEFAULT_ADJUST_REPLACE_REASON,
         }
     }
 
@@ -498,7 +520,7 @@ export class MisaClientService {
                 ok: false,
                 errorCode: 'MISA_ADJUSTMENT_NOT_VERIFIED',
                 errorMessage:
-                    'Phát hành hóa đơn điều chỉnh qua MISA chưa được kiểm chứng. Thử trên môi trường TEST rồi đặt MISA_ADJUSTMENT_VERIFIED=1, hoặc lập hóa đơn điều chỉnh trực tiếp trên meInvoice.',
+                    'Phát hành hóa đơn điều chỉnh / thay thế qua MISA chưa được kiểm chứng. Thử trên môi trường TEST rồi đặt MISA_ADJUSTMENT_VERIFIED=1, hoặc lập trực tiếp trên meInvoice.',
                 transactionId: request.transactionId,
             }
         }
@@ -579,7 +601,9 @@ export class MisaClientService {
         }
         const created = parseEmbedded<MisaResultItem[]>(body?.createInvoiceResult)?.[0]
         const published = parseEmbedded<MisaResultItem[]>(body?.publishInvoiceResult)?.[0]
-        const failed = [created, published].find((item) => item && item.Success === false)
+        // MISA không phải lúc nào cũng gửi `Success`: có khi chỉ có ErrorCode trong từng dòng
+        // (ví dụ Invalid_[Invoice.OrgInvSeries]) trong khi vỏ ngoài vẫn success: true.
+        const failed = [created, published].find((item) => item && (item.Success === false || Boolean(item.ErrorCode)))
         if (failed) {
             return {
                 ok: false,
@@ -599,6 +623,17 @@ export class MisaClientService {
                 errorCode: 'MISA_NOT_PUBLISHED',
                 errorMessage:
                     'MISA mới lập hóa đơn chứ chưa phát hành (không có publishInvoiceResult). Kiểm tra mẫu số và ký hiệu đã đăng ký tờ khai chưa.',
+                httpStatus,
+                raw,
+            }
+        }
+
+        // Phát hành xong thì phải có số hóa đơn. Không có số = chưa ra, không được ghi ISSUED.
+        if (kind === 'publish' && !published?.InvNo) {
+            return {
+                ok: false,
+                errorCode: 'MISA_NO_INVOICE_NUMBER',
+                errorMessage: 'MISA không trả số hóa đơn — hóa đơn chưa được phát hành.',
                 httpStatus,
                 raw,
             }
@@ -646,19 +681,35 @@ export class MisaClientService {
         if (cfg.mock) {
             return this.mockPublished.get(transactionId) ?? { published: false }
         }
-        // POST {BaseURL}/invoice/status takes a BARE ARRAY of RefIDs — looked up by our own
-        // key, which is why that key must exist before the first publish attempt.
-        const { ok, raw } = await this.call(cfg, '/invoice/status', [transactionId])
+        // POST {BaseURL}/invoice/status nhận MẢNG RefID trần — tra bằng khóa của mình, nên khóa
+        // phải có trước lần gửi đầu. Bắt buộc `inputType=2` (mặc định 1 = mã tra cứu MISA) và
+        // `invoiceWithCode=true` với hóa đơn có mã CQT (ký hiệu bắt đầu bằng C); thiếu một trong
+        // hai MISA luôn trả mảng rỗng, và lần thử lại sẽ gửi phát hành lần nữa.
+        const withCode = splitInvoiceSeries(cfg.templateNo, cfg.serial).series.toUpperCase().startsWith('C')
+        const { ok, raw } = await this.call(
+            cfg,
+            `/invoice/status?inputType=2&invoiceWithCode=${withCode ? 'true' : 'false'}`,
+            [transactionId],
+        )
         const body = raw as { success?: boolean; data?: unknown } | null
         const records = parseEmbedded<
-            Array<{ InvNo?: string; InvTemplateNo?: string; InvSeries?: string }>
+            Array<{
+                InvNo?: string
+                InvTemplateNo?: string
+                InvTempl?: string
+                InvSeries?: string
+                TransactionID?: string
+                IsDelete?: boolean
+            }>
         >(body?.data)
         const record = records?.[0]
         if (!ok || !record) return { published: false, raw }
         return {
-            published: !!record.InvNo,
+            published: !!record.InvNo && !record.IsDelete,
             invoiceNo: record.InvNo,
-            templateNo: record.InvTemplateNo,
+            // Mã tra cứu MISA — cần cho xem PDF; luồng khôi phục trước đây bỏ mất mã này.
+            misaTransactionId: record.TransactionID || undefined,
+            templateNo: record.InvTemplateNo ?? record.InvTempl,
             serial: record.InvSeries,
             raw,
         }

@@ -7,6 +7,7 @@ import {
     ReservationStatus,
     RestrictionEventType,
     RestrictionStatus,
+    SalesOrderKind,
 } from '@prisma/client'
 
 type DecimalLike = Prisma.Decimal | number | string
@@ -32,6 +33,12 @@ export type InventoryPostingSource = {
 }
 
 type RestrictionKind = 'PENDING_RELEASE' | 'BLOCK'
+
+/** Phần giữ là "hàng khách gửi": đơn lô khách chưa rút (phiếu rút đang xuất thì không còn là hàng gửi). */
+const CONSIGNED_RESERVATION_WHERE = {
+    withdrawalRequestLineId: null,
+    reservation: { withdrawalRequestId: null, salesOrder: { kind: SalesOrderKind.LOT } },
+} satisfies Prisma.InventoryReservationLineWhereInput
 
 @Injectable()
 export class InventoryCoreService {
@@ -84,13 +91,19 @@ export class InventoryCoreService {
         const zero = new Prisma.Decimal(0)
         const lotIds = [...new Set(inventoryLotIds)]
         if (!lotIds.length) {
-            return () => ({ reserved: zero, pending: zero, blocked: zero, unavailable: zero })
+            return () => ({ reserved: zero, consigned: zero, pending: zero, blocked: zero, unsellable: zero, unavailable: zero })
         }
         const activeStatuses = [RestrictionStatus.ACTIVE, RestrictionStatus.PARTIALLY_RELEASED]
-        const [reserved, pending, blocked] = await Promise.all([
+        const [reserved, consigned, pending, blocked] = await Promise.all([
             tx.inventoryReservationLine.groupBy({
                 by: ['inventoryLotId', 'warehouseId', 'ownerPartyId'],
                 where: { inventoryLotId: { in: lotIds }, activeActualQty: { gt: 0 } },
+                _sum: { activeActualQty: true },
+            }),
+            // Hàng khách gửi: phần giữ của đơn lô khách chưa rút (không tính phiếu rút đang xuất).
+            tx.inventoryReservationLine.groupBy({
+                by: ['inventoryLotId', 'warehouseId', 'ownerPartyId'],
+                where: { inventoryLotId: { in: lotIds }, activeActualQty: { gt: 0 }, ...CONSIGNED_RESERVATION_WHERE },
                 _sum: { activeActualQty: true },
             }),
             tx.inventoryPendingRelease.groupBy({
@@ -123,6 +136,7 @@ export class InventoryCoreService {
             }>,
         ) => new Map(rows.map((row) => [key(row), this.decimal(row._sum.activeActualQty)]))
         const reservedByKey = toMap(reserved)
+        const consignedByKey = toMap(consigned)
         const pendingByKey = toMap(pending)
         const blockedByKey = toMap(blocked)
 
@@ -131,13 +145,195 @@ export class InventoryCoreService {
             const reservedQty = reservedByKey.get(rowKey) ?? zero
             const pendingQty = pendingByKey.get(rowKey) ?? zero
             const blockedQty = blockedByKey.get(rowKey) ?? zero
+            const consignedQty = consignedByKey.get(rowKey) ?? zero
             return {
                 reserved: reservedQty,
+                consigned: consignedQty,
                 pending: pendingQty,
                 blocked: blockedQty,
+                // Không bán/giữ được nữa: đã giữ cho đơn hoặc bị khóa. Hàng chờ mở xuất vẫn bán được.
+                unsellable: reservedQty.plus(blockedQty),
+                // Không còn tự do để XUẤT (chuyển kho, xuất bán…). Phần giữ được tính trên hàng đã mở
+                // xuất trước, nên phần tự do xuất được = tồn − khóa − chờ mở xuất − đã giữ.
                 unavailable: reservedQty.plus(pendingQty).plus(blockedQty),
             }
         }
+    }
+
+    /**
+     * Tách tồn một lô (tại một kho, một chủ hàng) thành các trạng thái tồn. Phần giữ được tính
+     * trên hàng đã mở xuất của lô trước (đơn lẻ trước, rồi đơn lô); chỉ phần giữ vượt hàng đã
+     * mở xuất mới nằm trên hàng chờ mở xuất (bán rồi nhưng chưa xuất được).
+     */
+    splitLot(lot: {
+        onHand: DecimalLike
+        reserved: DecimalLike
+        consigned: DecimalLike
+        pending: DecimalLike
+        blocked: DecimalLike
+    }) {
+        const onHand = this.decimal(lot.onHand)
+        const reserved = this.decimal(lot.reserved)
+        const consigned = Prisma.Decimal.min(this.decimal(lot.consigned), reserved)
+        const reservedOrder = reserved.minus(consigned)
+        const pending = this.decimal(lot.pending)
+        const blocked = this.decimal(lot.blocked)
+        const releasedPart = Prisma.Decimal.max(onHand.minus(blocked).minus(pending), 0)
+        const reservedOrderAwaitingRelease = Prisma.Decimal.max(reservedOrder.minus(releasedPart), 0)
+        const consignedAwaitingRelease = Prisma.Decimal.max(
+            consigned.minus(Prisma.Decimal.max(releasedPart.minus(reservedOrder), 0)),
+            0,
+        )
+        const awaitingIssueRelease = Prisma.Decimal.max(
+            pending.minus(reservedOrderAwaitingRelease).minus(consignedAwaitingRelease),
+            0,
+        )
+        const available = Prisma.Decimal.max(onHand.minus(blocked).minus(reserved).minus(awaitingIssueRelease), 0)
+        return {
+            onHandQty: onHand,
+            /** Khả dụng: bán được, xuất được. */
+            availableQty: available,
+            /** Chờ mở xuất (chưa có đơn giữ): bán được, chưa xuất được. */
+            awaitingIssueReleaseQty: awaitingIssueRelease,
+            /** Đã giữ cho đơn (đơn lẻ, phiếu rút): không bán nữa, chờ xuất. */
+            reservedOrderQty: reservedOrder,
+            /** Trong đó phần nằm trên hàng chờ mở xuất — chưa xuất được. */
+            reservedOrderAwaitingReleaseQty: reservedOrderAwaitingRelease,
+            /** Hàng khách gửi (đơn lô chưa rút): không bán, không xuất cho đơn khác. */
+            customerConsignedQty: consigned,
+            blockedQty: blocked,
+            pendingTotalQty: pending,
+            /** Được bán = khả dụng + chờ mở xuất chưa giữ. */
+            sellableQty: available.plus(awaitingIssueRelease),
+            /** Được xuất = khả dụng + đã giữ cho đơn trên hàng đã mở xuất. */
+            issuableQty: available.plus(reservedOrder).minus(reservedOrderAwaitingRelease),
+        }
+    }
+
+    /**
+     * Trạng thái tồn theo kho × mặt hàng × chủ hàng — nguồn số duy nhất cho mọi màn tồn/báo cáo.
+     * Tồn thực = khả dụng + chờ mở xuất (chưa giữ) + đã giữ cho đơn + hàng khách gửi + bị khóa.
+     *  - Khả dụng: bán được, xuất được.
+     *  - Chờ mở xuất: bán được, chưa xuất được (phần chưa có đơn giữ).
+     *  - Đã giữ cho đơn: đơn lẻ/đơn rút đã duyệt, chờ xuất (phần nằm trên hàng chờ mở xuất chưa xuất được).
+     *  - Hàng khách gửi: đơn lô khách chưa rút — không bán, không xuất cho đơn khác.
+     *  - Bị khóa.
+     * Tính theo từng lô vì phần giữ chỉ chồng lên phần chờ mở xuất trong cùng một lô.
+     */
+    async stockStates(
+        db: Prisma.TransactionClient,
+        filter: { warehouseIds?: string[]; productIds?: string[]; ownerPartyIds?: string[] } = {},
+    ) {
+        const zero = new Prisma.Decimal(0)
+        const where = {
+            ...(filter.warehouseIds ? { warehouseId: { in: filter.warehouseIds } } : {}),
+            ...(filter.productIds ? { productId: { in: filter.productIds } } : {}),
+            ...(filter.ownerPartyIds ? { ownerPartyId: { in: filter.ownerPartyIds } } : {}),
+        }
+        const activeStatuses = [RestrictionStatus.ACTIVE, RestrictionStatus.PARTIALLY_RELEASED]
+        const [stock, reservations, pending, blocked] = await Promise.all([
+            db.stockBalance.findMany({
+                where: { ...where, actualQty: { gt: 0 } },
+                select: { warehouseId: true, productId: true, ownerPartyId: true, inventoryLotId: true, actualQty: true },
+            }),
+            db.inventoryReservationLine.findMany({
+                where: { ...where, activeActualQty: { gt: 0 } },
+                select: {
+                    warehouseId: true,
+                    productId: true,
+                    ownerPartyId: true,
+                    inventoryLotId: true,
+                    activeActualQty: true,
+                    withdrawalRequestLineId: true,
+                    reservation: { select: { withdrawalRequestId: true, salesOrder: { select: { kind: true } } } },
+                },
+            }),
+            db.inventoryPendingRelease.groupBy({
+                by: ['warehouseId', 'productId', 'ownerPartyId', 'inventoryLotId'],
+                where: { ...where, status: { in: activeStatuses }, activeActualQty: { gt: 0 } },
+                _sum: { activeActualQty: true },
+            }),
+            db.inventoryBlock.groupBy({
+                by: ['warehouseId', 'productId', 'ownerPartyId', 'inventoryLotId'],
+                where: { ...where, status: { in: activeStatuses }, activeActualQty: { gt: 0 } },
+                _sum: { activeActualQty: true },
+            }),
+        ])
+        type Lot = {
+            balanceKey: string
+            onHand: Prisma.Decimal
+            reservedOrder: Prisma.Decimal
+            reservedLot: Prisma.Decimal
+            pending: Prisma.Decimal
+            blocked: Prisma.Decimal
+        }
+        const lots = new Map<string, Lot>()
+        const lotOf = (row: { warehouseId: string; productId: string; ownerPartyId: string; inventoryLotId: string | null }) => {
+            const balanceKey = this.availabilityKey(row.warehouseId, row.productId, row.ownerPartyId)
+            const key = `${balanceKey}:${row.inventoryLotId ?? '-'}`
+            let lot = lots.get(key)
+            if (!lot) {
+                lot = { balanceKey, onHand: zero, reservedOrder: zero, reservedLot: zero, pending: zero, blocked: zero }
+                lots.set(key, lot)
+            }
+            return lot
+        }
+        for (const row of stock) lotOf(row).onHand = lotOf(row).onHand.plus(row.actualQty)
+        for (const row of reservations) {
+            const lot = lotOf(row)
+            const customerConsigned =
+                row.reservation.salesOrder?.kind === SalesOrderKind.LOT &&
+                !row.reservation.withdrawalRequestId &&
+                !row.withdrawalRequestLineId
+            if (customerConsigned) lot.reservedLot = lot.reservedLot.plus(row.activeActualQty)
+            else lot.reservedOrder = lot.reservedOrder.plus(row.activeActualQty)
+        }
+        for (const row of pending) lotOf(row).pending = lotOf(row).pending.plus(row._sum.activeActualQty ?? 0)
+        for (const row of blocked) lotOf(row).blocked = lotOf(row).blocked.plus(row._sum.activeActualQty ?? 0)
+
+        const empty = () => this.splitLot({ onHand: 0, reserved: 0, consigned: 0, pending: 0, blocked: 0 })
+        type State = ReturnType<typeof empty>
+        const result = new Map<string, State>()
+        for (const lot of lots.values()) {
+            const split = this.splitLot({
+                onHand: lot.onHand,
+                reserved: lot.reservedOrder.plus(lot.reservedLot),
+                consigned: lot.reservedLot,
+                pending: lot.pending,
+                blocked: lot.blocked,
+            })
+            const state = result.get(lot.balanceKey)
+            if (!state) {
+                result.set(lot.balanceKey, split)
+                continue
+            }
+            for (const field of Object.keys(split) as Array<keyof State>) {
+                state[field] = state[field].plus(split[field])
+            }
+        }
+        return {
+            key: (warehouseId: string, productId: string, ownerPartyId: string) =>
+                this.availabilityKey(warehouseId, productId, ownerPartyId),
+            get: (warehouseId: string, productId: string, ownerPartyId: string) =>
+                result.get(this.availabilityKey(warehouseId, productId, ownerPartyId)) ?? empty(),
+            entries: () => [...result.entries()],
+        }
+    }
+
+    /**
+     * Lượng một đơn được xuất từ một lô: tồn lô − khóa − chờ mở xuất − phần đơn khác đang giữ.
+     * Phần giữ được tính trên hàng đã mở xuất trước; lô chờ mở xuất toàn bộ thì không xuất được gì.
+     */
+    issuableForOrder(
+        actualQty: DecimalLike,
+        restriction: { reserved: Prisma.Decimal; pending: Prisma.Decimal; blocked: Prisma.Decimal },
+        ownHeld: DecimalLike = 0,
+    ) {
+        const othersReserved = Prisma.Decimal.max(restriction.reserved.minus(this.decimal(ownHeld)), 0)
+        return Prisma.Decimal.max(
+            this.decimal(actualQty).minus(restriction.blocked).minus(restriction.pending).minus(othersReserved),
+            0,
+        )
     }
 
     private aggregateLines(lines: InventoryPostingLineInput[]) {
@@ -187,12 +383,15 @@ export class InventoryCoreService {
         const reserved = this.decimal(balance.reservedActualQty)
         const pending = this.decimal(balance.pendingActualQty)
         const blocked = this.decimal(balance.blockedActualQty)
-        const available = onHand.minus(reserved).minus(pending).minus(blocked)
+        // Hàng chờ mở xuất vẫn được giữ cho đơn (bán được, chưa xuất được) nên phần giữ và phần chờ
+        // mở xuất chồng lên nhau: mỗi phần cộng khóa không được vượt tồn thực tế.
+        const available = onHand.minus(reserved).minus(blocked)
+        const issuable = onHand.minus(pending).minus(blocked)
 
-        if ([onHand, reserved, pending, blocked, available].some((value) => value.isNegative())) {
+        if ([onHand, reserved, pending, blocked, available, issuable].some((value) => value.isNegative())) {
             throw new ConflictException({
                 code: 'INVENTORY_AVAILABILITY_INVARIANT_VIOLATION',
-                message: 'Tổng giữ hàng, chờ giải phóng và khóa không được vượt tồn thực tế.',
+                message: 'Lượng giữ hàng (hoặc chờ mở xuất) cộng khóa không được vượt tồn thực tế.',
                 onHand: onHand.toString(),
                 reserved: reserved.toString(),
                 pending: pending.toString(),
@@ -212,8 +411,13 @@ export class InventoryCoreService {
             const reservedV15 = this.decimal(balance.reservedV15Qty)
             const pendingV15 = this.decimal(balance.pendingV15Qty)
             const blockedV15 = this.decimal(balance.blockedV15Qty)
-            const availableV15 = onHandV15.minus(reservedV15).minus(pendingV15).minus(blockedV15)
-            if ([onHandV15, reservedV15, pendingV15, blockedV15, availableV15].some((value) => value.isNegative())) {
+            const availableV15 = onHandV15.minus(reservedV15).minus(blockedV15)
+            const issuableV15 = onHandV15.minus(pendingV15).minus(blockedV15)
+            if (
+                [onHandV15, reservedV15, pendingV15, blockedV15, availableV15, issuableV15].some((value) =>
+                    value.isNegative(),
+                )
+            ) {
                 throw new ConflictException({
                     code: 'INVENTORY_V15_AVAILABILITY_INVARIANT_VIOLATION',
                     message: 'Tổng giữ hàng, chờ giải phóng và khóa theo V15 không được vượt tồn thực tế.',
@@ -336,6 +540,33 @@ export class InventoryCoreService {
                     ownerPartyId: line.ownerPartyId,
                     inventoryLotId: line.inventoryLotId,
                 })
+            }
+            // Hàng chờ mở xuất bán được nhưng chưa được xuất: lần xuất nào làm tồn lô thấp hơn
+            // phần chờ mở xuất của chính lô đó đều bị chặn, kể cả khi tổng kho còn đủ.
+            if (this.decimal(line.actualQtyDelta).isNegative()) {
+                const held = await tx.inventoryPendingRelease.aggregate({
+                    where: {
+                        warehouseId: line.warehouseId,
+                        ownerPartyId: line.ownerPartyId,
+                        inventoryLotId: line.inventoryLotId,
+                        status: { in: [RestrictionStatus.ACTIVE, RestrictionStatus.PARTIALLY_RELEASED] },
+                        activeActualQty: { gt: 0 },
+                    },
+                    _sum: { activeActualQty: true },
+                })
+                const heldQty = this.decimal(held._sum.activeActualQty)
+                if (actualQty.lessThan(heldQty)) {
+                    const lot = await tx.inventoryLot.findUnique({
+                        where: { id: line.inventoryLotId },
+                        select: { lotNo: true },
+                    })
+                    throw new ConflictException({
+                        code: 'INVENTORY_LOT_AWAITING_ISSUE_RELEASE',
+                        message: `Lô ${lot?.lotNo ?? ''} còn ${heldQty.toString()} chờ mở xuất (bán được nhưng chưa được xuất kho). Quản lý kho cần mở xuất trước.`,
+                        inventoryLotId: line.inventoryLotId,
+                        heldQty: heldQty.toString(),
+                    })
+                }
             }
 
             await tx.stockBalance.update({

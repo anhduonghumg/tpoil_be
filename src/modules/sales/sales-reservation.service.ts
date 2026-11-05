@@ -109,6 +109,8 @@ export class SalesReservationService {
             purchaseOrderLineIds?: string[]
         },
         lock = true,
+        /** SELL: giữ cho đơn — hàng chờ mở xuất vẫn giữ được. ISSUE: sắp xuất — chỉ lấy hàng đã mở xuất. */
+        purpose: 'SELL' | 'ISSUE' = 'SELL',
     ) {
         if (Boolean(key.warehouseId) === Boolean(key.warehouseAreaId)) {
             throw new BadRequestException('FIFO_LOCATION_SCOPE_INVALID')
@@ -172,7 +174,9 @@ export class SalesReservationService {
         return stock.map((row) => ({
             ...row,
             availableQty: Prisma.Decimal.max(
-                new Prisma.Decimal(row.actualQty).minus(restrictions(row).unavailable),
+                new Prisma.Decimal(row.actualQty).minus(
+                    purpose === 'SELL' ? restrictions(row).unsellable : restrictions(row).unavailable,
+                ),
                 0,
             ),
         }))
@@ -343,13 +347,19 @@ export class SalesReservationService {
         let missing = requestedQty
         let lineNo = args.startLineNo
         const allocations: ReserveLotOutcome[] = []
-        const candidates = await this.fifoLots(tx, {
-            warehouseId: args.warehouseId,
-            productId: args.productId,
-            ownerPartyId: args.ownerPartyId,
-            supplySource: args.supplySource,
-            supplierPartyId: args.supplierPartyId ?? undefined,
-        })
+        // Phiếu rút/xuất bổ sung giữ hàng để xuất ngay: chỉ lấy lô đã được mở xuất.
+        const candidates = await this.fifoLots(
+            tx,
+            {
+                warehouseId: args.warehouseId,
+                productId: args.productId,
+                ownerPartyId: args.ownerPartyId,
+                supplySource: args.supplySource,
+                supplierPartyId: args.supplierPartyId ?? undefined,
+            },
+            true,
+            'ISSUE',
+        )
         for (const candidate of candidates) {
             if (!missing.greaterThan(0)) break
             if (

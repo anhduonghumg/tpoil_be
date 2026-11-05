@@ -35,7 +35,7 @@ export class RbacAdminService {
             this.prisma.role.count({ where }),
             this.prisma.role.findMany({
                 where,
-                orderBy: [{ createdAt: 'desc' }],
+                orderBy: [{ name: 'asc' }],
                 skip,
                 take: pageSize,
                 select: {
@@ -45,7 +45,15 @@ export class RbacAdminService {
                     desc: true,
                     createdAt: true,
                     updatedAt: true,
-                    _count: { select: { bindings: true } },
+                    _count: { select: { bindings: true, perms: true } },
+                    // Mã quyền để màn danh sách tính phân hệ mà vai trò mở được.
+                    perms: { select: { permission: { select: { code: true } } } },
+                    // Vài người đang mang vai trò, để bảng hiện tên thay vì chỉ một con số.
+                    bindings: {
+                        take: 5,
+                        orderBy: { createdAt: 'asc' },
+                        select: { user: { select: { id: true, username: true, name: true } } },
+                    },
                 },
             }),
         ])
@@ -60,6 +68,9 @@ export class RbacAdminService {
                 name: r.name,
                 desc: r.desc,
                 userCount: r._count.bindings,
+                permissionCount: r._count.perms,
+                permissionCodes: r.perms.map((rolePermission) => rolePermission.permission.code),
+                users: r.bindings.map((binding) => binding.user),
                 createdAt: r.createdAt,
                 updatedAt: r.updatedAt,
             })),

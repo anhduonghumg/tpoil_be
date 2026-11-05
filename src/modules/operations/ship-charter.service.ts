@@ -42,6 +42,17 @@ import {
     VesselListQueryDto,
 } from './dto/operations.dto'
 import { CustomersService } from 'src/modules/customers/customers.service'
+import {
+    NotificationOutboxService,
+    type WorkItemResolveTarget,
+} from 'src/modules/notifications/notification-outbox.service'
+
+/** Việc "đăng ký bảo hiểm/giám định" của vận hành trên một lệnh thuê tàu. */
+const charterCostsTaskTarget = (charterOrderId: string): WorkItemResolveTarget => ({
+    sourceType: 'SHIP_CHARTER_ORDER',
+    sourceId: charterOrderId,
+    actions: ['REGISTER_CHARTER_COSTS', 'VIEW_SHIP_CHARTER_ORDER'],
+})
 import { vnDateKey } from 'src/common/utils/date.utils'
 
 const SHIP_OWNER_ROLES = [PartyRoleType.SHIP_OWNER, PartyRoleType.SEA_CARRIER] as const
@@ -62,6 +73,7 @@ export class ShipCharterService {
     constructor(
         private readonly prisma: PrismaService,
         private readonly customers: CustomersService,
+        private readonly notificationOutbox: NotificationOutboxService,
     ) {}
 
     private page(q: PageQueryDto) {
@@ -281,14 +293,21 @@ export class ShipCharterService {
         throw error
     }
 
+    /**
+     * Bản hiện hành của một loại hồ sơ: bản còn hạn xa nhất (gia hạn thì bản mới luôn có hạn xa hơn),
+     * hòa thì bản cấp sau, rồi bản nhập sau. Không so ngày cấp với ngày nhập máy: bản cũ thiếu ngày cấp
+     * từng bị coi là "mới" hơn bản gia hạn có ngày cấp đầu năm.
+     */
     private latestDocument(documents: VesselDocument[], documentType: VesselDocumentType) {
+        const time = (value?: Date | null) => (value ? value.getTime() : -Infinity)
         return documents
             .filter((document) => document.documentType === documentType)
-            .sort((left, right) => {
-                const leftTime = (left.issuedDate ?? left.createdAt).getTime()
-                const rightTime = (right.issuedDate ?? right.createdAt).getTime()
-                return rightTime - leftTime || right.createdAt.getTime() - left.createdAt.getTime()
-            })[0]
+            .sort(
+                (left, right) =>
+                    time(right.expiredDate) - time(left.expiredDate) ||
+                    time(right.issuedDate) - time(left.issuedDate) ||
+                    right.createdAt.getTime() - left.createdAt.getTime(),
+            )[0]
     }
 
     private buildDocumentCheck(vesselId: string, documents: VesselDocument[], documentFileUrl?: string | null) {
@@ -515,6 +534,8 @@ export class ShipCharterService {
     async listContracts(q: PageQueryDto) {
         const where: Prisma.ShipCharterContractWhereInput = {
             ...(q.status ? { status: q.status as ShipCharterContractStatus } : {}),
+            ...(q.contractNo?.trim() ? { contractNo: { contains: q.contractNo.trim(), mode: 'insensitive' } } : {}),
+            ...(q.ownerName?.trim() ? { owner: { name: { contains: q.ownerName.trim(), mode: 'insensitive' } } } : {}),
             ...(q.keyword
                 ? {
                       OR: [
@@ -594,7 +615,12 @@ export class ShipCharterService {
     async listAppendices(q: PageQueryDto & { contractId?: string }) {
         const where: Prisma.ShipCharterAppendixWhereInput = {
             ...(q.contractId ? { contractId: q.contractId } : {}),
-            ...(q.keyword ? { appendixNo: { contains: q.keyword, mode: 'insensitive' } } : {}),
+            ...((q.keyword?.trim() || q.appendixNo?.trim()) ? { AND: [
+                ...(q.keyword?.trim() ? [{ appendixNo: { contains: q.keyword.trim(), mode: 'insensitive' as const } }] : []),
+                ...(q.appendixNo?.trim() ? [{ appendixNo: { contains: q.appendixNo.trim(), mode: 'insensitive' as const } }] : []),
+            ] } : {}),
+            ...(q.contractNo?.trim() ? { contract: { contractNo: { contains: q.contractNo.trim(), mode: 'insensitive' } } } : {}),
+            ...(q.vesselName?.trim() ? { vessel: { name: { contains: q.vesselName.trim(), mode: 'insensitive' } } } : {}),
         }
         const [items, total] = await this.prisma.$transaction([
             this.prisma.shipCharterAppendix.findMany({
@@ -985,6 +1011,15 @@ export class ShipCharterService {
     }
 
     async changeOrderStatus(id: string, status: ShipCharterOrderStatus, overrideDocumentCheck = false) {
+        const updated = await this.changeOrderStatusTx(id, status, overrideDocumentCheck)
+        // Lệnh vừa xác nhận: chi phí tàu tự sang hồ sơ TERM (không phải nhớ bấm tay).
+        if (status === ShipCharterOrderStatus.CONFIRMED && updated.purchaseOrderId) {
+            await this.postCostsToTerm(id)
+        }
+        return updated
+    }
+
+    private async changeOrderStatusTx(id: string, status: ShipCharterOrderStatus, overrideDocumentCheck: boolean) {
         return this.prisma.$transaction(async (tx) => {
             const row = await tx.shipCharterOrder.findUnique({
                 where: { id },
@@ -1065,8 +1100,68 @@ export class ShipCharterService {
                     })
                 }
             }
+            if (status === ShipCharterOrderStatus.COMPLETED || status === ShipCharterOrderStatus.CANCELLED) {
+                await this.notificationOutbox.resolveWorkItems([charterCostsTaskTarget(id)], tx)
+            }
+            if (status === ShipCharterOrderStatus.CANCELLED) {
+                // Hủy lệnh thì chi phí đã đẩy sang TERM cũng hủy theo.
+                const [insurances, inspections, agents] = await Promise.all([
+                    tx.shipCharterInsurance.findMany({ where: { charterOrderId: id }, select: { id: true } }),
+                    tx.shipCharterInspection.findMany({ where: { charterOrderId: id }, select: { id: true } }),
+                    tx.shippingAgentRegistration.findMany({ where: { charterOrderId: id }, select: { id: true } }),
+                ])
+                const sourceIds = [id, ...insurances, ...inspections, ...agents].map((x) => (typeof x === 'string' ? x : x.id))
+                const lines = await tx.termLogisticsCostLine.findMany({
+                    where: { operationsSourceId: { in: sourceIds }, operationsSourceType: { not: null } },
+                    select: { logisticsCostId: true },
+                })
+                if (lines.length) {
+                    await tx.termLogisticsCost.updateMany({
+                        where: { id: { in: lines.map((x) => x.logisticsCostId) }, status: { not: TermLogisticsCostStatus.VOID } },
+                        data: { status: TermLogisticsCostStatus.VOID },
+                    })
+                }
+            }
             return tx.shipCharterOrder.update({ where: { id }, data: { status } })
         })
+    }
+
+    /**
+     * Mua hàng đã dự tính bảo hiểm/giám định cho hồ sơ TERM và giao việc cho vận hành đăng ký
+     * (operations.charter.term_costs_estimated). Việc xong khi mọi khoản đã dự tính đều đã có đăng ký.
+     */
+    private async closeCostsTaskIfRegistered(orderId: string) {
+        const order = await this.prisma.shipCharterOrder.findUnique({
+            where: { id: orderId },
+            select: {
+                purchaseOrder: {
+                    select: {
+                        pricingRuns: {
+                            orderBy: { createdAt: 'desc' },
+                            take: 1,
+                            select: {
+                                stages: {
+                                    where: { stageType: 'ESTIMATE' },
+                                    select: { insuranceAmountVnd: true, inspectionFeeVnd: true },
+                                },
+                            },
+                        },
+                    },
+                },
+                _count: {
+                    select: {
+                        insurances: { where: { status: { not: OperationRegistrationStatus.CANCELLED } } },
+                        inspections: { where: { status: { not: OperationRegistrationStatus.CANCELLED } } },
+                    },
+                },
+            },
+        })
+        if (!order) return
+        const estimate = order.purchaseOrder?.pricingRuns[0]?.stages[0]
+        const needsInsurance = Number(estimate?.insuranceAmountVnd ?? 0) > 0
+        const needsInspection = Number(estimate?.inspectionFeeVnd ?? 0) > 0
+        if ((needsInsurance && !order._count.insurances) || (needsInspection && !order._count.inspections)) return
+        await this.notificationOutbox.resolveWorkItems([charterCostsTaskTarget(orderId)])
     }
 
     async saveInsurance(orderId: string, dto: UpsertCharterInsuranceDto, id?: string) {
@@ -1084,9 +1179,11 @@ export class ShipCharterService {
             status: dto.status ?? OperationRegistrationStatus.DRAFT,
             note: dto.note?.trim() || null,
         }
-        return id
-            ? this.prisma.shipCharterInsurance.update({ where: { id }, data })
-            : this.prisma.shipCharterInsurance.create({ data })
+        const saved = id
+            ? await this.prisma.shipCharterInsurance.update({ where: { id }, data })
+            : await this.prisma.shipCharterInsurance.create({ data })
+        await this.closeCostsTaskIfRegistered(orderId)
+        return saved
     }
 
     async saveInsuranceForExisting(id: string, dto: UpsertCharterInsuranceDto) {
@@ -1109,9 +1206,11 @@ export class ShipCharterService {
             status: dto.status ?? OperationRegistrationStatus.DRAFT,
             note: dto.note?.trim() || null,
         }
-        return id
-            ? this.prisma.shipCharterInspection.update({ where: { id }, data })
-            : this.prisma.shipCharterInspection.create({ data })
+        const saved = id
+            ? await this.prisma.shipCharterInspection.update({ where: { id }, data })
+            : await this.prisma.shipCharterInspection.create({ data })
+        await this.closeCostsTaskIfRegistered(orderId)
+        return saved
     }
 
     async saveInspectionForExisting(id: string, dto: UpsertCharterInspectionDto) {
@@ -1204,6 +1303,13 @@ export class ShipCharterService {
     async listFreightRates(q: PageQueryDto) {
         const where: Prisma.ShipFreightRateWhereInput = {
             ...(q.status ? { status: q.status as ShipFreightRateStatus } : {}),
+            ...(q.rateCode?.trim() ? { rateCode: { contains: q.rateCode.trim(), mode: 'insensitive' } } : {}),
+            ...(q.ownerName?.trim() ? { owner: { name: { contains: q.ownerName.trim(), mode: 'insensitive' } } } : {}),
+            ...(q.routeName?.trim() ? { AND: [{ OR: [
+                { routeName: { contains: q.routeName.trim(), mode: 'insensitive' } },
+                { loadingPort: { contains: q.routeName.trim(), mode: 'insensitive' } },
+                { dischargePort: { contains: q.routeName.trim(), mode: 'insensitive' } },
+            ] }] } : {}),
             ...(q.keyword ? {
                   OR: [
                       { loadingPort: { contains: q.keyword, mode: 'insensitive' } },
@@ -1327,25 +1433,66 @@ export class ShipCharterService {
         }
     }
 
+    /**
+     * Đẩy chi phí của lệnh thuê tàu (cước, bảo hiểm, giám định, đại lý) sang hồ sơ TERM.
+     * - Chỉ khi lệnh đã được xác nhận.
+     * - Cước = đơn giá × số lượng: theo bill thực tế (L15 hoặc lít thực tế theo lệnh) khi đã giao nhận,
+     *   chưa có thì theo số kế hoạch. VAT theo lệnh (đơn giá gồm / chưa gồm VAT).
+     * - Bấm lại thì cập nhật đúng dòng cũ (ví dụ khi đã có số bill), không tạo thêm; dòng đã hủy thì bỏ qua.
+     */
     async postCostsToTerm(orderId: string) {
         const order = await this.order(orderId)
-        if (!order.purchaseOrderId) throw new BadRequestException('Charter order is not linked to a TERM purchase order')
-        const sources: Array<{
+        if (!order.purchaseOrderId) {
+            throw new BadRequestException({ code: 'CHARTER_NOT_LINKED_TERM', message: 'Lệnh thuê tàu chưa gắn hồ sơ TERM.' })
+        }
+        const confirmedStatuses: ShipCharterOrderStatus[] = [
+            ShipCharterOrderStatus.CONFIRMED,
+            ShipCharterOrderStatus.APPENDIX_CREATED,
+            ShipCharterOrderStatus.IN_PROGRESS,
+            ShipCharterOrderStatus.COMPLETED,
+        ]
+        if (!confirmedStatuses.includes(order.status)) {
+            throw new BadRequestException({
+                code: 'CHARTER_NOT_CONFIRMED',
+                message: 'Lệnh thuê tàu chưa được xác nhận — xác nhận lệnh rồi mới đẩy chi phí sang TERM.',
+            })
+        }
+
+        type Source = {
             sourceType: OperationalCostSourceType
             sourceId: string
             type: TermLogisticsCostType
-            amount: Prisma.Decimal
+            before: Prisma.Decimal
+            vatRate: Prisma.Decimal
             vendorCustomerId?: string | null
             documentNo?: string | null
-        }> = []
+            note: string
+        }
+        const sources: Source[] = []
+        const zero = new Prisma.Decimal(0)
+        const flat = (amount: Prisma.Decimal.Value) => ({ before: new Prisma.Decimal(amount), vatRate: zero })
+
         if (order.freightRateVndPerLiter) {
+            const receiptLines = await this.prisma.goodsReceiptLine.findMany({
+                where: { goodsReceipt: { purchaseOrderId: order.purchaseOrderId, status: 'CONFIRMED' } },
+                select: { billQty: true, billQtyV15: true },
+            })
+            const byV15 = order.qtyBasis === 'V15'
+            const picked = receiptLines.map((line) => (byV15 ? line.billQtyV15 : line.billQty))
+            const actualKnown = picked.length > 0 && picked.every((value) => value !== null)
+            const qty = actualKnown ? picked.reduce<Prisma.Decimal>((sum, value) => sum.add(value!), zero) : new Prisma.Decimal(order.plannedQty)
+            const gross = new Prisma.Decimal(order.freightRateVndPerLiter).mul(qty).toDecimalPlaces(0)
+            const vatRate = new Prisma.Decimal(order.vatRate ?? 0)
+            const before = order.vatIncluded && vatRate.greaterThan(0) ? gross.div(vatRate.div(100).add(1)).toDecimalPlaces(0) : gross
             sources.push({
                 sourceType: OperationalCostSourceType.SHIP_CHARTER_FREIGHT,
                 sourceId: order.id,
                 type: TermLogisticsCostType.FREIGHT,
-                amount: new Prisma.Decimal(order.freightRateVndPerLiter).mul(order.plannedQty),
+                before,
+                vatRate,
                 vendorCustomerId: order.ownerCustomerId,
                 documentNo: order.charterOrderNo,
+                note: `Cước ${Number(order.freightRateVndPerLiter).toLocaleString('vi-VN')} đ/L × ${qty.toDecimalPlaces(0).toNumber().toLocaleString('vi-VN')} ${byV15 ? 'L15' : 'L'} (${actualKnown ? 'theo bill' : 'theo kế hoạch, chưa có bill'})`,
             })
         }
         for (const x of order.insurances.filter((x) => x.status !== OperationRegistrationStatus.CANCELLED)) {
@@ -1353,9 +1500,10 @@ export class ShipCharterService {
                 sourceType: OperationalCostSourceType.SHIP_CHARTER_INSURANCE,
                 sourceId: x.id,
                 type: TermLogisticsCostType.INSURANCE,
-                amount: new Prisma.Decimal(x.premiumAmount),
+                ...flat(x.premiumAmount),
                 vendorCustomerId: x.insuranceCompanyId,
                 documentNo: x.policyNo,
+                note: 'Phí bảo hiểm theo đăng ký',
             })
         }
         for (const x of order.inspections.filter((x) => x.status !== OperationRegistrationStatus.CANCELLED)) {
@@ -1363,9 +1511,10 @@ export class ShipCharterService {
                 sourceType: OperationalCostSourceType.SHIP_CHARTER_INSPECTION,
                 sourceId: x.id,
                 type: TermLogisticsCostType.INSPECTION,
-                amount: new Prisma.Decimal(x.feeAmount),
+                ...flat(x.feeAmount),
                 vendorCustomerId: x.inspectionCompanyId,
                 documentNo: x.certificateNo,
+                note: 'Phí giám định theo đăng ký',
             })
         }
         for (const x of order.agentRegistrations.filter((x) => x.status !== OperationRegistrationStatus.CANCELLED)) {
@@ -1373,14 +1522,26 @@ export class ShipCharterService {
                 sourceType: OperationalCostSourceType.SHIPPING_AGENT,
                 sourceId: x.id,
                 type: TermLogisticsCostType.HANDLING,
-                amount: new Prisma.Decimal(x.agencyFee),
+                ...flat(x.agencyFee),
                 vendorCustomerId: x.agentCustomerId,
+                note: 'Phí đại lý tàu',
             })
         }
 
         return this.prisma.$transaction(async (tx) => {
             const posted: string[] = []
-            for (const source of sources.filter((x) => x.amount.greaterThan(0))) {
+            for (const source of sources.filter((x) => x.before.greaterThan(0))) {
+                const vatAmount = source.before.mul(source.vatRate).div(100).toDecimalPlaces(0)
+                const after = source.before.add(vatAmount)
+                const amounts = { totalBeforeVat: source.before, totalVat: vatAmount, totalAfterVat: after }
+                const lineAmounts = {
+                    amountBeforeVat: source.before,
+                    vatRate: source.vatRate,
+                    vatAmount,
+                    amountAfterVat: after,
+                    amountVndBeforeVat: source.before,
+                    note: source.note,
+                }
                 const existing = await tx.termLogisticsCostLine.findUnique({
                     where: {
                         operationsSourceType_operationsSourceId: {
@@ -1388,8 +1549,25 @@ export class ShipCharterService {
                             operationsSourceId: source.sourceId,
                         },
                     },
+                    include: { logisticsCost: true },
                 })
                 if (existing) {
+                    // Đã hủy bên TERM thì giữ nguyên; còn lại cập nhật theo số mới nhất.
+                    if (existing.logisticsCost.status !== TermLogisticsCostStatus.VOID) {
+                        await tx.termLogisticsCostLine.update({ where: { id: existing.id }, data: lineAmounts })
+                        await tx.termLogisticsCost.update({
+                            where: { id: existing.logisticsCostId },
+                            data: {
+                                ...amounts,
+                                vendorCustomerId: source.vendorCustomerId,
+                                documentNo: source.documentNo,
+                                status:
+                                    existing.logisticsCost.status === TermLogisticsCostStatus.DRAFT
+                                        ? TermLogisticsCostStatus.CONFIRMED
+                                        : existing.logisticsCost.status,
+                            },
+                        })
+                    }
                     posted.push(existing.id)
                     continue
                 }
@@ -1400,22 +1578,18 @@ export class ShipCharterService {
                         vendorCustomerId: source.vendorCustomerId,
                         documentNo: source.documentNo,
                         documentDate: new Date(),
-                        totalBeforeVat: source.amount,
-                        totalAfterVat: source.amount,
+                        ...amounts,
                         status: TermLogisticsCostStatus.CONFIRMED,
-                        note: `Posted from operations charter ${order.charterOrderNo}`,
+                        note: `Từ lệnh thuê tàu ${order.charterOrderNo}`,
                     },
                 })
                 const line = await tx.termLogisticsCostLine.create({
                     data: {
                         logisticsCostId: header.id,
                         costType: source.type,
-                        amountBeforeVat: source.amount,
-                        amountAfterVat: source.amount,
-                        amountVndBeforeVat: source.amount,
+                        ...lineAmounts,
                         operationsSourceType: source.sourceType,
                         operationsSourceId: source.sourceId,
-                        note: `Operations source ${source.sourceType}`,
                     },
                 })
                 posted.push(line.id)

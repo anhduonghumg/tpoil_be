@@ -1,4 +1,5 @@
 import { BadRequestException, HttpException, Injectable, Logger, NotFoundException } from '@nestjs/common'
+import { SalesQuotaService } from './sales-quota.service'
 import {
     ContractStatus,
     MasterStatus,
@@ -17,6 +18,12 @@ import { TRADING_CONTRACT_TYPE_WHERE } from 'src/modules/contracts/contract-type
 import { createHash } from 'crypto'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { NotificationOutboxService } from 'src/modules/notifications/notification-outbox.service'
+import {
+    purchaseForSalesOrderTaskTarget,
+    salesApprovalTaskTargets,
+    salesOrderFixTaskTarget,
+    transportTaskTarget,
+} from './sales-work-items'
 import {
     PURCHASE_NOTIFICATION_EVENTS,
     SALES_NOTIFICATION_EVENTS,
@@ -92,6 +99,7 @@ export class SalesOrderWorkflowService {
         private readonly notificationOutbox: NotificationOutboxService,
         private readonly withdrawals: SalesWithdrawalsService,
         private readonly holdReallocations: SalesHoldReallocationService,
+        private readonly quotas: SalesQuotaService,
     ) {}
 
     private assertInternalKind(kind: SalesOrderKind) {
@@ -1468,6 +1476,8 @@ export class SalesOrderWorkflowService {
                             approvalTypeLabel: APPROVAL_TYPE_LABELS[type],
                             reasonSummary,
                             cycle,
+                            // Gửi lại sau khi bị từ chối: việc "sửa đơn" của Sale đã xong.
+                            resolveWorkItems: [salesOrderFixTaskTarget(id)],
                             recipientPermissionCodes: [APPROVAL_TYPE_PERMISSIONS[type]],
                             excludeUserIds: actor.userId ? [actor.userId] : [],
                         },
@@ -1560,7 +1570,7 @@ export class SalesOrderWorkflowService {
                         orderNo: order.orderNo,
                         customerName: order.customer.name,
                         actionRequired: true,
-                        recipientPermissionPrefixes: ['purchases.'],
+                        recipientPermissionCodes: [PERMISSIONS.purchases.create],
                     },
                 },
                 tx,
@@ -1593,6 +1603,8 @@ export class SalesOrderWorkflowService {
                 details: stockWarnings,
             })
         }
+        // Hạn mức bán lúc khan hàng: đơn lẻ/đơn lô tính vào hạn mức ngay lúc duyệt (đơn lô tính cả lô).
+        await this.quotas.assertWithinQuota(tx, orderId)
         if (order.kind === SalesOrderKind.LOT) {
             // Đơn lô là cam kết cả lô cho khách: giữ đủ ngay khi duyệt. Khi khách rút,
             // lượng giữ này được chuyển sang yêu cầu rút chứ không giữ trùng lần hai.
@@ -1913,24 +1925,34 @@ export class SalesOrderWorkflowService {
                     where: { id: transportRequest.id },
                     data: { status: 'CANCELLED' },
                 })
-                await this.notificationOutbox.emit(
-                    {
-                        eventType: SALES_NOTIFICATION_EVENTS.TRANSPORT_CANCELLED,
-                        aggregateType: 'SALES_TRANSPORT_REQUEST',
-                        aggregateId: transportRequest.id,
-                        dedupeKey: `${SALES_NOTIFICATION_EVENTS.TRANSPORT_CANCELLED}:${id}:recall-cycle${order.approvalCycle}`,
-                        payload: {
-                            entityType: 'SALES_TRANSPORT_REQUEST',
-                            entityId: transportRequest.id,
-                            workItemSourceType: 'SALES_TRANSPORT_REQUEST',
-                            workItemSourceId: transportRequest.id,
-                            orderNo: order.orderNo,
-                            resolvedActions: ['VIEW_SALES_TRANSPORT_REQUEST'],
-                            recipientPermissionCodes: [PERMISSIONS.operations.roadManage],
+                if (transportRequest.status === 'ACKNOWLEDGED') {
+                    // Đội xe đã nhận việc (có thể đã xếp xe) thì phải được báo hủy.
+                    await this.notificationOutbox.emit(
+                        {
+                            eventType: SALES_NOTIFICATION_EVENTS.TRANSPORT_CANCELLED,
+                            aggregateType: 'SALES_TRANSPORT_REQUEST',
+                            aggregateId: transportRequest.id,
+                            dedupeKey: `${SALES_NOTIFICATION_EVENTS.TRANSPORT_CANCELLED}:${id}:recall-cycle${order.approvalCycle}`,
+                            payload: {
+                                entityType: 'SALES_TRANSPORT_REQUEST',
+                                entityId: transportRequest.id,
+                                workItemSourceType: 'SALES_TRANSPORT_REQUEST',
+                                workItemSourceId: transportRequest.id,
+                                orderNo: order.orderNo,
+                                resolvedActions: ['VIEW_SALES_TRANSPORT_REQUEST'],
+                                recipientPermissionCodes: [PERMISSIONS.operations.roadManage],
+                                excludeUserIds: actor.userId ? [actor.userId] : [],
+                            },
                         },
-                    },
-                    tx,
-                )
+                        tx,
+                    )
+                } else {
+                    // Chưa ai nhận: chỉ cần rút việc khỏi hàng chờ, gửi lại đơn sẽ mở lại yêu cầu.
+                    await this.notificationOutbox.resolveWorkItems(
+                        [transportTaskTarget(transportRequest.id)],
+                        tx,
+                    )
+                }
             }
             await this.events.record(tx, {
                 entityType: 'SALES_ORDER',
@@ -1941,29 +1963,15 @@ export class SalesOrderWorkflowService {
                 actorId: actor.userId,
                 cycle: order.approvalCycle,
             })
-            const involvedPermissionCodes = [
-                ...new Set(currentCycle.map((request) => APPROVAL_TYPE_PERMISSIONS[request.type])),
-            ]
-            if (involvedPermissionCodes.length) {
-                await this.notificationOutbox.emit(
-                    {
-                        eventType: SALES_NOTIFICATION_EVENTS.ORDER_RECALLED,
-                        aggregateType: 'SALES_ORDER',
-                        aggregateId: id,
-                        dedupeKey: `${SALES_NOTIFICATION_EVENTS.ORDER_RECALLED}:${id}:cycle${order.approvalCycle}`,
-                        payload: {
-                            entityType: 'SALES_ORDER',
-                            entityId: id,
-                            orderNo: order.orderNo,
-                            customerName: order.customer.name,
-                            cycle: order.approvalCycle,
-                            recipientPermissionCodes: involvedPermissionCodes,
-                            excludeUserIds: actor.userId ? [actor.userId] : [],
-                        },
-                    },
-                    tx,
-                )
-            }
+            // Người duyệt không cần một thông báo "đã thu hồi": việc chờ duyệt tự rút khỏi hàng chờ.
+            await this.notificationOutbox.resolveWorkItems(
+                salesApprovalTaskTargets(
+                    id,
+                    currentCycle.map((request) => request.type),
+                    order.approvalCycle,
+                ),
+                tx,
+            )
         })
         return this.orders.detail(id)
     }
@@ -2118,6 +2126,7 @@ export class SalesOrderWorkflowService {
                             orderNo: order.orderNo,
                             resolvedActions: ['VIEW_SALES_TRANSPORT_REQUEST'],
                             recipientPermissionCodes: [PERMISSIONS.operations.roadManage],
+                            excludeUserIds: actor.userId ? [actor.userId] : [],
                         },
                     },
                     tx,
@@ -2134,9 +2143,18 @@ export class SalesOrderWorkflowService {
                 cycle: order.approvalCycle,
             })
 
-            const involvedPermissionCodes = [
-                ...new Set(order.approvalRequests.map((request) => APPROVAL_TYPE_PERMISSIONS[request.type])),
-            ]
+            // Chỉ người duyệt đang có việc chờ (đơn còn ở bước duyệt) mới cần biết đơn đã hủy;
+            // người đã duyệt ở các vòng trước thì không.
+            const pendingApprovers =
+                order.status === SalesOrderStatus.PENDING_REVIEW
+                    ? [
+                          ...new Set(
+                              order.approvalRequests
+                                  .filter((request) => request.approvalCycle === order.approvalCycle)
+                                  .map((request) => APPROVAL_TYPE_PERMISSIONS[request.type]),
+                          ),
+                      ]
+                    : []
             await this.notificationOutbox.emit(
                 {
                     eventType: SALES_NOTIFICATION_EVENTS.ORDER_CANCELLED,
@@ -2150,8 +2168,14 @@ export class SalesOrderWorkflowService {
                         customerName: order.customer.name,
                         reasonSummary: reason ?? '',
                         cycle: order.approvalCycle,
+                        // Đơn hủy thì mọi việc còn treo của đơn đều hết hiệu lực.
+                        resolveWorkItems: [
+                            ...salesApprovalTaskTargets(id),
+                            salesOrderFixTaskTarget(id),
+                            purchaseForSalesOrderTaskTarget(id),
+                        ],
                         recipientUserIds: order.createdById ? [order.createdById] : [],
-                        recipientPermissionCodes: involvedPermissionCodes,
+                        recipientPermissionCodes: pendingApprovers,
                         excludeUserIds: actor.userId ? [actor.userId] : [],
                     },
                 },

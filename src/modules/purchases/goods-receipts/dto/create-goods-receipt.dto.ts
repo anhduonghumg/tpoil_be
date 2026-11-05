@@ -1,4 +1,4 @@
-import { IsDateString, IsInt, IsNumber, IsOptional, IsString, IsUUID, Min } from 'class-validator'
+import { IsDateString, IsIn, IsInt, IsNumber, IsOptional, IsString, IsUUID, Min } from 'class-validator'
 import { Type } from 'class-transformer'
 
 export class CreateGoodsReceiptAutoConfirmDto {
@@ -110,4 +110,15 @@ export class GoodsReceiptStockCardQueryDto {
     @IsOptional()
     @IsDateString()
     dateTo?: string
+}
+
+/** Kho duyệt nhập: hàng TERM vào tồn ở trạng thái nào. */
+export const GOODS_RECEIPT_ISSUE_MODES = ['SELL_AND_ISSUE', 'SELL_ONLY'] as const
+export type GoodsReceiptIssueMode = (typeof GOODS_RECEIPT_ISSUE_MODES)[number]
+
+export class ConfirmGoodsReceiptDto {
+    /** SELL_AND_ISSUE: được bán + được xuất. SELL_ONLY: được bán, chưa được xuất (chờ mở xuất). */
+    @IsOptional()
+    @IsIn(GOODS_RECEIPT_ISSUE_MODES)
+    issueMode?: GoodsReceiptIssueMode
 }

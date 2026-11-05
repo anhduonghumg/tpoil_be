@@ -11,10 +11,14 @@ import {
     VehicleDocumentType,
 } from '@prisma/client'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
+import { InventoryCoreService } from 'src/modules/inventory/inventory-core.service'
 
 @Injectable()
 export class OperationsDashboardService {
-    constructor(private readonly prisma: PrismaService) {}
+    constructor(
+        private readonly prisma: PrismaService,
+        private readonly inventory: InventoryCoreService,
+    ) {}
 
     async get() {
         const now = new Date()
@@ -159,7 +163,19 @@ export class OperationsDashboardService {
         const reserved = new Prisma.Decimal(availability._sum.reservedActualQty ?? 0)
         const pending = new Prisma.Decimal(availability._sum.pendingActualQty ?? 0)
         const blocked = new Prisma.Decimal(availability._sum.blockedActualQty ?? 0)
-        const sellable = physical.minus(reserved).minus(pending).minus(blocked)
+        // Cùng công thức với màn tồn kho kinh doanh: tính theo lô vì phần giữ chồng lên phần chờ mở xuất.
+        const zero = new Prisma.Decimal(0)
+        const totals = (await this.inventory.stockStates(this.prisma)).entries().reduce(
+            (sum, [, state]) => ({
+                available: sum.available.plus(state.availableQty),
+                sellable: sum.sellable.plus(state.sellableQty),
+                issuable: sum.issuable.plus(state.issuableQty),
+                awaitingIssueRelease: sum.awaitingIssueRelease.plus(state.awaitingIssueReleaseQty),
+                reservedOrder: sum.reservedOrder.plus(state.reservedOrderQty),
+                consigned: sum.consigned.plus(state.customerConsignedQty),
+            }),
+            { available: zero, sellable: zero, issuable: zero, awaitingIssueRelease: zero, reservedOrder: zero, consigned: zero },
+        )
         const inTransit = new Prisma.Decimal(dispatched._sum.actualQty ?? 0).minus(arrived._sum.actualQty ?? 0)
         const expected = await this.prisma.expectedSupply.aggregate({
             where: { status: { in: [ExpectedSupplyStatus.OPEN, ExpectedSupplyStatus.PARTIALLY_FULFILLED] } },
@@ -191,9 +207,13 @@ export class OperationsDashboardService {
                 expiringLicenses,
             },
             warehouse: {
-                availableQty: physical.minus(pending).minus(blocked),
+                availableQty: totals.available,
                 reservedQty: reserved,
-                sellableQty: sellable,
+                reservedOrderQty: totals.reservedOrder,
+                customerConsignedQty: totals.consigned,
+                awaitingIssueReleaseQty: totals.awaitingIssueRelease,
+                sellableQty: totals.sellable,
+                issuableQty: totals.issuable,
                 inTransitQty: inTransit,
                 expectedQty,
                 physicalQty: physical,

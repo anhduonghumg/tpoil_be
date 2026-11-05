@@ -9,21 +9,28 @@ export type RecipientPayload = {
 }
 
 export type ResolvedNotificationRecipients = {
-    /** Everyone who may see the notification, including monitoring admins. */
+    /** Everyone who receives the notification. */
     userIds: string[]
-    /** Only business owners of the action. Observers must never receive an open work item. */
+    /** Recipients who get an open work item when the event requires action. */
     actionUserIds: string[]
 }
 
+/**
+ * Người nhận = người được chỉ định trực tiếp + người có quyền nghiệp vụ tương ứng, trừ người
+ * tự thực hiện thao tác. Trước đây quản trị hệ thống nhận bản sao mọi thông báo dưới dạng
+ * "người giám sát" và không bao giờ được giao việc; khi mọi tài khoản đều mang vai trò quản trị
+ * thì ai cũng nhận hết, kể cả thông báo về việc chính mình vừa làm, mà không ai có việc cần xử lý.
+ * Nay quản trị được đối xử như mọi người: có quyền nghiệp vụ thì nhận và được giao việc.
+ */
 @Injectable()
 export class NotificationRecipientResolver {
     constructor(private readonly prisma: PrismaService) {}
 
     async resolve(payload: RecipientPayload): Promise<ResolvedNotificationRecipients> {
-        const actionIds = new Set((payload.recipientUserIds ?? []).filter(Boolean))
         const exact = new Set(payload.recipientPermissionCodes ?? [])
         const prefixes = payload.recipientPermissionPrefixes ?? []
-        const userIds = new Set<string>()
+        const excluded = new Set((payload.excludeUserIds ?? []).filter(Boolean))
+        const recipients = new Set<string>()
 
         const users = await this.prisma.user.findMany({
             where: { isActive: true },
@@ -48,50 +55,22 @@ export class NotificationRecipientResolver {
         })
 
         const activeUserIds = new Set(users.map((user) => user.id))
-        for (const user of users) {
-            const permissions = user.roleBindings.flatMap((binding) =>
-                binding.role.perms.map((item) => item.permission.code),
-            )
-            const isAdmin = permissions.includes('system.rbac.admin')
-            const matchesBusinessRole = permissions.some(
-                (code) => exact.has(code) || prefixes.some((prefix) => code.startsWith(prefix)),
-            )
-            // Admin receives a monitoring copy of every notification. It is deliberately
-            // excluded from actionIds so an observer does not inherit a work queue.
-            if (isAdmin) userIds.add(user.id)
-            if (matchesBusinessRole) {
-                userIds.add(user.id)
-                if (!isAdmin) actionIds.add(user.id)
+        for (const id of payload.recipientUserIds ?? []) {
+            if (id && activeUserIds.has(id)) recipients.add(id)
+        }
+        if (exact.size || prefixes.length) {
+            for (const user of users) {
+                const matches = user.roleBindings.some((binding) =>
+                    binding.role.perms.some(
+                        ({ permission: { code } }) => exact.has(code) || prefixes.some((prefix) => code.startsWith(prefix)),
+                    ),
+                )
+                if (matches) recipients.add(user.id)
             }
         }
+        for (const id of excluded) recipients.delete(id)
 
-        // Direct recipients must still be active users. Exclusions apply to normal users,
-        // while the temporary admin-observer rule remains in force.
-        for (const id of [...actionIds]) {
-            if (!activeUserIds.has(id)) actionIds.delete(id)
-        }
-        // A direct recipient can be an administrator too. Administrators receive the
-        // notification as observers, unless a future policy explicitly assigns them work.
-        for (const id of [...actionIds]) {
-            const isAdmin = users.some((user) =>
-                user.id === id &&
-                user.roleBindings.some((binding) =>
-                    binding.role.perms.some((item) => item.permission.code === 'system.rbac.admin'),
-                ),
-            )
-            if (isAdmin) actionIds.delete(id)
-            userIds.add(id)
-        }
-        for (const excluded of payload.excludeUserIds ?? []) {
-            actionIds.delete(excluded)
-            const isAdmin = users.some((user) =>
-                user.id === excluded &&
-                user.roleBindings.some((binding) =>
-                    binding.role.perms.some((item) => item.permission.code === 'system.rbac.admin'),
-                ),
-            )
-            if (!isAdmin) userIds.delete(excluded)
-        }
-        return { userIds: [...userIds], actionUserIds: [...actionIds] }
+        const userIds = [...recipients]
+        return { userIds, actionUserIds: userIds }
     }
 }

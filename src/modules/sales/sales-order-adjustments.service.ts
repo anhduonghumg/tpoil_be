@@ -13,13 +13,15 @@ import { SalesOrderStatusService } from './sales-order-status.service'
 import { SalesLotService } from './sales-lot.service'
 import { assertNotMaker } from './sales-maker-checker'
 import { SalesDeliveriesService } from './sales-deliveries.service'
-import { SalesInvoicesService } from './sales-invoices.service'
+import { InvoiceCorrectionRequest, SalesInvoicesService } from './sales-invoices.service'
+import { isValidAdjustReplaceReason } from 'src/infra/misa/adjust-replace-reasons'
 import { SalesReturnsService } from './sales-returns.service'
 import { SalesWorkflowEventsService } from './sales-workflow-events.service'
 import { NotificationOutboxService } from 'src/modules/notifications/notification-outbox.service'
 import { SALES_NOTIFICATION_EVENTS } from 'src/modules/notifications/notification-events'
 import { PERMISSIONS } from 'src/common/auth/permissions.constant'
 import {
+    CreateInvoiceCorrectionDto,
     CreateSalesOrderAdjustmentDto,
     DecideSalesOrderAdjustmentDto,
 } from './dto/sales-order-adjustment.dto'
@@ -131,7 +133,117 @@ export class SalesOrderAdjustmentsService {
         return adjustment
     }
 
-    async create(dto: CreateSalesOrderAdjustmentDto, actor: SalesActor) {
+    /**
+     * "Xử lý hóa đơn" trên màn hóa đơn (như meInvoice).
+     *
+     * - Đổi tiền / lượng: lập phiếu điều chỉnh đơn (DCBH) chờ quản lý duyệt. Duyệt xong hệ
+     *   thống mới sửa đơn, kho và dựng hóa đơn nháp đúng loại kế toán đã chọn — kế toán không
+     *   phát hành được thứ chưa ai duyệt.
+     * - Hóa đơn thay thế chỉ sửa thông tin: lập nháp ngay, không cần duyệt.
+     */
+    async createFromInvoice(dto: CreateInvoiceCorrectionDto, actor: SalesActor) {
+        const reason = dto.reason?.trim()
+        if (!reason) {
+            throw new BadRequestException({
+                code: 'SALES_CORRECTION_REASON_REQUIRED',
+                message: 'Nhập lý do lập hóa đơn điều chỉnh / thay thế.',
+            })
+        }
+        if (dto.reasonCode != null && !isValidAdjustReplaceReason(dto.reasonCode, dto.mode)) {
+            throw new BadRequestException({
+                code: 'SALES_CORRECTION_REASON_CODE_INVALID',
+                message: 'Lý do theo quy định CQT không hợp với loại hóa đơn đã chọn.',
+            })
+        }
+        const { source, invoicedQty } = await this.invoices.correctionSource(this.prisma, dto.invoiceId, dto.mode)
+        const orderId = source.salesOrderId
+        const orderLines = await this.prisma.salesOrderLine.findMany({
+            where: { id: { in: [...invoicedQty.keys()] } },
+            select: { id: true, lineNo: true, orderedActualQty: true, unitPrice: true },
+        })
+        const changes: Array<{ salesOrderLineId: string; adjustedQty?: number; adjustedUnitPrice?: number }> = []
+        for (const line of dto.lines ?? []) {
+            const orderLine = orderLines.find((row) => row.id === line.salesOrderLineId)
+            if (!orderLine) throw new BadRequestException('SALES_CORRECTION_LINE_NOT_IN_INVOICE')
+            const invoiced = invoicedQty.get(orderLine.id)!
+            const qtyDelta = new Prisma.Decimal(line.qty).minus(invoiced)
+            const priceChanged = !new Prisma.Decimal(line.unitPrice).equals(orderLine.unitPrice)
+            if (qtyDelta.isZero() && !priceChanged) continue
+            const adjustedQty = new Prisma.Decimal(orderLine.orderedActualQty).plus(qtyDelta)
+            if (!adjustedQty.greaterThan(0)) {
+                throw new BadRequestException({
+                    code: 'SALES_CORRECTION_QTY_INVALID',
+                    message: `Dòng ${orderLine.lineNo}: số lượng sau điều chỉnh phải lớn hơn 0. Bỏ hẳn hàng thì hủy hóa đơn / đơn.`,
+                })
+            }
+            changes.push({
+                salesOrderLineId: orderLine.id,
+                ...(qtyDelta.isZero() ? {} : { adjustedQty: adjustedQty.toNumber() }),
+                ...(priceChanged ? { adjustedUnitPrice: line.unitPrice } : {}),
+            })
+        }
+        const buyer = {
+            name: dto.buyerName,
+            taxCode: dto.buyerTaxCode,
+            address: dto.buyerAddress,
+            email: dto.buyerEmail,
+        }
+
+        if (!changes.length) {
+            if (dto.mode === 'ADJUSTMENT') {
+                throw new BadRequestException({
+                    code: 'SALES_CORRECTION_UNCHANGED',
+                    message: 'Chưa đổi số lượng hay đơn giá nào. Chỉ sửa thông tin người mua / tên hàng thì lập hóa đơn thay thế.',
+                })
+            }
+            const invoice = await this.invoices.createReplacementDraft(
+                source.id,
+                {
+                    reason,
+                    reasonCode: dto.reasonCode,
+                    agreementNo: dto.agreementNo,
+                    agreementDate: dto.agreementDate,
+                    buyer,
+                    descriptions: Object.fromEntries((dto.descriptions ?? []).map((row) => [row.lineNo, row.description])),
+                },
+                actor,
+            )
+            return { kind: 'INVOICE_DRAFT' as const, invoice, adjustment: null }
+        }
+
+        if (!orderId || source.withdrawalRequestId) {
+            throw new BadRequestException({
+                code: 'SALES_CORRECTION_WITHDRAWAL_UNSUPPORTED',
+                message: 'Hóa đơn theo phiếu rút lô chưa hỗ trợ điều chỉnh tiền / lượng tại đây — lập trên meInvoice.',
+            })
+        }
+        const request: InvoiceCorrectionRequest = {
+            mode: dto.mode,
+            sourceInvoiceId: source.id,
+            reason,
+            reasonCode: dto.reasonCode ?? null,
+            agreementNo: dto.agreementNo?.trim() || null,
+            agreementDate: dto.agreementDate?.slice(0, 10) || null,
+            buyer: dto.mode === 'REPLACEMENT' ? buyer : undefined,
+        }
+        const sourceNo = source.misaInvoiceNo ?? source.invoiceNoInternal
+        const adjustment = await this.create(
+            {
+                salesOrderId: orderId,
+                reason: `${dto.mode === 'REPLACEMENT' ? 'Thay thế' : 'Điều chỉnh'} HĐ ${sourceNo}: ${reason}`,
+                lines: changes,
+            },
+            actor,
+            { invoiceCorrection: request as unknown as Prisma.InputJsonObject },
+        )
+        return { kind: 'ADJUSTMENT_REQUEST' as const, invoice: null, adjustment }
+    }
+
+    async create(
+        dto: CreateSalesOrderAdjustmentDto,
+        actor: SalesActor,
+        extra: { invoiceCorrection?: Prisma.InputJsonObject } = {},
+    ) {
         const reason = dto.reason?.trim()
         if (!reason) {
             throw new BadRequestException({
@@ -227,6 +339,7 @@ export class SalesOrderAdjustmentsService {
                     requestedById: actor.userId,
                     supplementaryVehiclePlate: dto.supplementaryVehiclePlate?.trim() || null,
                     supplementaryDriverName: dto.supplementaryDriverName?.trim() || null,
+                    invoiceCorrection: extra.invoiceCorrection,
                     lines: { create: lines },
                 },
                 select: { id: true, adjustmentNo: true },

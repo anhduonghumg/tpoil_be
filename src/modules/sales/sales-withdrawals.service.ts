@@ -19,6 +19,7 @@ import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { InventoryCoreService } from 'src/modules/inventory/inventory-core.service'
 import { NotificationOutboxService } from 'src/modules/notifications/notification-outbox.service'
 import { SALES_NOTIFICATION_EVENTS } from 'src/modules/notifications/notification-events'
+import { deliveryTaskTargets, withdrawalApprovalTaskTarget, withdrawalFixTaskTarget } from './sales-work-items'
 import { PERMISSIONS } from 'src/common/auth/permissions.constant'
 import { SalesWorkflowEventsService } from './sales-workflow-events.service'
 import { SalesLotService } from './sales-lot.service'
@@ -585,6 +586,8 @@ export class SalesWithdrawalsService {
                         orderNo: request.salesOrder?.orderNo ?? '',
                         customerName: request.customer.name,
                         cycle,
+                        // Gửi lại sau khi bị từ chối: việc "sửa phiếu" của Sale đã xong.
+                        resolveWorkItems: [withdrawalFixTaskTarget(id)],
                         recipientPermissionCodes: [PERMISSIONS.sales.approveOrder],
                         excludeUserIds: actor.userId ? [actor.userId] : [],
                     },
@@ -642,9 +645,11 @@ export class SalesWithdrawalsService {
                     orderNo: request.salesOrder?.orderNo ?? '',
                     customerName: request.customer.name,
                     cycle: request.approvalCycle,
+                    resolveWorkItems: [withdrawalApprovalTaskTarget(id, request.approvalCycle)],
                     recipientUserIds: [request.createdById, request.submittedById].filter(
                         (value): value is string => !!value,
                     ),
+                    excludeUserIds: actor.userId ? [actor.userId] : [],
                 },
             },
             tx,
@@ -701,6 +706,7 @@ export class SalesWithdrawalsService {
                     requestNo: request.requestNo,
                     decisionNote: reason,
                     cycle: request.approvalCycle,
+                    resolveWorkItems: [withdrawalApprovalTaskTarget(id, request.approvalCycle)],
                     recipientUserIds: [request.createdById, request.submittedById].filter(
                         (value): value is string => !!value,
                     ),
@@ -827,21 +833,14 @@ export class SalesWithdrawalsService {
                 })
             }
 
-            const balance = await tx.inventoryAvailabilityBalance.findUnique({
-                where: {
-                    warehouseId_productId_ownerPartyId: {
-                        warehouseId: line.warehouseId,
-                        productId: line.productId,
-                        ownerPartyId: line.warehouse.legalEntity.partyId,
-                    },
-                },
+            // Rút là xuất ngay: chỉ tính hàng tự do đã được mở xuất (khả dụng) của kho này.
+            const states = await this.inventory.stockStates(tx, {
+                warehouseIds: [line.warehouseId],
+                productIds: [line.productId],
+                ownerPartyIds: [line.warehouse.legalEntity.partyId],
             })
-            const freeAtWarehouse = balance
-                ? new Prisma.Decimal(balance.onHandActualQty)
-                      .minus(balance.reservedActualQty)
-                      .minus(balance.pendingActualQty)
-                      .minus(balance.blockedActualQty)
-                : new Prisma.Decimal(0)
+            const state = states.get(line.warehouseId, line.productId, line.warehouse.legalEntity.partyId)
+            const freeAtWarehouse = state.availableQty
             const heldAtWarehouse = masterLines
                 .filter((held) => held.warehouseId === line.warehouseId)
                 .reduce(
@@ -851,7 +850,9 @@ export class SalesWithdrawalsService {
             if (freeAtWarehouse.plus(heldAtWarehouse).lessThan(requestedQty)) {
                 throw new BadRequestException({
                     code: 'WITHDRAWAL_WAREHOUSE_STOCK_INSUFFICIENT',
-                    message: `Dòng ${line.lineNo}: kho ${line.warehouse.name} không đủ lượng để rút; hãy chọn kho khác trong khu vực.`,
+                    message: state.pendingTotalQty.greaterThan(0)
+                        ? `Dòng ${line.lineNo}: kho ${line.warehouse.name} không đủ lượng để rút — có ${state.pendingTotalQty.toString()} đang chờ mở xuất. Chờ quản lý kho mở xuất hoặc chọn kho khác.`
+                        : `Dòng ${line.lineNo}: kho ${line.warehouse.name} không đủ lượng để rút; hãy chọn kho khác trong khu vực.`,
                     detail: {
                         warehouseId: line.warehouseId,
                         availableQty: freeAtWarehouse.plus(heldAtWarehouse).toString(),
@@ -1197,6 +1198,7 @@ export class SalesWithdrawalsService {
                         entityId: row.id,
                         requestNo: row.requestNo,
                         reasonSummary: reason,
+                        resolveWorkItems: [withdrawalApprovalTaskTarget(row.id), withdrawalFixTaskTarget(row.id)],
                         recipientUserIds: row.createdById ? [row.createdById] : [],
                         excludeUserIds: actor.userId ? [actor.userId] : [],
                     },
@@ -1307,6 +1309,14 @@ export class SalesWithdrawalsService {
                         entityId: id,
                         requestNo: request.requestNo,
                         reasonSummary: reason,
+                        // Phiếu hủy: việc duyệt/sửa phiếu và việc xuất kho của các lệnh vừa hủy đều hết hiệu lực.
+                        resolveWorkItems: [
+                            withdrawalApprovalTaskTarget(id),
+                            withdrawalFixTaskTarget(id),
+                            ...request.deliveries
+                                .filter((row) => row.status !== SalesDeliveryStatus.POSTED)
+                                .flatMap((row) => deliveryTaskTargets(row.id)),
+                        ],
                         recipientUserIds: request.createdById ? [request.createdById] : [],
                         excludeUserIds: actor.userId ? [actor.userId] : [],
                     },

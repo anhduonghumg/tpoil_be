@@ -83,11 +83,14 @@ export class DepartmentsService {
         return created(result, 'Tạo phòng ban thành công')
     }
 
-    async findMany(query: { q?: string; type?: string; parentId?: string; siteId?: string; page?: number; pageSize?: number; includeDeleted?: 'true' | 'false' }) {
+    async findMany(query: { q?: string; code?: string; name?: string; type?: string; parentId?: string; siteId?: string; page?: number; pageSize?: number; includeDeleted?: 'true' | 'false' }) {
         const where: any = { deletedAt: null }
-        if (query.q) {
-            where.OR = [{ code: { contains: query.q, mode: 'insensitive' } }, { name: { contains: query.q, mode: 'insensitive' } }]
+        if (query.q?.trim()) {
+            const keyword = query.q.trim()
+            where.OR = [{ code: { contains: keyword, mode: 'insensitive' } }, { name: { contains: keyword, mode: 'insensitive' } }]
         }
+        if (query.code?.trim()) where.code = { contains: query.code.trim(), mode: 'insensitive' }
+        if (query.name?.trim()) where.name = { contains: query.name.trim(), mode: 'insensitive' }
         if (query.type) where.type = query.type as any
         if (query.parentId) where.parentId = query.parentId
         if (query.siteId) where.siteId = query.siteId

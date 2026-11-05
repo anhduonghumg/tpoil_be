@@ -1,6 +1,7 @@
 import { PrismaClient } from '@prisma/client'
 
 const permissions = [
+    ['sales.sign', 'Ký số tài liệu đơn bán'],
     ['sales.view', 'Xem phân hệ bán hàng'],
     ['sales.create', 'Tạo đơn bán'],
     ['sales.update', 'Sửa đơn bán'],
@@ -27,7 +28,8 @@ const permissions = [
     ['sales.quickentry.use', 'Dùng nhập nhanh đơn hàng'],
     ['sales.alias.manage', 'Quản lý danh mục cách viết tắt (alias)'],
     ['sales.invoice.credit_override', 'Cho phep ke toan xac nhan phat hanh khi vuot han muc cong no'],
-    ['sales.oversell', 'Cho phép bán vượt (lấy hàng đơn lô khách chưa rút, bù sau)'],
+    ['sales.oversell', 'Duyệt bán vượt (mượn hàng khách gửi, vượt hạn mức bán)'],
+    ['sales.quota_manage', 'Đặt hạn mức bán (lúc khan hàng)'],
 ] as const
 
 export async function seedSalesPermissions(db: PrismaClient) {
@@ -62,19 +64,16 @@ export async function seedSalesPermissions(db: PrismaClient) {
         })
     }
 
-    // Bán vượt mặc định giao cho quản lý kho (vai trò có quyền quản lý kho vận hành); gán thêm
-    // cho vai trò khác thì người đó dùng được.
-    const [warehouseManage, oversell] = await Promise.all([
-        db.permission.findUnique({ where: { code: 'operations.warehouse.manage' }, select: { id: true } }),
-        db.permission.findUnique({ where: { code: 'sales.oversell' }, select: { id: true } }),
-    ])
-    if (warehouseManage && oversell) {
-        const warehouseRoles = await db.rolePermission.findMany({
-            where: { permissionId: warehouseManage.id },
-            select: { roleId: true },
-        })
+    // Cho phép bán vượt: quản lý Sale (Trưởng phòng kinh doanh) duyệt yêu cầu bán vượt của Sale;
+    // gán thêm cho vai trò khác thì người đó duyệt được.
+    const oversell = await db.permission.findUnique({ where: { code: 'sales.oversell' }, select: { id: true } })
+    const salesManager = await db.role.findUnique({ where: { code: 'sale-admin' }, select: { id: true } })
+    const quotaManage = await db.permission.findUnique({ where: { code: 'sales.quota_manage' }, select: { id: true } })
+    if (salesManager) {
         await db.rolePermission.createMany({
-            data: warehouseRoles.map((row) => ({ roleId: row.roleId, permissionId: oversell.id })),
+            data: [oversell, quotaManage]
+                .filter((permission): permission is { id: string } => !!permission)
+                .map((permission) => ({ roleId: salesManager.id, permissionId: permission.id })),
             skipDuplicates: true,
         })
     }

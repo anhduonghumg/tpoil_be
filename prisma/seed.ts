@@ -4,6 +4,7 @@ import { PERMISSIONS } from '../src/common/auth/permissions.constant'
 import { seedUsersPermissions } from './02_users_permissions.seed'
 import { seedOperationsPermissions } from './03_operations_permissions.seed'
 import { seedSalesPermissions } from './04_sales_permissions.seed'
+import { seedOrgStructure } from './05_org_structure.seed'
 
 const prisma = new PrismaClient()
 
@@ -23,6 +24,58 @@ const moduleNames: Record<keyof typeof PERMISSIONS, string> = {
     operations: 'Vận hành',
 }
 
+/**
+ * Tên hiển thị trên màn phân quyền cho các quyền khai báo trong PERMISSIONS. Quyền có seed riêng
+ * (users, operations, sales) đặt tên ở file seed của chúng. Thiếu ở đây thì tên rơi về mã quyền.
+ * Giữ khớp với migration 20261023110000_permission_names.
+ */
+const permissionNames: Record<string, string> = {
+    'system.rbac.admin': 'Toàn quyền quản trị hệ thống',
+    'contracts.view': 'Xem hợp đồng',
+    'contracts.create': 'Tạo hợp đồng',
+    'contracts.update': 'Sửa hợp đồng',
+    'contracts.delete': 'Xóa hợp đồng',
+    'contracts.import': 'Nhập hợp đồng từ Excel',
+    'customers.view': 'Xem khách hàng, nhà cung cấp',
+    'customers.create': 'Tạo khách hàng, nhà cung cấp',
+    'customers.update': 'Sửa khách hàng, nhà cung cấp',
+    'customers.delete': 'Xóa khách hàng, nhà cung cấp',
+    'employees.view': 'Xem hồ sơ nhân sự',
+    'employees.create': 'Tạo hồ sơ nhân sự',
+    'employees.update': 'Sửa hồ sơ nhân sự',
+    'employees.delete': 'Xóa hồ sơ nhân sự',
+    'roles.view': 'Xem vai trò',
+    'roles.create': 'Tạo vai trò',
+    'roles.update': 'Sửa vai trò',
+    'roles.delete': 'Xóa vai trò',
+    'roles.assign_permissions': 'Phân quyền cho vai trò',
+    'departments.view': 'Xem phòng ban',
+    'departments.create': 'Tạo phòng ban',
+    'departments.update': 'Sửa phòng ban',
+    'departments.delete': 'Xóa phòng ban',
+    'products.view': 'Xem hàng hóa, dịch vụ',
+    'products.create': 'Tạo hàng hóa, dịch vụ',
+    'products.update': 'Sửa hàng hóa, dịch vụ',
+    'products.delete': 'Xóa hàng hóa, dịch vụ',
+    'price_bulletins.view': 'Xem bảng giá',
+    'price_bulletins.create': 'Tạo bảng giá',
+    'price_bulletins.update': 'Sửa bảng giá',
+    'price_bulletins.delete': 'Xóa bảng giá',
+    'price_bulletins.import': 'Nhập bảng giá từ file',
+    'banking.view': 'Xem phân hệ ngân hàng',
+    'banking.create': 'Tạo chứng từ thu, chi, sao kê',
+    'banking.update': 'Lập kế hoạch và thực hiện chi',
+    'banking.delete': 'Xóa, hủy chứng từ ngân hàng',
+    'purchases.view': 'Xem phân hệ mua hàng',
+    'purchases.create': 'Tạo đơn mua, đề nghị thanh toán',
+    'purchases.update': 'Sửa đơn mua',
+    'purchases.cancel': 'Hủy đơn mua',
+    'purchases.print': 'In đơn mua',
+    'purchases.approve': 'Duyệt đơn mua',
+    'purchases.reject': 'Từ chối đơn mua',
+    'purchases.payment_requests.approve': 'Duyệt đề nghị thanh toán (giám đốc)',
+}
+
 async function seedPermissionCatalog() {
     for (const [moduleCode, permissions] of Object.entries(PERMISSIONS) as [keyof typeof PERMISSIONS, object][]) {
         const moduleRow = await prisma.module.upsert({
@@ -33,8 +86,8 @@ async function seedPermissionCatalog() {
         for (const code of Object.values(permissions) as string[]) {
             await prisma.permission.upsert({
                 where: { code },
-                update: { moduleId: moduleRow.id },
-                create: { code, name: code, moduleId: moduleRow.id },
+                update: { moduleId: moduleRow.id, ...(permissionNames[code] ? { name: permissionNames[code] } : {}) },
+                create: { code, name: permissionNames[code] ?? code, moduleId: moduleRow.id },
             })
         }
     }
@@ -51,14 +104,15 @@ async function ensurePartyRole(partyId: string, role: PartyRoleType) {
 async function main() {
     const adminRole = await prisma.role.upsert({
         where: { code: 'system-admin' },
-        update: { name: 'Quản trị hệ thống', desc: 'Toàn quyền hệ thống' },
-        create: { code: 'system-admin', name: 'Quản trị hệ thống', desc: 'Toàn quyền hệ thống' },
+        update: { name: 'Quản trị hệ thống', desc: 'Phòng Công nghệ thông tin: toàn quyền hệ thống' },
+        create: { code: 'system-admin', name: 'Quản trị hệ thống', desc: 'Phòng Công nghệ thông tin: toàn quyền hệ thống' },
     })
 
     await seedPermissionCatalog()
     await seedUsersPermissions(prisma)
     await seedOperationsPermissions(prisma)
     await seedSalesPermissions(prisma)
+    await seedOrgStructure(prisma)
 
     const allPermissions = await prisma.permission.findMany({ select: { id: true } })
     await prisma.rolePermission.createMany({

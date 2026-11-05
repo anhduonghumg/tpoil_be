@@ -1,0 +1,14 @@
+[Unit]
+Description=TPOIL consistent database and files backup to encrypted Google Drive
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/tpoil/backend/deploy/scripts/backup.sh
+TimeoutStartSec=4h
+UMask=0077
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

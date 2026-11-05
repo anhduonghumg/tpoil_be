@@ -31,6 +31,7 @@ import { Browser } from 'puppeteer-core'
 import { PaymentRequestPrintData, renderPaymentRequestPrintHtml } from './templates/payment-request-print.template'
 import { NotificationOutboxService } from 'src/modules/notifications/notification-outbox.service'
 import { PURCHASE_NOTIFICATION_EVENTS } from 'src/modules/notifications/notification-events'
+import { purchaseForSalesOrderTaskTarget } from 'src/modules/sales/sales-work-items'
 import { PartyMerchantService } from 'src/modules/customers/party-merchant.service'
 
 @Injectable()
@@ -731,6 +732,7 @@ export class PurchaseOrdersService {
         // 8) create PO
         const po = await this.prisma.$transaction(async (tx) => {
             const allocationLineIds = new Map<number, string>()
+            let salesOrderFullyAllocated = false
             if (dto.salesOrderId) {
                 if (dto.orderType !== PurchaseOrderType.SINGLE) {
                     throw new BadRequestException({
@@ -819,6 +821,12 @@ export class PurchaseOrdersService {
                     allocatingNow.set(target.id, next)
                     allocationLineIds.set(index + 1, target.id)
                 })
+                salesOrderFullyAllocated = salesOrder.lines.every((salesLine) =>
+                    salesLine.purchaseAllocations
+                        .reduce((sum, allocation) => sum.plus(allocation.allocatedQty), new Prisma.Decimal(0))
+                        .plus(allocatingNow.get(salesLine.id) ?? 0)
+                        .greaterThanOrEqualTo(salesLine.orderedActualQty),
+                )
             }
 
             const created = await tx.purchaseOrder.create({
@@ -886,6 +894,10 @@ export class PurchaseOrdersService {
                         createdById: actorId ?? null,
                     })),
                 })
+            }
+            if (dto.salesOrderId && salesOrderFullyAllocated) {
+                // Đã đặt đủ hàng cho mọi dòng của đơn bán đối ứng: việc "đi mua" của mua hàng xong.
+                await this.notificationOutbox.resolveWorkItems([purchaseForSalesOrderTaskTarget(dto.salesOrderId)], tx)
             }
             await this.createExpectedSupplies(tx, {
                 purchaseOrderId: created.id,

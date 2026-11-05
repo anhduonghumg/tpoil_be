@@ -15,6 +15,7 @@ import {
   MasterStatus,
   Prisma,
   ReservationStatus,
+  SalesOrderKind,
   SalesDeliveryStatus,
 } from '@prisma/client';
 import { PrismaService } from 'src/infra/prisma/prisma.service';
@@ -225,6 +226,24 @@ export class WarehouseOperationsService {
     return (await this.warehouseContext(tx, warehouseId)).legalEntity.partyId;
   }
 
+  /**
+   * Các cột trạng thái tồn trả về cho màn tồn. heldQty = phần không được bán (đã giữ, hàng khách
+   * gửi, bị khóa) để các ma trận cũ vẫn cộng đúng: tồn thực = được bán + heldQty.
+   */
+  private stockStateFields(state: ReturnType<InventoryCoreService['splitLot']>) {
+    return {
+      availableQty: state.availableQty,
+      awaitingIssueReleaseQty: state.awaitingIssueReleaseQty,
+      reservedOrderQty: state.reservedOrderQty,
+      reservedOrderAwaitingReleaseQty: state.reservedOrderAwaitingReleaseQty,
+      customerConsignedQty: state.customerConsignedQty,
+      blockedQty: state.blockedQty,
+      sellableQty: state.sellableQty,
+      issuableQty: state.issuableQty,
+      heldQty: state.reservedOrderQty.plus(state.customerConsignedQty).plus(state.blockedQty),
+    };
+  }
+
   private oldOwner(ownerPartyId: string, legalEntityPartyId: string) {
     return ownerPartyId === legalEntityPartyId
       ? { ownerType: WarehouseOwnerType.INTERNAL, ownerCustomerId: null }
@@ -344,10 +363,14 @@ export class WarehouseOperationsService {
       const availability = availabilityByKey.get(
         `${stock.warehouseId}:${stock.productId}:${stock.ownerPartyId}`,
       )!;
-      const unavailableQty = Prisma.Decimal.min(
-        stock.actualQty,
-        lotRestrictions(stock).unavailable,
-      );
+      const restriction = lotRestrictions(stock);
+      const state = this.inventory.splitLot({
+        onHand: stock.actualQty,
+        reserved: restriction.reserved,
+        consigned: restriction.consigned,
+        pending: restriction.pending,
+        blocked: restriction.blocked,
+      });
       return {
         id: `physical:${stock.inventoryLotId}:${stock.warehouseId}`,
         source: 'PHYSICAL',
@@ -362,8 +385,7 @@ export class WarehouseOperationsService {
         inventoryLotId: stock.inventoryLotId,
         receivedAt: stock.lot.receivedAt,
         actualQty: stock.actualQty,
-        sellableQty: Prisma.Decimal.max(stock.actualQty.minus(unavailableQty), 0),
-        heldQty: unavailableQty,
+        ...this.stockStateFields(state),
         expectedQty: new Prisma.Decimal(0),
       };
     });
@@ -390,8 +412,9 @@ export class WarehouseOperationsService {
           releaseCode: order.releaseCode,
           orderNo: order.orderNo,
           actualQty: new Prisma.Decimal(0),
-          sellableQty: new Prisma.Decimal(0),
-          heldQty: new Prisma.Decimal(0),
+          ...this.stockStateFields(
+            this.inventory.splitLot({ onHand: 0, reserved: 0, consigned: 0, pending: 0, blocked: 0 }),
+          ),
           expectedQty: qty,
         };
       })
@@ -435,6 +458,10 @@ export class WarehouseOperationsService {
         supplierTotalsByAvailability.set(key, suppliers);
       }
     }
+    const states = await this.inventory.stockStates(this.prisma, {
+      warehouseIds: [...new Set(items.map((item) => item.warehouseId))],
+      productIds: [...new Set(items.map((item) => item.productId))],
+    });
     // Cam kết chưa có hàng: lượng các đơn bán đang chờ bù tại kho này (hàng giữ của chúng đã
     // được phân bổ lại cho đơn khác). Tồn tự do ở đây được ưu tiên bù cho các đơn đó.
     const awaitingBackfill = await this.prisma.salesHoldReallocation.findMany({
@@ -489,9 +516,7 @@ export class WarehouseOperationsService {
         ...expectedMatrixItems,
       ],
       items: items.map((item) => {
-        const availableQty = new Prisma.Decimal(item.onHandActualQty)
-          .minus(item.pendingActualQty)
-          .minus(item.blockedActualQty);
+        const state = states.get(item.warehouseId, item.productId, item.ownerPartyId);
         return {
           ...item,
           awaitingBackfillQty:
@@ -501,11 +526,9 @@ export class WarehouseOperationsService {
           supplierLocation: item.warehouse,
           ownerCustomer: item.owner,
           ...this.oldOwner(item.ownerPartyId, item.warehouse.legalEntity.partyId),
-          availableQty,
+          ...this.stockStateFields(state),
           reservedQty: item.reservedActualQty,
-          sellableQty: availableQty.minus(item.reservedActualQty),
           pendingReleaseQty: item.pendingActualQty,
-          blockedQty: item.blockedActualQty,
           releaseTotals: releaseTotalsByAvailability.get(
             `${item.warehouseId}:${item.productId}:${item.ownerPartyId}`,
           ) ?? {
@@ -867,9 +890,14 @@ export class WarehouseOperationsService {
       activeActualQty: { gt: 0 },
       inventoryLotId: { not: null },
       salesOrderLineId: { not: null },
+      // Hàng khách gửi = đơn lô khách chưa rút. Đơn lẻ đã giữ chờ xuất và phiếu rút đang xuất
+      // là "đã giữ cho đơn", không thuộc màn này (cùng định nghĩa với stockStates).
+      withdrawalRequestLineId: null,
       ...(q.supplierLocationId ? { warehouseId: q.supplierLocationId } : {}),
       ...(q.productId ? { productId: q.productId } : {}),
       reservation: {
+        withdrawalRequestId: null,
+        salesOrder: { kind: SalesOrderKind.LOT },
         customerPartyId: q.customerPartyId ?? { not: null },
         status: {
           in: [
@@ -1237,7 +1265,7 @@ export class WarehouseOperationsService {
         orderBy: { createdAt: 'desc' },
         include: {
           customer: { select: { id: true, code: true, name: true } },
-          salesOrder: { select: { id: true, orderNo: true } },
+          salesOrder: { select: { id: true, orderNo: true, kind: true } },
           lines: {
             orderBy: { lineNo: 'asc' },
             include: {
@@ -1838,21 +1866,14 @@ export class WarehouseOperationsService {
           continue;
         }
 
-        const availability = await tx.inventoryAvailabilityBalance.findUnique({
-          where: {
-            warehouseId_productId_ownerPartyId: {
-              warehouseId: dto.fromSupplierLocationId,
-              productId,
-              ownerPartyId,
-            },
-          },
-        });
-        const sellable = availability
-          ? new Prisma.Decimal(availability.onHandActualQty)
-              .minus(availability.reservedActualQty)
-              .minus(availability.pendingActualQty)
-              .minus(availability.blockedActualQty)
-          : new Prisma.Decimal(0);
+        // Chuyển kho là xuất hàng đi: chỉ lấy phần khả dụng (chưa giữ, đã mở xuất, không khóa).
+        const sellable = (
+          await this.inventory.stockStates(tx, {
+            warehouseIds: [dto.fromSupplierLocationId],
+            productIds: [productId],
+            ownerPartyIds: [ownerPartyId],
+          })
+        ).get(dto.fromSupplierLocationId, productId, ownerPartyId).availableQty;
         if (sellable.lessThan(requested.qty)) {
           throw new BadRequestException({ code: 'INSUFFICIENT_SELLABLE_STOCK', productId });
         }

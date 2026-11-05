@@ -22,6 +22,7 @@ import { PurchaseTermMapper } from './purchase-term.mapper'
 import { PurchaseTermNextActionService } from './purchase-term-next-action.service'
 import { TRADING_CONTRACT_TYPE_WHERE } from 'src/modules/contracts/contract-type.constants'
 import dayjs from 'dayjs'
+import { findPlattsWindow } from './platts-window'
 import { vnDateKey } from 'src/common/utils/date.utils'
 
 @Injectable()
@@ -68,6 +69,10 @@ export class PurchaseTermOrdersService {
                 laycanFrom: true,
                 laycanTo: true,
                 freightRateVndPerLiter: true,
+                lossRatePercent: true,
+                qtyBasis: true,
+                productId: true,
+                receivingWarehouseId: true,
                 owner: { select: { name: true } },
                 vessel: { select: { name: true } },
                 insurances: { where: { status: { not: 'CANCELLED' as const } }, select: { premiumAmount: true } },
@@ -186,9 +191,13 @@ export class PurchaseTermOrdersService {
             },
         },
 
+        termDossierItems: true,
+        termDossierFiles: { orderBy: { createdAt: 'asc' } },
         termSettlementAdjustments: {
             include: {
                 finalPricingStage: true,
+                paymentRequest: { select: { id: true, requestNo: true, status: true } },
+                bankTransaction: { select: { id: true, txnDate: true, amount: true, description: true, counterpartyName: true } },
             },
             orderBy: {
                 createdAt: 'desc',
@@ -1049,49 +1058,17 @@ export class PurchaseTermOrdersService {
     }
 
     /**
-     * Lấy `limit` ngày giá Platts quanh ngày mốc: `after` ngày có giá sau ngày mốc, phần còn lại là
-     * ngày mốc và các ngày trước đó. Mặc định `after = 0` (N ngày gần nhất tính tới ngày mốc).
-     * Bảng sếp dùng limit 11, after 5: 5 ngày trước, ngày bill, 5 ngày sau.
+     * Giá Platts quanh ngày mốc T (chỉ đếm ngày có giá):
+     * - `after = 0` – bảng tạm tính: `limit` ngày có giá trước T (tới T-1, không lấy ngày T).
+     * - `after = 5` – bảng chính thức / bảng sếp: 5 ngày trước T, ngày T, 5 ngày sau (T±5).
      */
     async getPlattsAverage(productId: string, baseDate: string, limit = 11, after = 0) {
-        const take = Math.min(Math.max(Number(limit || 11), 1), 30)
-        const takeAfter = Math.min(Math.max(Number(after || 0), 0), take - 1)
-        const to = dayjs(baseDate).endOf('day').toDate()
-
-        const [beforeRows, afterRows] = await Promise.all([
-            this.prisma.commodityPriceQuote.findMany({
-                where: { productId, quoteDate: { lte: to } },
-                orderBy: { quoteDate: 'desc' },
-                take: take - takeAfter,
-            }),
-            takeAfter
-                ? this.prisma.commodityPriceQuote.findMany({
-                      where: { productId, quoteDate: { gt: to } },
-                      orderBy: { quoteDate: 'asc' },
-                      take: takeAfter,
-                  })
-                : Promise.resolve([]),
-        ])
-
-        if (!beforeRows.length && !afterRows.length) {
-            return {
-                avgPriceUsdPerBbl: null,
-                items: [],
-            }
-        }
-
-        const sortedRows = [...beforeRows.reverse(), ...afterRows]
-
-        const avg = sortedRows.reduce((sum, x) => sum + Number(x.priceUsdPerBbl || 0), 0) / sortedRows.length
-
+        const rows = await findPlattsWindow(this.prisma, productId, baseDate, limit, after)
+        if (!rows.length) return { avgPriceUsdPerBbl: null, items: [] }
+        const avg = rows.reduce((sum, x) => sum + x.priceUsdPerBbl, 0) / rows.length
         return {
-            avgPriceUsdPerBbl: Number(avg.toFixed(4)),
-
-            items: sortedRows.map((x) => ({
-                quoteDate: x.quoteDate,
-
-                priceUsdPerBbl: Number(x.priceUsdPerBbl),
-            })),
+            avgPriceUsdPerBbl: Math.round((avg + Number.EPSILON) * 1000) / 1000,
+            items: rows,
         }
     }
 }

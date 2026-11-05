@@ -1,0 +1,5 @@
+.env
+app.env
+secrets/
+*.dump
+*.tar.gz

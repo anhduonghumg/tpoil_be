@@ -321,6 +321,7 @@ export class SalesReconciliationService {
                     workItemSourceId: reconciliation.id,
                     actionRequired: true,
                     sourceVersion: reconciliation.version,
+                    salesOrderId: reconciliation.salesOrderId ?? null,
                     orderNo: source.docNo,
                     customerName: source.customerName,
                     varianceSummary: variances
@@ -534,11 +535,11 @@ export class SalesReconciliationService {
                             workItemSourceType: 'SALES_RECONCILIATION',
                             workItemSourceId: line.reconciliation.id,
                             sourceVersion: header.version + 1,
+                            salesOrderId: line.reconciliation.salesOrderId ?? null,
                             orderNo: order.orderNo,
                             customerName: order.customer.name,
-                            recipientUserIds: [order.createdById, order.submittedById].filter(
-                                (value): value is string => !!value,
-                            ),
+                            // Báo người lập hóa đơn (bước tiếp theo). Việc xử lý chênh lệch của Sale
+                            // tự đóng qua resolvedActions, không cần thêm một tin "đã hoàn tất".
                             recipientPermissionCodes: [PERMISSIONS.sales.invoiceIssue],
                             excludeUserIds: actor.userId ? [actor.userId] : [],
                         },

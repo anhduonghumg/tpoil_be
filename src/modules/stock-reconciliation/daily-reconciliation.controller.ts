@@ -7,7 +7,7 @@ import { PermissionsGuard } from 'src/common/auth/permissions.guard'
 import { RequirePermissions } from 'src/common/auth/permissions.decorator'
 import { PERMISSIONS } from 'src/common/auth/permissions.constant'
 import type { ScopedActor } from 'src/modules/sales/sales-warehouse-scope.service'
-import { DailyDecisionDto, DailySessionQueryDto, DailyVersionDto, parseImportDto } from './daily-reconciliation.dto'
+import { DailyDecisionDto, DailySessionQueryDto, DailySessionSearchDto, DailyVersionDto, parseImportDto } from './daily-reconciliation.dto'
 import { DailyReconciliationService } from './daily-reconciliation.service'
 
 type Uploaded = { originalname: string; mimetype: string; size: number; buffer: Buffer }
@@ -30,6 +30,10 @@ export class DailyReconciliationController {
     @Get('sessions')
     @RequirePermissions(PERMISSIONS.operations.view)
     list(@Query() query: DailySessionQueryDto, @Req() req: Request) { return this.service.list(actorFrom(req), query) }
+
+    @Get('sessions/search')
+    @RequirePermissions(PERMISSIONS.operations.view)
+    search(@Query() query: DailySessionSearchDto, @Req() req: Request) { return this.service.search(actorFrom(req), query) }
 
     @Get('sessions/:id')
     @RequirePermissions(PERMISSIONS.operations.view)

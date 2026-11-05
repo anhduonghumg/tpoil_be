@@ -9,7 +9,9 @@ import {
     SalesOrderKind,
     SalesOrderStatus,
     SalesOrderSupplySource,
+    SalesOversellStatus,
 } from '@prisma/client'
+import { PERMISSIONS } from 'src/common/auth/permissions.constant'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { InventoryCoreService } from 'src/modules/inventory/inventory-core.service'
 import { SalesDeliveriesService } from './sales-deliveries.service'
@@ -197,6 +199,177 @@ export class SalesHoldReallocationService {
         }
     }
 
+    /**
+     * Chọn mượn hàng khách gửi chỉ được khi quản lý Sale đã cho phép bán vượt cho đơn này
+     * (hoặc chính người có quyền duyệt bán vượt chọn).
+     */
+    private assertMayPickDonors(order: { orderNo: string; oversellStatus: SalesOversellStatus | null }, actor: SalesActor) {
+        if (order.oversellStatus === SalesOversellStatus.APPROVED) return
+        if (actor.permissions?.includes(PERMISSIONS.sales.oversell)) return
+        throw new BadRequestException({
+            code: 'SALES_OVERSELL_NOT_APPROVED',
+            message:
+                order.oversellStatus === SalesOversellStatus.REQUESTED
+                    ? `Đơn ${order.orderNo} đang chờ quản lý Sale duyệt bán vượt.`
+                    : `Đơn ${order.orderNo} chưa được quản lý Sale cho phép bán vượt. Gửi yêu cầu bán vượt trước.`,
+        })
+    }
+
+    /** Sale xin bán vượt khi kho không đủ hàng: gửi cho quản lý Sale (người có quyền duyệt bán vượt). */
+    async requestOversell(orderId: string, note: string | null | undefined, actor: SalesActor) {
+        return this.prisma.$transaction(async (tx) => {
+            const order = await tx.salesOrder.findUnique({
+                where: { id: orderId },
+                select: {
+                    id: true,
+                    orderNo: true,
+                    kind: true,
+                    status: true,
+                    oversellStatus: true,
+                    customer: { select: { name: true } },
+                },
+            })
+            if (!order) throw new NotFoundException('SALES_ORDER_NOT_FOUND')
+            if (
+                (order.kind !== SalesOrderKind.SINGLE && order.kind !== SalesOrderKind.LOT) ||
+                (order.status !== SalesOrderStatus.DRAFT && order.status !== SalesOrderStatus.PENDING_REVIEW)
+            ) {
+                throw new BadRequestException({
+                    code: 'SALES_OVERSELL_REQUEST_NOT_ALLOWED',
+                    message: `Đơn ${order.orderNo} không còn ở bước nháp/chờ duyệt nên không xin bán vượt được.`,
+                })
+            }
+            if (order.oversellStatus === SalesOversellStatus.APPROVED) {
+                throw new BadRequestException({
+                    code: 'SALES_OVERSELL_ALREADY_APPROVED',
+                    message: `Đơn ${order.orderNo} đã được cho phép bán vượt.`,
+                })
+            }
+            const trimmed = note?.trim() || null
+            await tx.salesOrder.update({
+                where: { id: order.id },
+                data: {
+                    oversellStatus: SalesOversellStatus.REQUESTED,
+                    oversellRequestedAt: new Date(),
+                    oversellRequestedBy: actor.userId,
+                    oversellRequestNote: trimmed,
+                    oversellDecidedAt: null,
+                    oversellDecidedBy: null,
+                    oversellDecisionNote: null,
+                },
+            })
+            await this.events.record(tx, {
+                entityType: 'SALES_ORDER',
+                entityId: order.id,
+                eventType: 'OVERSELL_REQUESTED',
+                actorId: actor.userId,
+                metadata: { note: trimmed } as Prisma.InputJsonObject,
+            })
+            await this.notificationOutbox.emit(
+                {
+                    eventType: SALES_NOTIFICATION_EVENTS.ORDER_OVERSELL_REQUESTED,
+                    aggregateType: 'SALES_ORDER',
+                    aggregateId: order.id,
+                    dedupeKey: `${SALES_NOTIFICATION_EVENTS.ORDER_OVERSELL_REQUESTED}:${order.id}:${Date.now()}`,
+                    payload: {
+                        entityType: 'SALES_ORDER',
+                        entityId: order.id,
+                        orderNo: order.orderNo,
+                        customerName: order.customer.name,
+                        shortageSummary: 'Kho không đủ hàng, Sale xin mượn hàng khách gửi.',
+                        note: trimmed ?? '—',
+                        actionRequired: true,
+                        recipientPermissionCodes: [PERMISSIONS.sales.oversell],
+                        excludeUserIds: actor.userId ? [actor.userId] : [],
+                    },
+                },
+                tx,
+            )
+            return { oversellStatus: SalesOversellStatus.REQUESTED }
+        })
+    }
+
+    /** Quản lý Sale cho phép / không cho phép bán vượt. Cho phép thì Sale mới chọn được hàng mượn. */
+    async decideOversell(orderId: string, approve: boolean, note: string | null | undefined, actor: SalesActor) {
+        return this.prisma.$transaction(async (tx) => {
+            const order = await tx.salesOrder.findUnique({
+                where: { id: orderId },
+                select: {
+                    id: true,
+                    orderNo: true,
+                    status: true,
+                    oversellStatus: true,
+                    oversellRequestedBy: true,
+                    createdById: true,
+                    submittedById: true,
+                    customer: { select: { name: true } },
+                },
+            })
+            if (!order) throw new NotFoundException('SALES_ORDER_NOT_FOUND')
+            if (order.oversellStatus !== SalesOversellStatus.REQUESTED) {
+                throw new BadRequestException({
+                    code: 'SALES_OVERSELL_NOT_REQUESTED',
+                    message: `Đơn ${order.orderNo} không có yêu cầu bán vượt đang chờ duyệt.`,
+                })
+            }
+            const trimmed = note?.trim() || null
+            const status = approve ? SalesOversellStatus.APPROVED : SalesOversellStatus.REJECTED
+            await tx.salesOrder.update({
+                where: { id: order.id },
+                data: {
+                    oversellStatus: status,
+                    oversellDecidedAt: new Date(),
+                    oversellDecidedBy: actor.userId,
+                    oversellDecisionNote: trimmed,
+                },
+            })
+            if (!approve) {
+                // Không cho phép thì bỏ luôn các lựa chọn mượn hàng (nếu có) của đơn.
+                await tx.salesHoldReallocation.updateMany({
+                    where: { recipientSalesOrderId: order.id, status: SalesHoldReallocationStatus.PLANNED },
+                    data: { status: SalesHoldReallocationStatus.CANCELLED, closedAt: new Date() },
+                })
+            }
+            await this.events.record(tx, {
+                entityType: 'SALES_ORDER',
+                entityId: order.id,
+                eventType: approve ? 'OVERSELL_APPROVED' : 'OVERSELL_REJECTED',
+                actorId: actor.userId,
+                metadata: { note: trimmed } as Prisma.InputJsonObject,
+            })
+            await this.notificationOutbox.emit(
+                {
+                    eventType: SALES_NOTIFICATION_EVENTS.ORDER_OVERSELL_DECIDED,
+                    aggregateType: 'SALES_ORDER',
+                    aggregateId: order.id,
+                    dedupeKey: `${SALES_NOTIFICATION_EVENTS.ORDER_OVERSELL_DECIDED}:${order.id}:${Date.now()}`,
+                    payload: {
+                        entityType: 'SALES_ORDER',
+                        entityId: order.id,
+                        orderNo: order.orderNo,
+                        customerName: order.customer.name,
+                        decisionLabel: approve ? 'được cho phép bán vượt' : 'không được bán vượt',
+                        decisionHint: approve
+                            ? 'Mở đơn để chọn mượn hàng khách gửi (đơn lô chưa rút).'
+                            : 'Đơn chưa duyệt được khi kho còn thiếu hàng.',
+                        note: trimmed ? `Ghi chú: ${trimmed}` : '',
+                        actionRequired: approve,
+                        recipientUserIds: [
+                            ...new Set(
+                                [order.oversellRequestedBy, order.createdById, order.submittedById].filter(
+                                    (value): value is string => !!value,
+                                ),
+                            ),
+                        ],
+                        excludeUserIds: actor.userId ? [actor.userId] : [],
+                    },
+                },
+                tx,
+            )
+            return { oversellStatus: status }
+        })
+    }
+
     private async nextReallocationNo(tx: Prisma.TransactionClient, date: Date) {
         const period = `${String(date.getUTCFullYear()).slice(-2)}${String(date.getUTCMonth() + 1).padStart(2, '0')}`
         const sequence = await tx.documentSequence.upsert({
@@ -218,6 +391,7 @@ export class SalesHoldReallocationService {
                         orderNo: true,
                         kind: true,
                         status: true,
+                        oversellStatus: true,
                         legalEntity: { select: { partyId: true } },
                     },
                 },
@@ -301,9 +475,10 @@ export class SalesHoldReallocationService {
      * Danh sách đơn có thể lấy hàng cho một dòng đơn — hiển thị ở ô nguồn hàng khi duyệt — kèm
      * lượng hàng sắp có thể dùng để bù, để người duyệt biết đơn bị lấy phải chờ hay không.
      */
-    async donorOptions(salesOrderLineId: string) {
+    async donorOptions(salesOrderLineId: string, actor: SalesActor) {
         return this.prisma.$transaction(async (tx) => {
-            const { context } = await this.recipientContext(tx, salesOrderLineId)
+            const { line, context } = await this.recipientContext(tx, salesOrderLineId)
+            this.assertMayPickDonors(line.salesOrder, actor)
             const incoming = await this.incomingQty(tx, context)
             const owed = await this.owedQty(tx, context)
             const summary = {
@@ -418,6 +593,7 @@ export class SalesHoldReallocationService {
         return this.prisma.$transaction(async (tx) => {
             const { line, context } = await this.recipientContext(tx, salesOrderLineId)
             const order = line.salesOrder
+            this.assertMayPickDonors(order, actor)
             if (
                 (order.kind !== SalesOrderKind.SINGLE && order.kind !== SalesOrderKind.LOT) ||
                 order.status !== SalesOrderStatus.PENDING_REVIEW
@@ -996,7 +1172,7 @@ export class SalesHoldReallocationService {
             let value = new Prisma.Decimal(0)
             for (const item of stock) {
                 if (!remaining.greaterThan(0)) break
-                const freeQty = Prisma.Decimal.min(remaining, item.actualQty.minus(restrictions(item).unavailable))
+                const freeQty = Prisma.Decimal.min(remaining, item.actualQty.minus(restrictions(item).unsellable))
                 if (!freeQty.greaterThan(0)) continue
                 const cost = await this.reservations.lotUnitCost(this.prisma, item.inventoryLotId, item.ownerPartyId)
                 value = value.plus(cost.unitCost.mul(freeQty))

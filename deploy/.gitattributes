@@ -1,0 +1,2 @@
+# These files run on Linux even when checked out from Windows.
+* text eol=lf

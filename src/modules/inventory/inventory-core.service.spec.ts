@@ -146,7 +146,8 @@ describe('InventoryCoreService', () => {
         )
     })
 
-    it('rejects reservation when all on-hand stock is already restricted', async () => {
+    // Hàng chờ mở xuất vẫn giữ được cho đơn: chỉ phần đã giữ và bị khóa chặn giữ thêm.
+    it('rejects reservation when all on-hand stock is already reserved or blocked', async () => {
         const tx = {
             $executeRaw: jest.fn(),
             $queryRaw: jest.fn().mockResolvedValue([{ id: 'line-1' }]),
@@ -170,7 +171,7 @@ describe('InventoryCoreService', () => {
                 findUnique: jest.fn().mockResolvedValue({
                     id: 'availability-1',
                     onHandActualQty: decimal(10),
-                    reservedActualQty: decimal(5),
+                    reservedActualQty: decimal(8),
                     pendingActualQty: decimal(3),
                     blockedActualQty: decimal(2),
                 }),
@@ -194,8 +195,13 @@ describe('InventoryCoreService', () => {
         const reservedGroupBy = jest.fn().mockResolvedValue([
             { inventoryLotId: 'L', warehouseId: 'B', ownerPartyId: 'O', _sum: { activeActualQty: decimal(30) } },
         ])
+        const consignedGroupBy = jest.fn().mockResolvedValue([])
         const tx = {
-            inventoryReservationLine: { groupBy: reservedGroupBy },
+            inventoryReservationLine: {
+                groupBy: jest.fn((args) =>
+                    args.where?.reservation ? consignedGroupBy(args) : reservedGroupBy(args),
+                ),
+            },
             inventoryPendingRelease: {
                 groupBy: jest.fn().mockResolvedValue([
                     { inventoryLotId: 'L', warehouseId: 'B', ownerPartyId: 'O', _sum: { activeActualQty: decimal(10) } },
@@ -214,7 +220,49 @@ describe('InventoryCoreService', () => {
         expect(atA.unavailable.toNumber()).toBe(0)
         expect(atB.reserved.toNumber()).toBe(30)
         expect(atB.pending.toNumber()).toBe(10)
+        // Còn bán được: chỉ trừ phần đã giữ (hàng chờ mở xuất vẫn bán được). Còn xuất tự do: trừ cả hai.
+        expect(atB.unsellable.toNumber()).toBe(30)
         expect(atB.unavailable.toNumber()).toBe(40)
+    })
+
+    it('tách tồn một lô thành khả dụng / chờ mở xuất / đã giữ / hàng khách gửi', () => {
+        // Lô 100: chờ mở xuất 60, khóa 5 → 35 đã mở xuất. Đơn lẻ giữ 20, đơn lô giữ 10: nằm hết
+        // trên phần đã mở xuất, còn 5 khả dụng; 60 chờ mở xuất chưa ai giữ.
+        const state = service.splitLot({ onHand: 100, reserved: 30, consigned: 10, pending: 60, blocked: 5 })
+        expect(state.awaitingIssueReleaseQty.toNumber()).toBe(60)
+        expect(state.reservedOrderQty.toNumber()).toBe(20)
+        expect(state.reservedOrderAwaitingReleaseQty.toNumber()).toBe(0)
+        expect(state.customerConsignedQty.toNumber()).toBe(10)
+        expect(state.availableQty.toNumber()).toBe(5)
+        // Tồn thực = khả dụng + chờ mở xuất + đã giữ + hàng khách gửi + khóa
+        expect(
+            state.availableQty
+                .plus(state.awaitingIssueReleaseQty)
+                .plus(state.reservedOrderQty)
+                .plus(state.customerConsignedQty)
+                .plus(state.blockedQty)
+                .toNumber(),
+        ).toBe(100)
+        expect(state.sellableQty.toNumber()).toBe(65)
+        expect(state.issuableQty.toNumber()).toBe(25)
+    })
+
+    it('đơn bán trên hàng TERM chờ mở xuất: được bán phần còn lại, chưa xuất được gì', () => {
+        // Lô TERM 100 chờ mở xuất, đơn lẻ đã giữ 40.
+        const state = service.splitLot({ onHand: 100, reserved: 40, consigned: 0, pending: 100, blocked: 0 })
+        expect(state.availableQty.toNumber()).toBe(0)
+        expect(state.awaitingIssueReleaseQty.toNumber()).toBe(60)
+        expect(state.reservedOrderAwaitingReleaseQty.toNumber()).toBe(40)
+        expect(state.sellableQty.toNumber()).toBe(60)
+        expect(state.issuableQty.toNumber()).toBe(0)
+    })
+
+    it('đơn không xuất được phần mình giữ trên lô còn chờ mở xuất', () => {
+        const restriction = { reserved: decimal(40), pending: decimal(100), blocked: decimal(0) }
+        expect(service.issuableForOrder(100, restriction, 40).toNumber()).toBe(0)
+        const released = { reserved: decimal(40), pending: decimal(0), blocked: decimal(0) }
+        expect(service.issuableForOrder(100, released, 40).toNumber()).toBe(100)
+        expect(service.issuableForOrder(100, released, 0).toNumber()).toBe(60)
     })
 
     describe('nhả toàn bộ lượng giữ của một phiếu', () => {

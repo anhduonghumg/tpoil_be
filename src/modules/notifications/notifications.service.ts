@@ -103,14 +103,21 @@ export class NotificationsService {
         // in the database includes the entire queue, rather than the first UI page.
         const menuPaths: Record<string, string> = {
             APPROVE_SALES_ORDER: '/sales/approvals',
+            FIX_SALES_ORDER: '/sales/orders',
+            APPROVE_SALES_WITHDRAWAL: '/sales/withdrawals',
+            FIX_SALES_WITHDRAWAL: '/sales/withdrawals',
             REVIEW_PURCHASE_PAYMENT: '/banking/payment-approvals',
             PLAN_PURCHASE_PAYMENT: '/banking/payments',
             PROCESS_PURCHASE_PAYMENT: '/banking/payments',
+            REVIEW_PURCHASE_ORDER: '/commercial-purchases/lots',
+            CREATE_PURCHASE_FOR_SALES_ORDER: '/commercial-purchases/retail',
             CONFIRM_PURCHASE_RECEIPT: '/operations/inventory-receipts',
             CONFIRM_SALES_DELIVERY: '/sales/deliveries',
+            FIX_SALES_DELIVERY: '/sales/deliveries',
             CONFIRM_SALES_RETURN: '/sales/deliveries',
             RETRY_SALES_INVOICE: '/sales/invoices',
-            SELECT_WITHDRAWAL_SOURCE: '/sales/withdrawals',
+            VIEW_SALES_TRANSPORT_REQUEST: '/operations/sales-transport-requests',
+            REGISTER_CHARTER_COSTS: '/operations/charter-orders',
         }
         const menuCounts: Record<string, number> = {}
         let openWorkItems = 0
@@ -171,12 +178,36 @@ export class NotificationsService {
         }
     }
 
+    /** Chuông: vài việc cần xử lý và các tin mới nhất (cập nhật lẫn cảnh báo, trừ tin đã thành việc). */
     async quick(userId: string) {
+        const now = new Date()
         const [tasks, updates] = await Promise.all([
             this.workItems(userId, { limit: 3 }),
-            this.list(userId, { limit: 2, kind: 'UPDATE' }),
+            this.prisma.notificationRecipient.findMany({
+                where: {
+                    userId,
+                    actionRequired: false,
+                    status: { not: NotificationRecipientStatus.ARCHIVED },
+                    notification: { OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] },
+                },
+                include: { notification: true },
+                orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+                take: 5,
+            }),
         ])
-        return { tasks: tasks.items, updates: updates.items }
+        return {
+            tasks: tasks.items,
+            updates: updates.map((row) => ({
+                ...row.notification,
+                id: row.id,
+                notificationId: row.notification.id,
+                status: row.status,
+                readAt: row.readAt,
+                createdAt: row.createdAt,
+                recipientId: row.id,
+                actionRequired: row.actionRequired,
+            })),
+        }
     }
 
     async markRead(userId: string, recipientId: string) {

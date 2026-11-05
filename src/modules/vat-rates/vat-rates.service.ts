@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { CreateVatRateDto } from './dto/create-vat-rate.dto'
 import { UpdateVatRateDto } from './dto/update-vat-rate.dto'
+import { CreateVatRatePeriodDto, UpdateVatRatePeriodDto } from './dto/vat-rate-period.dto'
 
 @Injectable()
 export class VatRatesService {
@@ -61,8 +62,133 @@ export class VatRatesService {
     async delete(id: string) {
         const found = await this.prisma.vatRate.findUnique({ where: { id }, select: { id: true } })
         if (!found) throw new NotFoundException('VAT_RATE_NOT_FOUND')
+        const usedInHistory = await this.prisma.vatRatePeriod.count({ where: { vatRateId: id } })
+        if (usedInHistory) {
+            throw new BadRequestException({
+                code: 'VAT_RATE_USED_IN_HISTORY',
+                message: 'Mức thuế đã có trong lịch sử áp dụng, không xóa được. Có thể chuyển sang ngừng dùng.',
+            })
+        }
         await this.prisma.vatRate.delete({ where: { id } })
         return { id }
+    }
+
+    /* ===== Lịch sử áp dụng ===== */
+
+    private toDate(value: string) {
+        return new Date(`${value.slice(0, 10)}T00:00:00.000Z`)
+    }
+
+    private addDays(date: Date, days: number) {
+        const next = new Date(date)
+        next.setUTCDate(next.getUTCDate() + days)
+        return next
+    }
+
+    private today() {
+        return this.toDate(new Date().toISOString())
+    }
+
+    async listPeriods() {
+        return this.prisma.vatRatePeriod.findMany({
+            orderBy: { effectiveFrom: 'desc' },
+            include: { vatRate: { select: { id: true, name: true, rate: true, isExempt: true } } },
+        })
+    }
+
+    /** Mức thuế GTGT áp dụng tại một ngày (mặc định hôm nay); null nếu chưa khai báo mốc phủ ngày đó. */
+    async rateAt(date?: string) {
+        const at = date ? this.toDate(date) : this.today()
+        const period = await this.prisma.vatRatePeriod.findFirst({
+            where: { effectiveFrom: { lte: at }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: at } }] },
+            orderBy: { effectiveFrom: 'desc' },
+            include: { vatRate: true },
+        })
+        return period ? { date: at, period: { id: period.id, effectiveFrom: period.effectiveFrom, effectiveTo: period.effectiveTo }, vatRate: period.vatRate } : null
+    }
+
+    async createPeriod(dto: CreateVatRatePeriodDto) {
+        return this.savePeriod(dto)
+    }
+
+    async updatePeriod(id: string, dto: UpdateVatRatePeriodDto) {
+        const current = await this.prisma.vatRatePeriod.findUnique({ where: { id } })
+        if (!current) throw new NotFoundException('VAT_RATE_PERIOD_NOT_FOUND')
+        return this.savePeriod(
+            {
+                vatRateId: dto.vatRateId ?? current.vatRateId,
+                effectiveFrom: dto.effectiveFrom ?? current.effectiveFrom.toISOString(),
+                effectiveTo: dto.effectiveTo !== undefined ? dto.effectiveTo : current.effectiveTo?.toISOString() ?? null,
+                note: dto.note !== undefined ? dto.note : current.note,
+            },
+            id,
+        )
+    }
+
+    async deletePeriod(id: string) {
+        const found = await this.prisma.vatRatePeriod.findUnique({ where: { id }, select: { id: true } })
+        if (!found) throw new NotFoundException('VAT_RATE_PERIOD_NOT_FOUND')
+        await this.prisma.$transaction(async (tx) => {
+            await tx.vatRatePeriod.delete({ where: { id } })
+            await this.syncCurrentDefault(tx)
+        })
+        return { id }
+    }
+
+    /**
+     * Lưu một mốc: mốc đang mở (chưa có ngày kết thúc) bắt đầu trước mốc mới thì tự đóng vào ngày hôm
+     * trước; còn lại không cho chồng thời gian. Sau đó đồng bộ "VAT hiện tại" theo mốc phủ hôm nay.
+     */
+    private async savePeriod(dto: CreateVatRatePeriodDto, id?: string) {
+        const vatRate = await this.prisma.vatRate.findUnique({ where: { id: dto.vatRateId }, select: { id: true } })
+        if (!vatRate) throw new NotFoundException('VAT_RATE_NOT_FOUND')
+
+        const from = this.toDate(dto.effectiveFrom)
+        const to = dto.effectiveTo ? this.toDate(dto.effectiveTo) : null
+        if (to && to < from) throw new BadRequestException('VAT_RATE_PERIOD_INVALID_RANGE')
+
+        return this.prisma.$transaction(async (tx) => {
+            const others = await tx.vatRatePeriod.findMany({ where: id ? { id: { not: id } } : {} })
+
+            for (const other of others) {
+                if (other.effectiveTo === null && other.effectiveFrom < from) {
+                    await tx.vatRatePeriod.update({ where: { id: other.id }, data: { effectiveTo: this.addDays(from, -1) } })
+                    other.effectiveTo = this.addDays(from, -1)
+                }
+            }
+
+            const overlap = others.find((other) => {
+                const otherTo = other.effectiveTo ?? new Date('9999-12-31T00:00:00.000Z')
+                const thisTo = to ?? new Date('9999-12-31T00:00:00.000Z')
+                return other.effectiveFrom <= thisTo && from <= otherTo
+            })
+            if (overlap) {
+                throw new BadRequestException({
+                    code: 'VAT_RATE_PERIOD_OVERLAP',
+                    message: `Khoảng thời gian bị chồng với mốc từ ${overlap.effectiveFrom.toISOString().slice(0, 10)}${
+                        overlap.effectiveTo ? ` đến ${overlap.effectiveTo.toISOString().slice(0, 10)}` : ''
+                    }.`,
+                })
+            }
+
+            const data = { vatRateId: dto.vatRateId, effectiveFrom: from, effectiveTo: to, note: dto.note?.trim() || null }
+            const saved = id ? await tx.vatRatePeriod.update({ where: { id }, data }) : await tx.vatRatePeriod.create({ data })
+            await this.syncCurrentDefault(tx)
+            return saved
+        })
+    }
+
+    /** "VAT hiện tại" = mức thuế của mốc phủ ngày hôm nay. Chưa có mốc nào phủ hôm nay thì giữ nguyên. */
+    private async syncCurrentDefault(tx: Prisma.TransactionClient) {
+        const today = this.today()
+        const current = await tx.vatRatePeriod.findFirst({
+            where: { effectiveFrom: { lte: today }, OR: [{ effectiveTo: null }, { effectiveTo: { gte: today } }] },
+            orderBy: { effectiveFrom: 'desc' },
+            select: { vatRateId: true },
+        })
+        if (!current) return
+        await tx.vatRate.updateMany({ where: { id: { not: current.vatRateId } }, data: { isDefault: false } })
+        await tx.vatRate.update({ where: { id: current.vatRateId }, data: { isDefault: true } })
     }
 
     private normalize(dto: CreateVatRateDto) {

@@ -78,6 +78,7 @@ export const PERMISSIONS = {
     },
     sales: {
         view: 'sales.view',
+        sign: 'sales.sign',
         create: 'sales.create',
         update: 'sales.update',
         delete: 'sales.delete',
@@ -91,6 +92,8 @@ export const PERMISSIONS = {
         approveException: 'sales.approve_exception',
         /** Cho phép bán vượt: lấy hàng đơn lô khách chưa rút để bán cho đơn khác, bù sau. */
         oversell: 'sales.oversell',
+        /** Đặt hạn mức bán theo mặt hàng lúc khan hàng (cả đợt / mỗi ngày). */
+        quotaManage: 'sales.quota_manage',
         deliveryConfirm: 'sales.delivery.confirm',
         deliveryReturn: 'sales.delivery.return',
         deliveryVoid: 'sales.delivery.void',

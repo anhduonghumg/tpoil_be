@@ -2,6 +2,7 @@ import { Body, Controller, Get, Param, Post, Query, Req, UseGuards, UseIntercept
 import type { Request } from 'express'
 import { GoodsReceiptsService } from './goods-receipts.service'
 import {
+    ConfirmGoodsReceiptDto,
     CreateGoodsReceiptAutoConfirmDto,
     GoodsReceiptStockCardQueryDto,
     ListGoodsReceiptsQueryDto,
@@ -53,8 +54,15 @@ export class GoodsReceiptsController {
 
     @Post(':id/confirm')
     @RequirePermissions(PERMISSIONS.operations.warehouseManage)
-    confirm(@Param('id') id: string, @Req() req: Request) {
-        return this.service.confirm(id, (req as any).user?.id, actorFrom(req))
+    confirm(@Param('id') id: string, @Body() dto: ConfirmGoodsReceiptDto, @Req() req: Request) {
+        return this.service.confirm(id, (req as any).user?.id, actorFrom(req), dto?.issueMode)
+    }
+
+    /** Mở xuất: hàng TERM kho đã duyệt "được bán, chưa được xuất" nay được xuất kho (cả phiếu). */
+    @Post(':id/release-issue')
+    @RequirePermissions(PERMISSIONS.operations.warehouseManage)
+    releaseIssue(@Param('id') id: string, @Req() req: Request) {
+        return this.service.releaseIssue(id, (req as any).user?.id, actorFrom(req))
     }
 
     @Post(':id/void')

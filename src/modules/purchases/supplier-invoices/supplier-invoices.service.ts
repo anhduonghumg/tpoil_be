@@ -781,7 +781,6 @@ export class SupplierInvoicesService {
                             recipientUserIds: inv.purchaseOrder.createdById
                                 ? [inv.purchaseOrder.createdById]
                                 : [],
-                            recipientPermissionPrefixes: ['purchases.'],
                             excludeUserIds: actorId ? [actorId] : [],
                         },
                     },

@@ -15,6 +15,7 @@ import {
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { NotificationOutboxService } from 'src/modules/notifications/notification-outbox.service'
 import { PURCHASE_NOTIFICATION_EVENTS } from 'src/modules/notifications/notification-events'
+import { PERMISSIONS } from 'src/common/auth/permissions.constant'
 import { SavePaymentPlanDto } from './dto/payment-plan.dto'
 
 type Tx = Prisma.TransactionClient
@@ -347,8 +348,9 @@ export class PaymentPlansService {
             })
             await this.notify(tx, PURCHASE_NOTIFICATION_EVENTS.PAYMENT_APPROVAL_REQUESTED, request, `v${plan.version}:${now.toISOString()}`, {
                 actionRequired: true,
-                resolvedActions: ['PLAN_PURCHASE_PAYMENT'],
-                recipientPermissionCodes: ['purchases.payment_requests.approve'],
+                // Gửi duyệt cũng đóng việc "sửa đề nghị" còn treo sau lần giám đốc từ chối trước.
+                resolvedActions: ['PLAN_PURCHASE_PAYMENT', 'EDIT_PURCHASE_PAYMENT'],
+                recipientPermissionCodes: [PERMISSIONS.purchases.approvePaymentRequest],
                 excludeUserIds: actorId ? [actorId] : [],
             })
             return this.response(await this.lock(tx, requestId))
@@ -406,7 +408,9 @@ export class PaymentPlansService {
                     actionRequired: !approve,
                     resolvedActions: ['REVIEW_PURCHASE_PAYMENT'],
                     recipientUserIds: [...new Set(involved)],
-                    recipientPermissionPrefixes: approve ? ['banking.'] : ['banking.', 'purchases.'],
+                    // Người lập kế hoạch thanh toán chi tiền (đã duyệt) hoặc sửa kế hoạch (bị từ chối); mua hàng
+                    // liên quan nằm trong danh sách người dính tới đề nghị.
+                    recipientPermissionCodes: [PERMISSIONS.banking.update],
                     excludeUserIds: actorId ? [actorId] : [],
                 },
             )
@@ -485,8 +489,9 @@ export class PaymentPlansService {
                 returnedReason: reason.trim(),
                 actionRequired: true,
                 resolvedActions: ['PLAN_PURCHASE_PAYMENT'],
+                // Người lập đơn sửa hồ sơ; chỉ khi đơn không còn người lập mới báo cả bộ phận mua hàng.
                 recipientUserIds: request.purchaseOrder.createdById ? [request.purchaseOrder.createdById] : [],
-                recipientPermissionPrefixes: ['purchases.'],
+                recipientPermissionCodes: request.purchaseOrder.createdById ? [] : [PERMISSIONS.purchases.update],
                 excludeUserIds: actorId ? [actorId] : [],
             })
             return this.response(await this.lock(tx, requestId))
@@ -604,7 +609,7 @@ export class PaymentPlansService {
         await this.notify(tx, PURCHASE_NOTIFICATION_EVENTS.PAYMENT_PLAN_REQUESTED, request, dedupeSuffix, {
             actionRequired: true,
             resolvedActions: ['EDIT_PURCHASE_PAYMENT'],
-            recipientPermissionPrefixes: ['banking.'],
+            recipientPermissionCodes: [PERMISSIONS.banking.update],
             excludeUserIds: actorId ? [actorId] : [],
         })
     }

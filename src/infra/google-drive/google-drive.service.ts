@@ -1,5 +1,5 @@
 import { BadRequestException, Inject, Injectable } from '@nestjs/common'
-import { drive_v3 } from 'googleapis'
+import type { drive_v3 } from 'googleapis/build/src/apis/drive/v3'
 import { Readable } from 'node:stream'
 import type { GoogleDriveOptions } from './gdrive.env'
 import { GD_CLIENT, GD_OPTIONS } from './google-drive.tokens'

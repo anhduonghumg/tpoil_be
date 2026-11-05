@@ -1,5 +1,7 @@
-import { Body, Controller, Get, Param, Post, Query, Req, UseGuards } from '@nestjs/common'
-import type { Request } from 'express'
+import { Body, Controller, Get, Param, Post, Query, Req, Res, UseGuards } from '@nestjs/common'
+import type { Request, Response } from 'express'
+import { SalesConsignmentStatementService } from './sales-consignment-statement.service'
+import { ConsignmentStatementBatchQueryDto, ConsignmentStatementListQueryDto, ConsignmentStatementQueryDto } from './dto/consignment-statement.dto'
 import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
 import { PermissionsGuard } from 'src/common/auth/permissions.guard'
 import { RequirePermissions } from 'src/common/auth/permissions.decorator'
@@ -122,12 +124,50 @@ export class SalesWithdrawalsController {
 @UseGuards(LoggedInGuard, PermissionsGuard)
 @Controller('sales-customer-stock')
 export class SalesCustomerStockController {
-    constructor(private readonly service: SalesLotService) {}
+    constructor(
+        private readonly service: SalesLotService,
+        private readonly statement: SalesConsignmentStatementService,
+    ) {}
 
     /** Commercial stock each customer still holds, per product. */
     @Get()
     @RequirePermissions(PERMISSIONS.sales.view)
     customerStock(@Query() query: CustomerStockQueryDto) {
         return this.service.customerStock(query)
+    }
+
+    /** Bảng kê hàng gửi của mọi khách có phát sinh trong tháng (màn chạy bảng kê cuối tháng). */
+    @Get('statements')
+    @RequirePermissions(PERMISSIONS.sales.view)
+    consignmentStatements(@Query() query: ConsignmentStatementListQueryDto) {
+        return this.statement.listForMonth(query.month)
+    }
+
+    /** In gộp bảng kê của nhiều khách vào một file PDF. */
+    @Get('statements.pdf')
+    @RequirePermissions(PERMISSIONS.sales.view)
+    async consignmentStatementsPdf(@Query() query: ConsignmentStatementBatchQueryDto, @Res() res: Response) {
+        const customerPartyIds = query.customerPartyIds.split(',').map((id) => id.trim()).filter(Boolean)
+        const { buffer, fileName } = await this.statement.renderBatchPdf({ ...query, customerPartyIds })
+        res.setHeader('Content-Type', 'application/pdf')
+        res.setHeader('Content-Disposition', `inline; filename="${fileName}"`)
+        res.end(buffer)
+    }
+
+    /** Số liệu bảng kê giao nhận kiêm đối chiếu hàng gửi theo tháng (xem trước trên màn hình). */
+    @Get('statement')
+    @RequirePermissions(PERMISSIONS.sales.view)
+    consignmentStatement(@Query() query: ConsignmentStatementQueryDto) {
+        return this.statement.buildData(query)
+    }
+
+    /** Bảng kê giao nhận kiêm đối chiếu hàng gửi theo tháng, bản PDF để in và ký. */
+    @Get('statement.pdf')
+    @RequirePermissions(PERMISSIONS.sales.view)
+    async consignmentStatementPdf(@Query() query: ConsignmentStatementQueryDto, @Res() res: Response) {
+        const { buffer, fileName } = await this.statement.renderPdf(query)
+        res.setHeader('Content-Type', 'application/pdf')
+        res.setHeader('Content-Disposition', `inline; filename="${fileName}"`)
+        res.end(buffer)
     }
 }

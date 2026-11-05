@@ -118,6 +118,14 @@ export class CreateInvoiceBatchDto {
     items!: InvoiceBatchItemDto[]
 }
 
+export class UpdateAdjustReplaceReasonDto {
+    @Type(() => Number)
+    @IsInt()
+    @Min(1)
+    @Max(14)
+    reasonCode!: number
+}
+
 export class CreateAdjustmentInvoiceDto {
     @IsUUID()
     salesOrderAdjustmentId!: string

@@ -266,9 +266,9 @@ export class CommercialPaymentsService {
                           returnedReason: note?.trim() || 'Ngân hàng yêu cầu mua hàng kiểm tra lại',
                       },
             })
-            const eventType = verified
-                ? PURCHASE_NOTIFICATION_EVENTS.PAYMENT_BANK_VERIFIED
-                : PURCHASE_NOTIFICATION_EVENTS.PAYMENT_BANK_RETURNED
+            // Luồng kiểm tra hồ sơ cũ (trước bước kế hoạch thanh toán): chỉ báo khi trả lại mua hàng.
+            if (verified) return updated
+            const eventType = PURCHASE_NOTIFICATION_EVENTS.PAYMENT_BANK_RETURNED
             await this.notificationOutbox.emit(
                 {
                     eventType,
@@ -285,8 +285,8 @@ export class CommercialPaymentsService {
                         orderNo: order?.orderNo ?? '',
                         requestNo: request.requestNo,
                         returnedReason: updated.returnedReason ?? '',
-                        actionRequired: !verified,
-                        resolvedActions: verified ? [] : ['PROCESS_PURCHASE_PAYMENT'],
+                        actionRequired: true,
+                        resolvedActions: ['PROCESS_PURCHASE_PAYMENT'],
                         recipientUserIds: order?.createdById ? [order.createdById] : [],
                         excludeUserIds: actorId ? [actorId] : [],
                     },
@@ -502,7 +502,6 @@ export class CommercialPaymentsService {
                         amountText: `${Number(amount).toLocaleString('vi-VN')} đ`,
                         resolvedActions: completed ? ['PROCESS_PURCHASE_PAYMENT'] : [],
                         recipientUserIds: order?.createdById ? [order.createdById] : [],
-                        recipientPermissionPrefixes: ['purchases.'],
                         excludeUserIds: actorId ? [actorId] : [],
                     },
                 },

@@ -9,6 +9,9 @@ import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { NotificationEventBus } from './notification-event-bus.service'
 import { NotificationRecipientResolver, RecipientPayload } from './notification-recipient-resolver.service'
 import { NotificationTemplateService } from './notification-template.service'
+import type { WorkItemResolveTarget } from './notification-outbox.service'
+
+type OutboxRow = { eventType: string; aggregateType: string; aggregateId: string }
 
 const scalarString = (value: unknown, fallback = '') =>
     typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
@@ -79,6 +82,83 @@ export class NotificationOutboxProcessor implements OnModuleInit, OnModuleDestro
         return claimed.count ? candidate : null
     }
 
+    private workItemSource(outbox: OutboxRow, payload: Record<string, unknown>) {
+        return {
+            workItemSourceType: scalarString(payload.workItemSourceType, scalarString(payload.entityType, outbox.aggregateType)),
+            workItemSourceId: scalarString(payload.workItemSourceId, scalarString(payload.entityId, outbox.aggregateId)),
+            // Version/cycle of the source entity when the event was emitted. Late events
+            // must not resurrect or close a work item that a newer state already settled.
+            sourceVersion:
+                typeof payload.sourceVersion === 'number'
+                    ? payload.sourceVersion
+                    : typeof payload.cycle === 'number'
+                      ? payload.cycle
+                      : null,
+        }
+    }
+
+    /** Việc cần đóng: `resolvedActions` trên nguồn của chính sự kiện, cộng `resolveWorkItems` của nguồn khác. */
+    private resolutionTargets(outbox: OutboxRow, payload: Record<string, unknown>): WorkItemResolveTarget[] {
+        const targets: WorkItemResolveTarget[] = []
+        const resolvedActions = Array.isArray(payload.resolvedActions) ? payload.resolvedActions.map(String) : []
+        if (resolvedActions.length) {
+            const source = this.workItemSource(outbox, payload)
+            targets.push({
+                sourceType: source.workItemSourceType,
+                sourceId: source.workItemSourceId,
+                actions: resolvedActions,
+                sourceVersion: source.sourceVersion,
+            })
+        }
+        for (const raw of Array.isArray(payload.resolveWorkItems) ? payload.resolveWorkItems : []) {
+            const item = (raw ?? {}) as Record<string, unknown>
+            const actions = Array.isArray(item.actions) ? item.actions.map(String) : []
+            const sourceType = scalarString(item.sourceType)
+            const sourceId = scalarString(item.sourceId)
+            if (!sourceType || !sourceId || !actions.length) continue
+            targets.push({
+                sourceType,
+                sourceId,
+                actions,
+                sourceVersion: typeof item.sourceVersion === 'number' ? item.sourceVersion : null,
+            })
+        }
+        return targets
+    }
+
+    private async applyResolutions(tx: Prisma.TransactionClient, targets: WorkItemResolveTarget[], now: Date) {
+        for (const target of targets) {
+            const where = {
+                sourceType: target.sourceType,
+                sourceId: target.sourceId,
+                action: { in: target.actions },
+                status: 'OPEN' as const,
+                ...(target.sourceVersion == null
+                    ? {}
+                    : { OR: [{ sourceVersion: null }, { sourceVersion: { lte: target.sourceVersion } }] }),
+            }
+            const settledItems = await tx.notificationWorkItem.findMany({ where, select: { notificationId: true } })
+            if (!settledItems.length) continue
+            await tx.notificationWorkItem.updateMany({
+                where,
+                data: {
+                    status: 'COMPLETED',
+                    completedAt: now,
+                    ...(target.sourceVersion == null ? {} : { sourceVersion: target.sourceVersion }),
+                },
+            })
+            const settledNotificationIds = settledItems
+                .map((item) => item.notificationId)
+                .filter((id): id is string => !!id)
+            if (settledNotificationIds.length) {
+                await tx.notification.updateMany({
+                    where: { id: { in: settledNotificationIds }, expiresAt: null },
+                    data: { expiresAt: new Date(now.getTime() + 90 * 24 * 60 * 60 * 1_000) },
+                })
+            }
+        }
+    }
+
     private async process(outbox: {
         id: string
         eventType: string
@@ -90,16 +170,21 @@ export class NotificationOutboxProcessor implements OnModuleInit, OnModuleDestro
     }) {
         try {
             const payload = (outbox.payload ?? {}) as Record<string, unknown> & RecipientPayload
-            const rendered = await this.templates.render(outbox.eventType, payload)
+            const targets = this.resolutionTargets(outbox, payload)
+            // Sự kiện "lặng lẽ" chỉ đóng việc; mẫu bị tắt cũng vẫn phải đóng việc của nó.
+            const rendered = payload.silent === true ? null : await this.templates.render(outbox.eventType, payload)
             if (!rendered) {
-                await this.prisma.notificationOutbox.update({
-                    where: { id: outbox.id },
-                    data: {
-                        status: NotificationOutboxStatus.PROCESSED,
-                        processedAt: new Date(),
-                        lockedAt: null,
-                        error: null,
-                    },
+                await this.prisma.$transaction(async (tx) => {
+                    await this.applyResolutions(tx, targets, new Date())
+                    await tx.notificationOutbox.update({
+                        where: { id: outbox.id },
+                        data: {
+                            status: NotificationOutboxStatus.PROCESSED,
+                            processedAt: new Date(),
+                            lockedAt: null,
+                            error: null,
+                        },
+                    })
                 })
                 return
             }
@@ -143,59 +228,8 @@ export class NotificationOutboxProcessor implements OnModuleInit, OnModuleDestro
                     update: {},
                 })
 
-                const resolvedActions = Array.isArray(payload.resolvedActions)
-                    ? payload.resolvedActions.map(String)
-                    : []
-                const workItemSourceType = scalarString(
-                    payload.workItemSourceType,
-                    scalarString(payload.entityType, outbox.aggregateType),
-                )
-                const workItemSourceId = scalarString(
-                    payload.workItemSourceId,
-                    scalarString(payload.entityId, outbox.aggregateId),
-                )
-                // Version/cycle of the source entity when the event was emitted. Late events
-                // must not resurrect or close a work item that a newer state already settled.
-                const sourceVersion =
-                    typeof payload.sourceVersion === 'number'
-                        ? payload.sourceVersion
-                        : typeof payload.cycle === 'number'
-                          ? payload.cycle
-                          : null
-
-                if (resolvedActions.length) {
-                    const workItemWhere = {
-                        sourceType: workItemSourceType,
-                        sourceId: workItemSourceId,
-                        action: { in: resolvedActions },
-                        status: 'OPEN' as const,
-                        ...(sourceVersion == null
-                            ? {}
-                            : {
-                                  OR: [
-                                      { sourceVersion: null },
-                                      { sourceVersion: { lte: sourceVersion } },
-                                  ],
-                              }),
-                    }
-                    const settledItems = await tx.notificationWorkItem.findMany({
-                        where: workItemWhere,
-                        select: { notificationId: true },
-                    })
-                    await tx.notificationWorkItem.updateMany({
-                        where: workItemWhere,
-                        data: { status: 'COMPLETED', completedAt: now, sourceVersion },
-                    })
-                    const settledNotificationIds = settledItems
-                        .map((item) => item.notificationId)
-                        .filter((id): id is string => !!id)
-                    if (settledNotificationIds.length) {
-                        await tx.notification.updateMany({
-                            where: { id: { in: settledNotificationIds }, expiresAt: null },
-                            data: { expiresAt: new Date(now.getTime() + 90 * 24 * 60 * 60 * 1_000) },
-                        })
-                    }
-                }
+                const { workItemSourceType, workItemSourceId, sourceVersion } = this.workItemSource(outbox, payload)
+                await this.applyResolutions(tx, targets, now)
 
                 if (userIds.length) {
                     await tx.notificationRecipient.createMany({

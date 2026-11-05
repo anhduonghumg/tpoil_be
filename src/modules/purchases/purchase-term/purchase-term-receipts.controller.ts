@@ -52,6 +52,11 @@ export class PurchaseTermReceiptsController {
         return this.service.confirm(id)
     }
 
+    @Post('receipts/:id/request-stock-in')
+    requestStockIn(@Param('id') id: string) {
+        return this.service.requestStockIn(id)
+    }
+
     @Post('receipts/:id/void')
     void(@Param('id') id: string) {
         return this.service.void(id)

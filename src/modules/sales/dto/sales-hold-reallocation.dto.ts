@@ -2,6 +2,7 @@ import { Type } from 'class-transformer'
 import {
     ArrayMaxSize,
     IsArray,
+    IsBoolean,
     IsNumber,
     IsOptional,
     IsString,
@@ -59,4 +60,22 @@ export class ListHoldReallocationsQueryDto {
 export class HoldDonorQueryDto {
     @IsUUID()
     salesOrderLineId: string
+}
+
+export class RequestOversellDto {
+    /** Lý do Sale xin bán vượt (khách cần gấp, đã hẹn ngày giao…). */
+    @IsOptional()
+    @IsString()
+    @MaxLength(500)
+    note?: string
+}
+
+export class DecideOversellDto {
+    @IsBoolean()
+    approve: boolean
+
+    @IsOptional()
+    @IsString()
+    @MaxLength(500)
+    note?: string
 }

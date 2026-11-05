@@ -1,5 +1,5 @@
 import { Type, plainToInstance } from 'class-transformer'
-import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsIn, IsInt, IsObject, IsOptional, IsString, IsUUID, Matches, MaxLength, Min, validateSync } from 'class-validator'
+import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsIn, IsInt, IsObject, IsOptional, IsString, IsUUID, Matches, Max, MaxLength, Min, validateSync } from 'class-validator'
 import { BadRequestException } from '@nestjs/common'
 import { TEMPLATE_MODE } from './daily-reconciliation.logic'
 
@@ -23,6 +23,17 @@ export class DailySessionQueryDto {
     @IsOptional() @IsUUID() supplierId?: string
     @IsOptional() @Matches(/^\d{4}-\d{2}-\d{2}$/) dateFrom?: string
     @IsOptional() @Matches(/^\d{4}-\d{2}-\d{2}$/) dateTo?: string
+}
+export class DailySessionSearchDto {
+    @IsOptional() @Type(() => Number) @IsInt() @Min(1) page = 1
+    @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(100) pageSize = 20
+    @IsOptional() @IsString() @MaxLength(100) keyword?: string
+    @IsOptional() @IsString() @MaxLength(100) warehouse?: string
+    @IsOptional() @IsString() @MaxLength(100) supplier?: string
+    @IsOptional() @IsIn(['TP', 'NCC']) mode?: 'TP' | 'NCC'
+    @IsOptional() @IsIn(['ALL', 'TODO', 'READY', 'CLOSED']) tab?: 'ALL' | 'TODO' | 'READY' | 'CLOSED'
+    @IsOptional() @Matches(/^\d{4}-\d{2}-\d{2}$/) from?: string
+    @IsOptional() @Matches(/^\d{4}-\d{2}-\d{2}$/) to?: string
 }
 export class DailyVersionDto {
     @Type(() => Number) @IsInt() @Min(1) version!: number

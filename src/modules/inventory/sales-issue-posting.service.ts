@@ -603,11 +603,11 @@ export class SalesIssuePostingService {
         const availableForOrder = new Map(
             balances.map((balance) => [
                 balance.inventoryLotId,
-                Prisma.Decimal.max(
-                    this.decimal(balance.actualQty)
-                        .minus(restrictions(balance).unavailable)
-                        .plus(ownHeldByLot.get(balance.inventoryLotId) ?? 0),
-                    0,
+                // Lô còn chờ mở xuất thì không gợi ý xuất, kể cả phần chính đơn này đang giữ.
+                this.inventory.issuableForOrder(
+                    balance.actualQty,
+                    restrictions(balance),
+                    ownHeldByLot.get(balance.inventoryLotId) ?? 0,
                 ),
             ]),
         )

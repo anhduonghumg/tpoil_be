@@ -10,6 +10,8 @@ import {
     HoldDonorQueryDto,
     HoldReallocationSummaryQueryDto,
     ListHoldReallocationsQueryDto,
+    DecideOversellDto,
+    RequestOversellDto,
     SetHoldReallocationPlansDto,
 } from './dto/sales-hold-reallocation.dto'
 
@@ -38,16 +40,30 @@ export class SalesHoldReallocationController {
         return this.service.summary(query.month)
     }
 
-    /** Các đơn lô khách chưa rút có thể lấy hàng cho một dòng đơn chờ duyệt đang thiếu tồn. */
-    @Get('donors')
-    @RequirePermissions(PERMISSIONS.sales.oversell)
-    donors(@Query() query: HoldDonorQueryDto) {
-        return this.service.donorOptions(query.salesOrderLineId)
+    /** Sale xin bán vượt cho đơn đang thiếu hàng — gửi quản lý Sale duyệt. */
+    @Post('orders/:orderId/oversell-request')
+    @RequirePermissions(PERMISSIONS.sales.view)
+    requestOversell(@Param('orderId') orderId: string, @Body() dto: RequestOversellDto, @Req() req: Request) {
+        return this.service.requestOversell(orderId, dto.note, actorFrom(req))
     }
 
-    /** Cho phép bán vượt: chọn đơn lô và lượng lấy; hàng chuyển sang đơn này khi đơn duyệt xong. */
-    @Put('lines/:lineId/plans')
+    /** Quản lý Sale cho phép / không cho phép bán vượt. */
+    @Post('orders/:orderId/oversell-decision')
     @RequirePermissions(PERMISSIONS.sales.oversell)
+    decideOversell(@Param('orderId') orderId: string, @Body() dto: DecideOversellDto, @Req() req: Request) {
+        return this.service.decideOversell(orderId, dto.approve, dto.note, actorFrom(req))
+    }
+
+    /** Các đơn lô khách chưa rút có thể mượn hàng cho một dòng đơn (đơn đã được cho phép bán vượt). */
+    @Get('donors')
+    @RequirePermissions(PERMISSIONS.sales.view)
+    donors(@Query() query: HoldDonorQueryDto, @Req() req: Request) {
+        return this.service.donorOptions(query.salesOrderLineId, actorFrom(req))
+    }
+
+    /** Sale chọn mượn hàng khách gửi (sau khi được cho phép); hàng chuyển sang đơn này khi đơn duyệt xong. */
+    @Put('lines/:lineId/plans')
+    @RequirePermissions(PERMISSIONS.sales.view)
     setPlans(@Param('lineId') lineId: string, @Body() dto: SetHoldReallocationPlansDto, @Req() req: Request) {
         return this.service.setPlans(lineId, dto.plans, actorFrom(req), dto.note)
     }

@@ -1,5 +1,5 @@
 import { BadRequestException, Injectable } from '@nestjs/common'
-import { google } from 'googleapis'
+import { auth as driveAuth, drive as createDrive } from 'googleapis/build/src/apis/drive'
 import { Readable } from 'stream'
 import * as crypto from 'crypto'
 
@@ -20,14 +20,14 @@ export class DevDriveTestService {
 
         const creds = JSON.parse(jsonStr)
 
-        const auth = new google.auth.JWT({
+        const auth = new driveAuth.JWT({
             email: creds.client_email,
             key: creds.private_key,
             scopes: ['https://www.googleapis.com/auth/drive'],
         })
 
         await auth.authorize()
-        const drive = google.drive({ version: 'v3', auth })
+        const drive = createDrive({ version: 'v3', auth })
 
         const checksumSha256 = sha256(file.buffer)
         const fileName = file.originalname || `test-${Date.now()}.pdf`

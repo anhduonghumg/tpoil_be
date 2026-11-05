@@ -1,3 +1,5 @@
+Hướng dẫn triển khai TPOIL lên VPS bằng Docker, HTTPS, backup Google Drive và phục hồi: [deploy/README.vi.md](deploy/README.vi.md).
+
 <p align="center">
   <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
 </p>

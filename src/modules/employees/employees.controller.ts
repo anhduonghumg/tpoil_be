@@ -23,6 +23,7 @@ export class EmployeesController {
             q: q.q,
             status: q.status,
             deptId: q.deptId,
+            deptName: q.deptName,
             sortBy: q.sortBy,
             sortDir: q.sortDir,
             page: Number(q.page),

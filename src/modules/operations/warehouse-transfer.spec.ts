@@ -16,6 +16,7 @@ type Restriction = { inventoryLotId: string; warehouseId: string; ownerPartyId: 
 
 function groupRows(rows: Restriction[]) {
     return rows.map((row) => ({
+        productId: 'P',
         inventoryLotId: row.inventoryLotId,
         warehouseId: row.warehouseId,
         ownerPartyId: row.ownerPartyId,
@@ -55,7 +56,23 @@ function makeSaveTransfer(options: {
                 })),
             ),
         },
-        inventoryReservationLine: { groupBy: jest.fn().mockResolvedValue(groupRows(options.reserved ?? [])) },
+        inventoryReservationLine: {
+            // Hàng khách gửi (đơn lô) không có trong các ca này: truy vấn có lọc theo phiếu giữ trả rỗng.
+            groupBy: jest.fn((args: any) =>
+                Promise.resolve(args.where?.reservation ? [] : groupRows(options.reserved ?? [])),
+            ),
+            findMany: jest.fn().mockResolvedValue(
+                (options.reserved ?? []).map((row) => ({
+                    productId: 'P',
+                    warehouseId: row.warehouseId,
+                    ownerPartyId: row.ownerPartyId,
+                    inventoryLotId: row.inventoryLotId,
+                    activeActualQty: D(row.qty),
+                    withdrawalRequestLineId: null,
+                    reservation: { withdrawalRequestId: null, salesOrder: { kind: 'SINGLE' } },
+                })),
+            ),
+        },
         inventoryPendingRelease: { groupBy: jest.fn().mockResolvedValue(groupRows(options.pending ?? [])) },
         inventoryBlock: { groupBy: jest.fn().mockResolvedValue([]) },
         inventoryMovementLine: {

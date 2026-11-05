@@ -183,6 +183,16 @@ export class CalculateTermPricingDto {
     @IsNumber()
     bankGuaranteeRate?: number
 
+    /** Thuế suất VAT (%). Bỏ trống = theo dòng đơn mua (mặc định 8). */
+    @IsOptional()
+    @IsNumber()
+    vatRate?: number
+
+    /** Giá trị thanh toán theo đơn hàng nhập tay; bỏ trống = hệ thống tự tính. */
+    @IsOptional()
+    @IsNumber()
+    contractPaymentAmountInputVnd?: number
+
     @IsOptional()
     @IsNumber()
     envTaxAmountVnd?: number

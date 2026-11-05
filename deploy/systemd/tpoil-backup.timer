@@ -1,0 +1,10 @@
+[Unit]
+Description=TPOIL daily backup at 02:00 Vietnam time
+
+[Timer]
+OnCalendar=*-*-* 02:00:00 Asia/Ho_Chi_Minh
+Persistent=true
+Unit=tpoil-backup.service
+
+[Install]
+WantedBy=timers.target

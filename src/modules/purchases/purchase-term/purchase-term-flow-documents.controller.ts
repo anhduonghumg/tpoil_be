@@ -1,9 +1,11 @@
-import { Body, Controller, Param, Post } from '@nestjs/common'
+import { Body, Controller, Get, Param, Post, Req } from '@nestjs/common'
+import type { Request } from 'express'
 import {
     CreateTermBankInstructionDto,
     CreateTermPaymentRequestDto,
     CreateTermSettlementAdjustmentDto,
     MatchTermBankInstructionDto,
+    RecordTermSettlementRefundDto,
 } from './dto/term-flow-documents.dto'
 import { PurchaseTermFlowDocumentsService } from './purchase-term-flow-documents.service'
 
@@ -29,5 +31,30 @@ export class PurchaseTermFlowDocumentsController {
     @Post(':orderId/settlement-adjustment')
     createSettlementAdjustment(@Param('orderId') orderId: string, @Body() dto: CreateTermSettlementAdjustmentDto) {
         return this.service.createSettlementAdjustment(orderId, dto)
+    }
+
+    @Post(':orderId/settlement-adjustment/:id/confirm')
+    confirmSettlement(@Param('orderId') orderId: string, @Param('id') id: string, @Req() req: Request) {
+        return this.service.confirmSettlement(orderId, id, (req as any).user?.id)
+    }
+
+    @Post(':orderId/settlement-adjustment/:id/cancel')
+    cancelSettlement(@Param('orderId') orderId: string, @Param('id') id: string) {
+        return this.service.cancelSettlement(orderId, id)
+    }
+
+    @Get(':orderId/settlement-adjustment/:id/refund-candidates')
+    settlementRefundCandidates(@Param('orderId') orderId: string, @Param('id') id: string) {
+        return this.service.settlementRefundCandidates(orderId, id)
+    }
+
+    @Post(':orderId/settlement-adjustment/:id/refund')
+    recordSettlementRefund(@Param('orderId') orderId: string, @Param('id') id: string, @Body() dto: RecordTermSettlementRefundDto, @Req() req: Request) {
+        return this.service.recordSettlementRefund(orderId, id, dto, (req as any).user?.id)
+    }
+
+    @Post(':orderId/settlement-adjustment/:id/refund/undo')
+    unrecordSettlementRefund(@Param('orderId') orderId: string, @Param('id') id: string) {
+        return this.service.unrecordSettlementRefund(orderId, id)
     }
 }

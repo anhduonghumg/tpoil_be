@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
 
 import {
+    ExpectedSupplyStatus,
     FuelProductGroup,
     FxStage,
     PricingRunStatus,
@@ -11,6 +12,7 @@ import {
     PurchaseBizType,
     PurchaseOrderStatus,
     QtyBasis,
+    ShipCharterOrderStatus,
 } from '@prisma/client'
 
 import { PrismaService } from 'src/infra/prisma/prisma.service'
@@ -20,6 +22,7 @@ import { OPERATIONS_NOTIFICATION_EVENTS } from 'src/modules/notifications/notifi
 import { CalculateTermPricingDto } from './dto/calculate-term-pricing.dto'
 import { TermBossSheetDto } from './dto/boss-sheet.dto'
 import { BossSheetInputs, BossSheetQuantities, buildBossSheetRows, calculateBossSheet } from './boss-sheet.calculator'
+import { findPlattsWindow } from './platts-window'
 import { createHash } from 'node:crypto'
 import pdf = require('pdf-parse')
 import Tesseract = require('tesseract.js')
@@ -107,10 +110,13 @@ export class PurchaseTermPricingService {
      * =========================
      */
 
-    private addDays(date: Date, days: number): Date {
-        const d = new Date(date)
-        d.setUTCDate(d.getUTCDate() + days)
-        return d
+    /** Ngày làm việc kế tiếp (bỏ thứ 7, chủ nhật) sau ngày YYYY-MM-DD. */
+    private nextWorkday(day?: string) {
+        if (!day) return undefined
+        const d = new Date(`${day.slice(0, 10)}T00:00:00.000Z`)
+        do d.setUTCDate(d.getUTCDate() + 1)
+        while (d.getUTCDay() === 0 || d.getUTCDay() === 6)
+        return d.toISOString().slice(0, 10)
     }
 
     private toDateOnly(value?: string | Date | null): Date | undefined {
@@ -313,7 +319,8 @@ export class PurchaseTermPricingService {
 
         if (priceDays.length) {
             fields.priceDays = priceDays.slice(0, 11)
-            fields.plattsBaseDate = fields.priceDays[fields.priceDays.length - 1]?.quoteDate
+            // File bảng tạm: 11 ngày tới T-1, nên ngày mốc T = ngày làm việc kế tiếp sau ngày giá cuối.
+            fields.plattsBaseDate = this.nextWorkday(fields.priceDays[fields.priceDays.length - 1]?.quoteDate)
             fields.mopsAvgUsdPerBbl =
                 fields.priceDays.reduce((sum, item) => sum + item.priceUsdPerBbl, 0) / fields.priceDays.length
         }
@@ -513,9 +520,6 @@ export class PurchaseTermPricingService {
      */
 
     private async getOrCreateRun(tx: Prisma.TransactionClient, order: any, dto: CalculateTermPricingDto) {
-        const inputHash = createHash('sha256')
-            .update(JSON.stringify({ orderId: order.id, dto }))
-            .digest('hex')
         const existed = await tx.purchasePricingRun.findFirst({
             where: {
                 purchaseOrderId: order.id,
@@ -529,6 +533,12 @@ export class PurchaseTermPricingService {
         if (existed && existed.status !== PricingRunStatus.POSTED) {
             return existed
         }
+
+        // Lần đã chốt (POSTED) không sửa: lưu lại tạo lần mới (version + 1) thay thế lần cũ.
+        // Hash gồm cả version để lưu lại đúng số liệu cũ vẫn không trùng khóa (purchaseOrderId, inputHash).
+        const inputHash = createHash('sha256')
+            .update(JSON.stringify({ orderId: order.id, version: (existed?.version ?? 0) + 1, dto }))
+            .digest('hex')
 
         const qtyActualTotal = order.receipts.reduce(
             (sum: number, receipt: any) =>
@@ -581,8 +591,6 @@ export class PurchaseTermPricingService {
 
         const hasBillNormalize = stages.some((x: any) => x.stageType === PricingStageType.BILL_NORMALIZE)
 
-        const hasFinal = stages.some((x: any) => x.stageType === PricingStageType.FINAL)
-
         if (stageType === PricingStageType.BILL_NORMALIZE && !hasEstimate) {
             throw new BadRequestException('ESTIMATE_REQUIRED')
         }
@@ -591,9 +599,24 @@ export class PurchaseTermPricingService {
             throw new BadRequestException('BILL_NORMALIZE_REQUIRED')
         }
 
-        if (stageType === PricingStageType.FINAL && hasFinal) {
-            throw new BadRequestException('POSTED_PRICING_IMMUTABLE')
+        // Bảng chính thức ghi giá vốn vào lô: mọi phiếu giao nhận phải đã được kho nhập vào tồn,
+        // nếu không phiếu nhập sau sẽ không có giá vốn chốt.
+        const notStocked = stageType === PricingStageType.FINAL ? order.receipts.filter((receipt: any) => !receipt.stockPostedAt) : []
+        if (notStocked.length) {
+            throw new BadRequestException({
+                code: 'TERM_RECEIPTS_NOT_STOCKED',
+                message: `Còn ${notStocked.length} phiếu giao nhận kho chưa nhập (${notStocked.map((receipt: any) => receipt.receiptNo).join(', ')}). Yêu cầu nhập kho và chờ kho xác nhận trước khi lập bảng chính thức.`,
+            })
         }
+
+        // Bảng chính thức đã chốt vẫn được lưu lại: tạo lần điều chỉnh mới và đánh giá lại giá vốn lô
+        // (phần còn tồn và phần đã xuất bán) theo đơn giá mới, xem createCostLayers/revalueIssuedPortion.
+    }
+
+    /** Thuế suất VAT (%) theo dòng đơn mua; chưa khai thì 8%. */
+    private orderVatRate(order: any) {
+        const rate = order?.lines?.find((line: any) => line.taxRate !== null && line.taxRate !== undefined)?.taxRate
+        return rate === undefined || rate === null ? 8 : this.toNumber(rate)
     }
 
     private async createStageBase(tx: Prisma.TransactionClient, runId: string, order: any, dto: CalculateTermPricingDto, stageType: PricingStageType) {
@@ -636,7 +659,7 @@ export class PurchaseTermPricingService {
             })
         }
 
-        const mops = Number(dto.mopsAvgUsdPerBbl ?? 0)
+        const mops = this.round(Number(dto.mopsAvgUsdPerBbl ?? 0), 3)
         const premium = Number(dto.premiumUsdPerBbl ?? order.termProfile?.premiumUsdPerBbl ?? 0)
         const specialTax = Number(dto.specialConsumptionTaxUsdPerBbl ?? 0)
 
@@ -644,6 +667,8 @@ export class PurchaseTermPricingService {
             data: {
                 runId,
                 stageType,
+                // Ngày mốc Platts (T) để mở lại bảng đúng mốc: bảng tạm lấy 11 ngày tới T-1, bảng chính thức T±5.
+                inputSnapshot: dto.plattsBaseDate ? { plattsBaseDate: dto.plattsBaseDate.slice(0, 10) } : {},
 
                 mopsAvgUsdPerBbl: new Prisma.Decimal(mops),
                 premiumUsdPerBbl: new Prisma.Decimal(premium),
@@ -686,12 +711,46 @@ export class PurchaseTermPricingService {
 
                 bankGuaranteeRate: dto.bankGuaranteeRate !== undefined && dto.bankGuaranteeRate !== null ? new Prisma.Decimal(dto.bankGuaranteeRate) : null,
 
+                vatRate: new Prisma.Decimal(dto.vatRate ?? this.orderVatRate(order)),
+
+                contractPaymentAmountInputVnd:
+                    dto.contractPaymentAmountInputVnd !== undefined && dto.contractPaymentAmountInputVnd !== null
+                        ? new Prisma.Decimal(dto.contractPaymentAmountInputVnd)
+                        : null,
+
                 envTaxAmountVnd: dto.envTaxAmountVnd !== undefined && dto.envTaxAmountVnd !== null ? new Prisma.Decimal(dto.envTaxAmountVnd) : null,
 
                 vatAmountVnd: dto.vatAmountVnd !== undefined && dto.vatAmountVnd !== null ? new Prisma.Decimal(dto.vatAmountVnd) : null,
 
                 note: dto.note?.trim() || null,
             },
+        })
+    }
+
+    /**
+     * Số lít trên bảng tạm tính lần 1 là số đặt với NCC (đơn đặt hàng in theo bảng này). Đổi số ở đây thì
+     * đơn mua, hàng sắp về của kho và lệnh thuê tàu chưa xác nhận đi theo, để mọi chỗ cùng một số.
+     * Chỉ áp cho đơn một mặt hàng và khi chưa có phiếu giao nhận.
+     */
+    private async syncOrderQtyFromEstimate(tx: Prisma.TransactionClient, order: any, stageId: string, dto: CalculateTermPricingDto) {
+        const qty = Number(dto.tankQtyLiter ?? 0)
+        if (!(qty > 0) || order.lines?.length !== 1 || order.receipts?.length) return
+        const line = order.lines[0]
+        if (Math.abs(Number(line.orderedQty ?? 0) - qty) < 0.001) return
+
+        const value = new Prisma.Decimal(qty)
+        await tx.purchaseOrderLine.update({ where: { id: line.id }, data: { orderedQty: value } })
+        await tx.purchasePricingStageLine.updateMany({ where: { stageId, purchaseOrderLineId: line.id }, data: { qtyActual: value, qtyV15: value } })
+        await tx.expectedSupply.updateMany({
+            where: { purchaseOrderLineId: line.id, status: ExpectedSupplyStatus.OPEN },
+            data: { expectedActualQty: value, version: { increment: 1 } },
+        })
+        await tx.shipCharterOrder.updateMany({
+            where: {
+                purchaseOrderId: order.id,
+                status: { in: [ShipCharterOrderStatus.DRAFT, ShipCharterOrderStatus.WAITING_CONFIRMATION] },
+            },
+            data: { plannedQty: value },
         })
     }
 
@@ -746,29 +805,11 @@ export class PurchaseTermPricingService {
             return []
         }
 
-        const baseDate = this.toDateOnly(dto.plattsBaseDate)!
-
-        const daysBefore = dto.plattsDaysBefore ?? 5
+        // Bảng tạm (after = 0): 11 ngày có giá tới T-1. Bảng chính thức (after = 5): T±5.
         const daysAfter = dto.plattsDaysAfter ?? 5
-
-        const fromDate = this.addDays(baseDate, -daysBefore)
-        const toDate = this.addDays(baseDate, daysAfter)
-
-        const quotes = await tx.commodityPriceQuote.findMany({
-            where: {
-                productId: {
-                    in: productIds,
-                },
-                source: 'PLATTS',
-                quoteDate: {
-                    gte: fromDate,
-                    lte: toDate,
-                },
-            },
-            orderBy: {
-                quoteDate: 'asc',
-            },
-        })
+        const limit = daysAfter ? daysAfter * 2 + 1 : (dto.plattsDaysBefore ?? 11)
+        if (!productIds[0]) return []
+        const quotes = await findPlattsWindow(tx, productIds[0], dto.plattsBaseDate, limit, daysAfter)
 
         if (!quotes.length) {
             return []
@@ -840,7 +881,8 @@ export class PurchaseTermPricingService {
 
         const priceDays = stage.priceDays ?? []
 
-        const avgPlatts = priceDays.length > 0 ? priceDays.reduce((sum, x) => sum + this.toNumber(x.priceUsdPerBbl), 0) / priceDays.length : this.toNumber(stage.mopsAvgUsdPerBbl)
+        // Giá Platts trung bình chỉ lấy 3 số thập phân.
+        const avgPlatts = this.round(priceDays.length > 0 ? priceDays.reduce((sum, x) => sum + this.toNumber(x.priceUsdPerBbl), 0) / priceDays.length : this.toNumber(stage.mopsAvgUsdPerBbl), 3)
 
         const premium = this.toNumber(stage.premiumUsdPerBbl)
         const specialTax = this.toNumber(stage.specialConsumptionTaxUsdPerBbl)
@@ -889,19 +931,33 @@ export class PurchaseTermPricingService {
         const sellingUnitPriceVndPerLiter = tankUnitPriceVndPerLiter + envTaxVndPerLiter + extraCostVndPerLiter + fundAdjustmentVndPerLiter
 
         const temporaryAmountVnd = sellingUnitPriceVndPerLiter * tankQtyLiter
-        const contractPaymentRate = this.toNumber(stage.contractPaymentRate)
-        const contractPaymentAmountVnd = temporaryAmountVnd * contractPaymentRate / 100
+        // VAT tính trên toàn bộ thành tiền trước VAT (hàng + BVMT + chi phí khác), như hóa đơn NCC.
+        const vatRate = stage.vatRate === null || stage.vatRate === undefined ? 8 : this.toNumber(stage.vatRate)
+        const vatAmountVnd = temporaryAmountVnd * vatRate / 100
+        const totalAfterVatVnd = temporaryAmountVnd + vatAmountVnd
+        // Giá trị thanh toán theo đơn hàng (chuyển trước): khoản đệm LC chỉ áp trên tiền hàng sau
+        // VAT (USD × tỷ giá), BVMT và các khoản khác giữ nguyên — đúng cách NCC lập thông báo
+        // tạm tính. Tỷ lệ 100% = đúng tổng sau VAT. Có số nhập tay thì dùng số đó.
+        const contractPaymentRate =
+            stage.contractPaymentRate === null || stage.contractPaymentRate === undefined ? 100 : this.toNumber(stage.contractPaymentRate)
+        const goodsAfterVatVnd = paymentAmountUsd * fxRate * (1 + vatRate / 100)
+        const contractPaymentAutoVnd = totalAfterVatVnd + goodsAfterVatVnd * (contractPaymentRate - 100) / 100
+        const contractPaymentAmountVnd =
+            stage.contractPaymentAmountInputVnd === null || stage.contractPaymentAmountInputVnd === undefined
+                ? contractPaymentAutoVnd
+                : this.toNumber(stage.contractPaymentAmountInputVnd)
+        // Thu bảo lãnh tính trên giá trị thanh toán theo đơn hàng; chỉ ghi để biết, không cộng vào.
         const bankGuaranteeRate = this.toNumber(stage.bankGuaranteeRate)
-        const bankGuaranteeFeeVnd = temporaryAmountVnd * bankGuaranteeRate / 100
+        const bankGuaranteeFeeVnd = contractPaymentAmountVnd * bankGuaranteeRate / 100
 
         const retailPriceVndPerLiter = this.toNumber(stage.retailPriceVndPerLiter)
 
         const discountVndPerLiter = retailPriceVndPerLiter > 0 ? retailPriceVndPerLiter - sellingUnitPriceVndPerLiter : 0
 
         for (const line of stage.lines) {
-            // Bảng xuất hóa đơn tính theo lượng lên bồn thực tế (L); các bảng khác theo V15.
+            // Bảng xuất hóa đơn và bảng chính thức tính theo số lượng mua thực tế (bill L); bảng tạm theo V15.
             const qty =
-                stage.stageType === PricingStageType.BILL_NORMALIZE
+                stage.stageType === PricingStageType.BILL_NORMALIZE || stage.stageType === PricingStageType.FINAL
                     ? this.toNumber(line.qtyActual)
                     : this.toNumber(line.qtyV15 ?? line.qtyActual)
 
@@ -936,7 +992,11 @@ export class PurchaseTermPricingService {
                 bankGuaranteeFeeVnd: new Prisma.Decimal(bankGuaranteeFeeVnd),
                 discountVndPerLiter: new Prisma.Decimal(discountVndPerLiter),
 
-                totalAmountVnd: new Prisma.Decimal(temporaryAmountVnd),
+                amountVndBeforeTax: new Prisma.Decimal(temporaryAmountVnd),
+                vatAmountVnd: new Prisma.Decimal(vatAmountVnd),
+                // Tổng tiền thanh toán = sau VAT (đơn đặt hàng, đề nghị thanh toán, quyết toán dùng số này).
+                totalAmountVnd: new Prisma.Decimal(totalAfterVatVnd),
+                // Đơn giá trước VAT: giá vốn tồn kho dùng số này.
                 unitVndPerLiter: new Prisma.Decimal(sellingUnitPriceVndPerLiter),
             },
         })
@@ -969,8 +1029,19 @@ export class PurchaseTermPricingService {
         for (const issue of issues) {
             const qty = issue.actualQtyDelta.negated()
             if (!qty.greaterThan(0)) continue
-            // What the sale was originally charged per unit.
-            const chargedUnit = issue.valueDelta.negated().div(qty)
+            // What the sale is currently charged per unit: the original issue plus any revaluation
+            // already booked by an earlier final pricing run (so a revised final only books the difference).
+            const prior = await tx.costLayerEntry.aggregate({
+                where: {
+                    costLayerId: args.costLayerId,
+                    type: 'REVALUATION',
+                    idempotencyKey: { endsWith: `:issue:${issue.id}:revalue` },
+                    reversedBy: null,
+                },
+                _sum: { valueDelta: true },
+            })
+            const chargedValue = issue.valueDelta.plus(prior._sum.valueDelta ?? 0).negated()
+            const chargedUnit = chargedValue.div(qty)
             const delta = qty.mul(args.finalUnitCost.minus(chargedUnit))
             if (delta.isZero()) continue
 
@@ -1036,16 +1107,19 @@ export class PurchaseTermPricingService {
                         ? new Prisma.Decimal(0)
                         : existing.remainingValue.div(existing.remainingActualQty)
                     const valueDelta = existing.remainingActualQty.mul(unitCost.minus(currentUnit))
-                    await tx.costLayerEntry.create({
-                        data: {
-                            costLayerId: existing.id,
-                            type: 'REVALUATION',
-                            valueDelta,
-                            pricingStageLineId: pricingLine.id,
-                            idempotencyKey: `pricing:${runId}:lot:${receiptLine.lot.id}:revalue`,
-                            effectiveAt: new Date(),
-                        },
-                    })
+                    // Điều chỉnh không đổi đơn giá (hoặc lô đã xuất hết): không có chênh lệch để ghi.
+                    if (!valueDelta.isZero()) {
+                        await tx.costLayerEntry.create({
+                            data: {
+                                costLayerId: existing.id,
+                                type: 'REVALUATION',
+                                valueDelta,
+                                pricingStageLineId: pricingLine.id,
+                                idempotencyKey: `pricing:${runId}:lot:${receiptLine.lot.id}:revalue`,
+                                effectiveAt: new Date(),
+                            },
+                        })
+                    }
                     await tx.inventoryCostLayer.update({
                         where: { id: existing.id },
                         data: {
@@ -1127,7 +1201,7 @@ export class PurchaseTermPricingService {
             const priceDays = await this.createPriceDays(tx, stage.id, dto, productIds)
 
             if (priceDays.length && (dto.mopsAvgUsdPerBbl === undefined || dto.mopsAvgUsdPerBbl === null)) {
-                const avg = priceDays.reduce((sum, x) => sum + Number(x.priceUsdPerBbl || 0), 0) / priceDays.length
+                const avg = this.round(priceDays.reduce((sum, x) => sum + Number(x.priceUsdPerBbl || 0), 0) / priceDays.length, 3)
 
                 const premium = Number(dto.premiumUsdPerBbl ?? order.termProfile?.premiumUsdPerBbl ?? 0)
                 const specialTax = Number(dto.specialConsumptionTaxUsdPerBbl ?? 0)
@@ -1163,6 +1237,7 @@ export class PurchaseTermPricingService {
                     },
                 })
             } else if (stageType === PricingStageType.ESTIMATE) {
+                await this.syncOrderQtyFromEstimate(tx, order, stage.id, dto)
                 await this.notifyCharterCostsEstimated(tx, order, dto)
                 await tx.purchasePricingRun.update({
                     where: {
@@ -1441,7 +1516,7 @@ export class PurchaseTermPricingService {
 
         addRow({
             code: 'EXTRA_COST_PER_LITER',
-            label: 'Chi phí phát sinh',
+            label: 'Chi phí khác',
             value: stage.extraCostVndPerLiter,
             unit: 'VND/lit',
             rowType: PricingSheetRowType.COST,
@@ -1488,6 +1563,24 @@ export class PurchaseTermPricingService {
         })
 
         addRow({
+            code: 'VAT_AMOUNT',
+            label: `VAT ${this.toNumber(stage.vatRate ?? 8)}%`,
+            value: stage.vatAmountVnd,
+            unit: 'VND',
+            rowType: PricingSheetRowType.TAX,
+        })
+
+        addRow({
+            code: 'TOTAL_AFTER_VAT',
+            label: 'Tổng tiền thanh toán (sau VAT)',
+            value: stage.totalAmountVnd,
+            unit: 'VND',
+            rowType: PricingSheetRowType.RESULT,
+            isResult: true,
+            isBold: true,
+        })
+
+        addRow({
             code: 'INPUT_QTY',
             label: 'Số lượng nhập',
             value: stage.tankQtyLiter,
@@ -1511,7 +1604,9 @@ export class PurchaseTermPricingService {
             label: 'Giá trị thanh toán theo đơn hàng',
             value: stage.contractPaymentAmountVnd,
             unit: 'VND',
-            formula: 'Thành tiền trước thuế VAT * tỷ lệ thanh toán',
+            formula: stage.contractPaymentAmountInputVnd != null
+                ? 'Nhập tay'
+                : 'Tổng sau VAT + tiền hàng sau VAT × (tỷ lệ − 100%)',
             rowType: PricingSheetRowType.RESULT,
             isResult: true,
             isBold: true,
@@ -1531,7 +1626,7 @@ export class PurchaseTermPricingService {
             label: 'Phí bảo lãnh ngân hàng',
             value: stage.bankGuaranteeFeeVnd,
             unit: 'VND',
-            formula: 'Thành tiền trước thuế VAT * tỷ lệ phí bảo lãnh',
+            formula: 'Giá trị thanh toán theo đơn hàng × tỷ lệ phí bảo lãnh',
             rowType: PricingSheetRowType.COST,
             isBold: true,
         })
@@ -1590,10 +1685,64 @@ export class PurchaseTermPricingService {
     }
 
     /**
+     * Ngày mốc Platts của bảng sếp = ngày bill sớm nhất trên các phiếu giao nhận đã xác nhận.
+     * Phiếu đổi ngày bill (hoặc mới xác nhận / hủy) thì bảng sếp đã lưu tự lấy lại 11 ngày Platts T±5
+     * quanh ngày mới, các ô nhập khác giữ nguyên. Trả về ngày mốc mới nếu có cập nhật.
+     */
+    async refreshBossSheetPlatts(orderId: string): Promise<string | null> {
+        const order = await this.getOrderForPricing(orderId)
+        // Bảng sếp đang dùng = bảng của lần tính giá mới nhất có bảng sếp.
+        const run = [...(order.pricingRuns ?? [])]
+            .sort((a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+            .find((item: any) => (item.stages ?? []).some((s: any) => s.stageType === PricingStageType.BOSS_SHEET))
+        const stage = run?.stages.find((item: any) => item.stageType === PricingStageType.BOSS_SHEET)
+        if (!run || !stage) return null
+
+        const billDates: string[] = order.receipts
+            .flatMap((receipt: any) => receipt.lines ?? [])
+            .map((line: any) => (line.billDate ? (line.billDate as Date).toISOString().slice(0, 10) : null))
+            .filter((day: string | null): day is string => !!day)
+            .sort()
+        const anchor = billDates[0]
+        const snapshot = (stage.inputSnapshot ?? {}) as Record<string, any>
+        if (!anchor || String(snapshot.billDate ?? '').slice(0, 10) === anchor) return null
+
+        const productId = order.lines?.[0]?.productId
+        if (!productId) return null
+        const days = await findPlattsWindow(this.prisma, productId, anchor, 11, 5)
+
+        const keep = (key: string) => (snapshot[key] === undefined || snapshot[key] === null ? undefined : Number(snapshot[key]))
+        await this.createBossSheet(orderId, {
+            billDate: anchor,
+            priceDays: days.length
+                ? days.map((d) => ({ quoteDate: d.quoteDate.toISOString().slice(0, 10), priceUsdPerBbl: d.priceUsdPerBbl }))
+                : (snapshot.priceDays ?? []),
+            premiumUsdPerBbl: keep('premiumUsdPerBbl'),
+            specialConsumptionTaxUsdPerBbl: keep('specialConsumptionTaxUsdPerBbl'),
+            fxRateDate: snapshot.fxRateDate ?? undefined,
+            fxRate: keep('fxRate'),
+            envFeeVnd: keep('envFeeVnd'),
+            inspectionInsuranceVnd: keep('inspectionInsuranceVnd'),
+            fundVndPerLiter: keep('fundVndPerLiter'),
+            marginFeeVndPerLiter: keep('marginFeeVndPerLiter'),
+            vatRate: keep('vatRate'),
+            transportFeeVndPerLiter: keep('transportFeeVndPerLiter'),
+            storageFeeVndPerLiter: keep('storageFeeVndPerLiter'),
+            withdrawLossRatePercent: keep('withdrawLossRatePercent'),
+            retailPriceVndPerLiter: keep('retailPriceVndPerLiter'),
+            retailPrice2VndPerLiter: keep('retailPrice2VndPerLiter'),
+            retailPriceV15VndPerLiter: keep('retailPriceV15VndPerLiter'),
+            retailPriceDate: snapshot.retailPriceDate ?? undefined,
+            note: stage.note ?? undefined,
+        } as TermBossSheetDto, run.id)
+        return anchor
+    }
+
+    /**
      * Bảng sếp: chỉ cần phiếu giao nhận có bill nhà máy (số thùng, số lượng bill). Không phụ thuộc
      * bảng chính thức và không đổi trạng thái lần tính giá.
      */
-    async createBossSheet(orderId: string, dto: TermBossSheetDto) {
+    async createBossSheet(orderId: string, dto: TermBossSheetDto, inRunId?: string) {
         const order = await this.getOrderForPricing(orderId)
 
         if (order.status === PurchaseOrderStatus.CANCELLED) {
@@ -1629,14 +1778,19 @@ export class PurchaseTermPricingService {
         const decimal = (value: number | null) => (value === null ? null : new Prisma.Decimal(value))
 
         const stageId = await this.prisma.$transaction(async (tx) => {
-            const run = await this.getOrCreateRun(tx, order, {
-                billDate: dto.billDate,
-                qtyBasisSelected: QtyBasis.ACTUAL,
-            } as CalculateTermPricingDto)
+            // Tự cập nhật theo phiếu giao nhận: ghi đè đúng bảng sếp đang dùng, không mở lần tính giá mới.
+            const runId =
+                inRunId ??
+                (
+                    await this.getOrCreateRun(tx, order, {
+                        billDate: dto.billDate,
+                        qtyBasisSelected: QtyBasis.ACTUAL,
+                    } as CalculateTermPricingDto)
+                ).id
 
             const stage = await this.createStageBase(
                 tx,
-                run.id,
+                runId,
                 order,
                 {
                     mopsAvgUsdPerBbl: result.plattsAvgUsdPerBbl,

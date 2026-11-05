@@ -1,0 +1,69 @@
+# Use together with ../compose.yaml and -p tpoil-local. Never use on a VPS.
+services:
+  db:
+    restart: 'no'
+    volumes: !override
+      - local-postgres:/var/lib/postgresql/data
+
+  redis:
+    restart: 'no'
+    volumes: !override
+      - local-redis:/data
+
+  api:
+    restart: 'no'
+    env_file: !override
+      - path: ./local/app.env
+        format: raw
+    volumes: !override
+      - local-uploads:/app/uploads
+      - local-storage:/app/storage
+      - local-public-po:/app/public/po
+
+  worker:
+    restart: 'no'
+    env_file: !override
+      - path: ./local/app.env
+        format: raw
+    volumes: !override
+      - local-uploads:/app/uploads
+      - local-storage:/app/storage
+      - local-public-po:/app/public/po
+
+  scheduler:
+    restart: 'no'
+    env_file: !override
+      - path: ./local/app.env
+        format: raw
+    volumes: !override
+      - local-uploads:/app/uploads
+      - local-storage:/app/storage
+      - local-public-po:/app/public/po
+
+  migrate:
+    env_file: !override
+      - path: ./local/app.env
+        format: raw
+    volumes: !override
+      - local-uploads:/app/uploads
+      - local-storage:/app/storage
+      - local-public-po:/app/public/po
+
+  edge:
+    restart: 'no'
+    ports: !override
+      - '8080:80'
+      - '8443:443'
+    volumes: !override
+      - ./local/Caddyfile:/etc/caddy/Caddyfile:ro
+      - local-caddy-data:/data
+      - local-caddy-config:/config
+
+volumes:
+  local-postgres:
+  local-redis:
+  local-uploads:
+  local-storage:
+  local-public-po:
+  local-caddy-data:
+  local-caddy-config:

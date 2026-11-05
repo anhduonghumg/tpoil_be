@@ -4,6 +4,7 @@ import { Prisma } from '@prisma/client'
 import { CreateEmployeeDto } from './dto/create-employee.dto'
 import { UpdateEmployeeDto } from './dto/update-employee.dto'
 import { AppException } from 'src/common/errors/app-exception'
+import { v7 as uuidv7 } from 'uuid'
 import dayjs from 'dayjs'
 import customParseFormat from 'dayjs/plugin/customParseFormat'
 dayjs.extend(customParseFormat)
@@ -42,6 +43,10 @@ function toJsonString(v?: any) {
     } catch {
         return undefined
     }
+}
+
+function generateEmployeeCode() {
+    return `NV-${uuidv7().replace(/-/g, '').slice(-10).toUpperCase()}`
 }
 
 // function normalizeCitizen(citizen?: any) {
@@ -159,12 +164,15 @@ export class EmployeesService {
         q?: string
         status?: 'active' | 'inactive' | 'probation' | 'suspended' | 'terminated'
         deptId?: string
+        deptName?: string
         page?: number
         limit?: number
         sortBy?: string
         sortDir?: 'asc' | 'desc'
     }) {
-        const { q, status, deptId } = params
+        const { status, deptId } = params
+        const q = params.q?.trim()
+        const deptName = params.deptName?.trim()
 
         const page = Math.max(1, Number(params.page) || 1)
         const take = Math.min(100, Math.max(1, Number(params.limit) || 20))
@@ -184,11 +192,14 @@ export class EmployeesService {
                       ],
                   }
                 : {}),
-            ...(deptId
+            ...(deptId || deptName
                 ? {
                       // lọc theo membership phòng ban
                       memberships: {
-                          some: { departmentId: deptId },
+                          some: {
+                              ...(deptId ? { departmentId: deptId } : {}),
+                              ...(deptName ? { department: { name: { contains: deptName, mode: 'insensitive' } } } : {}),
+                          },
                       },
                   }
                 : {}),
@@ -223,6 +234,7 @@ export class EmployeesService {
 
     async create(dto: CreateEmployeeDto) {
         const data = mapCreateInput(dto)
+        data.code = normStr(dto.code) ?? generateEmployeeCode()
         try {
             return await this.prisma.$transaction(async (tx) => {
                 await this.validateRelations(tx, dto)

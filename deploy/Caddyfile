@@ -1,0 +1,29 @@
+{
+    email {$ACME_EMAIL}
+}
+
+{$APP_DOMAIN} {
+    encode zstd gzip
+    request_body {
+        max_size 50MB
+    }
+    @backend path /api /api/* /static /static/* /healthz
+    handle @backend {
+        reverse_proxy api:3000 {
+            stream_timeout 0
+        }
+    }
+    # Readiness details are available only inside the Docker network.
+    handle /readyz {
+        respond 404
+    }
+    handle {
+        root * /srv
+        try_files {path} /index.html
+        file_server
+    }
+    log {
+        output stdout
+        format json
+    }
+}

@@ -250,19 +250,19 @@ export class SalesDashboardService {
                 ...topCustomers.map((row) => row.customerPartyId),
             ]),
         )
-        // Có thể bán = tồn thực tế trừ phần đã giữ cho đơn khác, đang chờ chứng từ và bị khóa.
+        // Được bán = tồn thực tế trừ phần đã giữ cho đơn (kể cả hàng khách gửi) và bị khóa. Hàng
+        // chờ mở xuất vẫn được bán nên không trừ (phần giữ và phần chờ mở xuất chồng lên nhau).
         const stockRows = stockByProduct
             .map((row) => {
                 const onHand = num(row._sum.onHandActualQty)
                 const reserved = num(row._sum.reservedActualQty)
-                const pending = num(row._sum.pendingActualQty)
                 const blocked = num(row._sum.blockedActualQty)
                 return {
                     productId: row.productId,
                     onHand,
                     reserved,
-                    blocked: pending + blocked,
-                    sellable: Math.max(onHand - reserved - pending - blocked, 0),
+                    blocked,
+                    sellable: Math.max(onHand - reserved - blocked, 0),
                 }
             })
             .filter((row) => row.onHand > 0)

@@ -20,7 +20,8 @@ describe('Invoice accounting change review is independent from issuance', () => 
         await service.reviewAccountingChange('invoice', { changeId: 'change', decision: 'CONFIRMED' }, { userId: 'sale', permissions: [PERMISSIONS.sales.view] })
         expect(tx.salesWorkflowEvent.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ eventType: 'ACCOUNTING_CONFIRMED', actorId: 'sale' }) }))
         expect(tx.salesInvoice.update).not.toHaveBeenCalled()
-        expect(outbox.emit).toHaveBeenCalledWith(expect.objectContaining({ eventType: 'sales.invoice.accounting_reviewed', payload: expect.objectContaining({ recipientUserIds: ['sale', 'warehouse', 'accountant'] }) }), tx)
+        // Kết quả xác nhận chỉ báo kế toán đã sửa hóa đơn, không báo lại chính người bấm.
+        expect(outbox.emit).toHaveBeenCalledWith(expect.objectContaining({ eventType: 'sales.invoice.accounting_reviewed', payload: expect.objectContaining({ recipientUserIds: ['accountant'], excludeUserIds: ['sale'] }) }), tx)
     })
     it('allows manager rejection after sale confirmation without cancelling an issued invoice', async () => {
         const { service, tx } = setup()

@@ -8,6 +8,7 @@ import {
     SupplierInvoiceStatus,
 } from '@prisma/client'
 import { InventoryCoreService } from './inventory-core.service'
+import { SalesOrderStatusService } from 'src/modules/sales/sales-order-status.service'
 
 @Injectable()
 export class GoodsReceiptPostingService {
@@ -42,11 +43,18 @@ export class GoodsReceiptPostingService {
          * được phép trên phần đã có hóa đơn nên không giữ lại lần nữa.
          */
         awaitingSupplierInvoice?: boolean
+        /**
+         * Kho duyệt nhập theo kiểu "được bán, chưa được xuất" (TERM): hàng nằm ở Chờ mở xuất
+         * tới khi quản lý kho bấm Mở xuất. Hóa đơn NCC không mở được phần này.
+         */
+        holdForIssueRelease?: boolean
     }) {
         const ownerPartyId =
             args.ownerPartyId ?? (await this.internalOwnerPartyId(args.tx, args.warehouseId))
-        const receipt = await args.tx.goodsReceipt.findUniqueOrThrow({
+        // Mọi đường ghi tồn đều đánh dấu phiếu đã vào tồn (phiếu TERM CONFIRMED có thể chưa vào tồn).
+        const receipt = await args.tx.goodsReceipt.update({
             where: { id: args.goodsReceiptId },
+            data: { stockPostedAt: new Date() },
             select: {
                 receiptNo: true,
                 purchaseOrder: { select: { supplierCustomerId: true, releaseCode: true } },
@@ -123,13 +131,19 @@ export class GoodsReceiptPostingService {
             ],
         })
 
-        const awaitingSupplierInvoice = args.awaitingSupplierInvoice ?? true
-        let pending = awaitingSupplierInvoice
+        const holdForIssueRelease = args.holdForIssueRelease ?? false
+        const awaitingSupplierInvoice = !holdForIssueRelease && (args.awaitingSupplierInvoice ?? true)
+        const holdReason = holdForIssueRelease
+            ? 'AWAITING_ISSUE_RELEASE'
+            : awaitingSupplierInvoice
+              ? 'AWAITING_SUPPLIER_INVOICE'
+              : null
+        let pending = holdReason
             ? await args.tx.inventoryPendingRelease.findFirst({
                   where: { goodsReceiptLineId: line.id, status: { notIn: ['RELEASED', 'CANCELLED'] } },
               })
             : null
-        if (awaitingSupplierInvoice && !pending) {
+        if (holdReason && !pending) {
             pending = await args.tx.inventoryPendingRelease.create({
                 data: {
                     pendingNo: `GR-PENDING-${line.id}`,
@@ -138,7 +152,7 @@ export class GoodsReceiptPostingService {
                     ownerPartyId: line.ownerPartyId,
                     inventoryLotId: lot.id,
                     goodsReceiptLineId: line.id,
-                    reasonCode: 'AWAITING_SUPPLIER_INVOICE',
+                    reasonCode: holdReason,
                     originalActualQty: line.actualQty,
                     originalV15Qty: line.v15Qty,
                     activeActualQty: 0,
@@ -154,7 +168,9 @@ export class GoodsReceiptPostingService {
                 idempotencyKey: `goods-receipt:${args.goodsReceiptId}:pending`,
                 occurredAt: args.effectiveAt,
                 actorId: args.actorId,
-                reason: 'Chờ hóa đơn/chứng từ nhà cung cấp',
+                reason: holdForIssueRelease
+                    ? 'Chờ mở xuất: kho duyệt nhập được bán, chưa được xuất'
+                    : 'Chờ mở xuất: chờ hóa đơn/chứng từ nhà cung cấp',
             })
         }
 
@@ -298,6 +314,44 @@ export class GoodsReceiptPostingService {
     }
 
     /**
+     * Mở xuất cả phiếu: nhả mọi phần chờ mở xuất của phiếu nhập. Hàng TERM nhập trước khi có
+     * bước chọn trạng thái còn treo "chờ hóa đơn NCC" cũng được mở ở đây (TERM không chờ HĐ NCC).
+     */
+    async releaseIssueHold(
+        tx: Prisma.TransactionClient,
+        args: { goodsReceiptId: string; includeSupplierInvoiceHold: boolean; occurredAt: Date; actorId?: string | null },
+    ) {
+        const restrictions = await tx.inventoryPendingRelease.findMany({
+            where: {
+                receiptLine: { goodsReceiptId: args.goodsReceiptId },
+                status: { in: ['ACTIVE', 'PARTIALLY_RELEASED'] },
+                activeActualQty: { gt: 0 },
+                reasonCode: {
+                    in: args.includeSupplierInvoiceHold
+                        ? ['AWAITING_ISSUE_RELEASE', 'AWAITING_SUPPLIER_INVOICE']
+                        : ['AWAITING_ISSUE_RELEASE'],
+                },
+            },
+        })
+        let releasedQty = new Prisma.Decimal(0)
+        for (const restriction of restrictions) {
+            await this.inventory.changeRestriction(tx, {
+                kind: 'PENDING_RELEASE',
+                restrictionId: restriction.id,
+                type: RestrictionEventType.RELEASE,
+                actualQty: restriction.activeActualQty,
+                v15Qty: restriction.activeV15Qty,
+                idempotencyKey: `goods-receipt:${args.goodsReceiptId}:issue-release:${restriction.id}`,
+                occurredAt: args.occurredAt,
+                actorId: args.actorId,
+                reason: 'Quản lý kho mở xuất: hàng đã về thật',
+            })
+            releasedQty = releasedQty.plus(restriction.activeActualQty)
+        }
+        return { releasedQty }
+    }
+
+    /**
      * Đảo phiếu nhập thì phần tồn dự kiến mà phiếu đó đã đáp ứng phải mở lại. Để nguyên thì
      * nguồn dự kiến vẫn báo "đã về" cho lượng hàng không còn trong kho.
      */
@@ -343,6 +397,44 @@ export class GoodsReceiptPostingService {
         })
         if (!original) return null
 
+        // Hủy phiếu khi đã có đơn bán giữ trên hàng của phiếu: nhả phần giữ đó (đơn quay về chờ
+        // hàng) thay vì chặn hủy. Phần đã xuất thì vẫn chặn ở bước đảo tồn bên dưới.
+        const entries = await tx.inventoryLedgerEntry.findMany({
+            where: { postingId: original.id },
+            select: { warehouseId: true, ownerPartyId: true, inventoryLotId: true },
+        })
+        const heldLines = entries.length
+            ? await tx.inventoryReservationLine.findMany({
+                  where: {
+                      activeActualQty: { gt: 0 },
+                      OR: entries.map((entry) => ({
+                          warehouseId: entry.warehouseId,
+                          ownerPartyId: entry.ownerPartyId,
+                          inventoryLotId: entry.inventoryLotId,
+                      })),
+                  },
+                  select: {
+                      id: true,
+                      activeActualQty: true,
+                      activeV15Qty: true,
+                      reservation: { select: { salesOrderId: true } },
+                  },
+              })
+            : []
+        const affectedSalesOrderIds = new Set<string>()
+        for (const held of heldLines) {
+            await this.inventory.releaseReservationLine(tx, {
+                reservationLineId: held.id,
+                actualQty: held.activeActualQty,
+                v15Qty: held.activeV15Qty,
+                idempotencyKey: `goods-receipt:${args.goodsReceiptId}:void-unreserve:${held.id}`,
+                occurredAt: args.effectiveAt,
+                actorId: args.actorId,
+                reason: 'Hủy phiếu nhập: hàng giữ cho đơn không còn',
+            })
+            if (held.reservation.salesOrderId) affectedSalesOrderIds.add(held.reservation.salesOrderId)
+        }
+
         const restrictions = await tx.inventoryPendingRelease.findMany({
             where: {
                 receiptLine: { goodsReceiptId: args.goodsReceiptId },
@@ -362,13 +454,19 @@ export class GoodsReceiptPostingService {
                 reason: 'Đảo phiếu nhập kho',
             })
         }
-        return this.inventory.reverse(tx, {
+        const reversal = await this.inventory.reverse(tx, {
             postingId: original.id,
             postingNo: `${original.postingNo}-REV`,
             idempotencyKey: `goods-receipt:${args.goodsReceiptId}:reverse`,
             effectiveAt: args.effectiveAt,
             postedById: args.actorId,
         })
+        // Trạng thái đơn bán suy ra từ phần giữ: đơn mất hàng giữ quay về chờ hàng.
+        const orderStatus = new SalesOrderStatusService()
+        for (const salesOrderId of affectedSalesOrderIds) {
+            await orderStatus.recompute(tx, salesOrderId)
+        }
+        return Object.assign(reversal, { affectedSalesOrderIds: [...affectedSalesOrderIds] })
     }
 
     /**

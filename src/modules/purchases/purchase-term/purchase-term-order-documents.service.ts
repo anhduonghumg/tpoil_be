@@ -258,9 +258,15 @@ export class PurchaseTermOrderDocumentsService {
         }
 
         let assigned = 0
+        // Số lít từng dòng theo tỷ lệ, sao cho cộng lại đúng bằng tổng trên bảng giá.
+        const lineSum = lines.reduce((sum: number, line: any) => sum + this.toNumber(line.qtyV15 ?? line.qtyActual), 0)
+        const scale = lineSum > 0 && totalQty > 0 ? totalQty / lineSum : 1
+        let assignedQty = 0
 
         return lines.map((line: any, index: number) => {
-            const qty = this.toNumber(line.qtyV15 ?? line.qtyActual)
+            const rawQty = this.toNumber(line.qtyV15 ?? line.qtyActual) * scale
+            const qty = index === lines.length - 1 ? totalQty - assignedQty : Math.round(rawQty)
+            assignedQty += qty
             const amount = index === lines.length - 1 ? totalAmount - assigned : qty * unitPrice
             assigned += amount
 

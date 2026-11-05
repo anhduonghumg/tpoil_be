@@ -12,7 +12,7 @@ function baseWorkflow(tx: any) {
     const workflow = Object.create(SalesOrderWorkflowService.prototype) as any
     workflow.prisma = { $transaction: (fn: any) => fn(tx) }
     workflow.events = { record: jest.fn() }
-    workflow.notificationOutbox = { emit: jest.fn() }
+    workflow.notificationOutbox = { emit: jest.fn(), resolveWorkItems: jest.fn() }
     workflow.orders = { detail: jest.fn().mockResolvedValue({ id: 'so1' }) }
     workflow.logger = { warn: jest.fn() }
     return workflow
@@ -51,6 +51,40 @@ describe('SalesOrderWorkflowService.recall — yêu cầu xe', () => {
         })
         expect(workflow.notificationOutbox.emit).toHaveBeenCalledWith(
             expect.objectContaining({ eventType: 'sales.transport.cancelled' }),
+            tx,
+        )
+    })
+
+    it('đội xe chưa nhận chuyến thì chỉ rút việc khỏi hàng chờ, không gửi thông báo hủy', async () => {
+        const { workflow, tx } = make('NEW')
+        await workflow.recall('so1', actor)
+        expect(tx.salesOrderTransportRequest.update).toHaveBeenCalledWith({
+            where: { id: 'tr1' },
+            data: { status: 'CANCELLED' },
+        })
+        expect(workflow.notificationOutbox.emit).not.toHaveBeenCalledWith(
+            expect.objectContaining({ eventType: 'sales.transport.cancelled' }),
+            tx,
+        )
+        expect(workflow.notificationOutbox.resolveWorkItems).toHaveBeenCalledWith(
+            [expect.objectContaining({ sourceType: 'SALES_TRANSPORT_REQUEST', sourceId: 'tr1' })],
+            tx,
+        )
+    })
+
+    it('thu hồi không báo người duyệt mà đóng việc chờ duyệt của vòng hiện tại', async () => {
+        const { workflow, tx } = make(null)
+        await workflow.recall('so1', actor)
+        expect(workflow.notificationOutbox.emit).not.toHaveBeenCalled()
+        expect(workflow.notificationOutbox.resolveWorkItems).toHaveBeenCalledWith(
+            [
+                {
+                    sourceType: 'SALES_ORDER_APPROVAL',
+                    sourceId: 'so1:STANDARD',
+                    actions: ['APPROVE_SALES_ORDER'],
+                    sourceVersion: 2,
+                },
+            ],
             tx,
         )
     })

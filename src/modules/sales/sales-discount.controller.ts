@@ -45,7 +45,7 @@ export class SalesDiscountController {
     list(@Query() query: ListDiscountBoardsQueryDto) {
         return this.service.list(query)
     }
-
+    
     /** Bảng đang áp dụng ngay lúc này — dùng cho màn tạo đơn. */
     @Get('current')
     @RequirePermissions(PERMISSIONS.sales.discountManage, PERMISSIONS.sales.view)

@@ -1,6 +1,7 @@
 import { Body, Controller, Delete, Get, Param, Patch, Post, Query } from '@nestjs/common'
 import { CreateVatRateDto } from './dto/create-vat-rate.dto'
 import { UpdateVatRateDto } from './dto/update-vat-rate.dto'
+import { CreateVatRatePeriodDto, UpdateVatRatePeriodDto } from './dto/vat-rate-period.dto'
 import { VatRatesService } from './vat-rates.service'
 
 @Controller('vat-rates')
@@ -15,6 +16,32 @@ export class VatRatesController {
     @Get('select')
     select() {
         return this.service.select()
+    }
+
+    @Get('periods')
+    periods() {
+        return this.service.listPeriods()
+    }
+
+    /** VAT áp dụng tại ngày `date` (YYYY-MM-DD), mặc định hôm nay. */
+    @Get('at')
+    rateAt(@Query('date') date?: string) {
+        return this.service.rateAt(date)
+    }
+
+    @Post('periods')
+    createPeriod(@Body() dto: CreateVatRatePeriodDto) {
+        return this.service.createPeriod(dto)
+    }
+
+    @Patch('periods/:id')
+    updatePeriod(@Param('id') id: string, @Body() dto: UpdateVatRatePeriodDto) {
+        return this.service.updatePeriod(id, dto)
+    }
+
+    @Delete('periods/:id')
+    deletePeriod(@Param('id') id: string) {
+        return this.service.deletePeriod(id)
     }
 
     @Post()

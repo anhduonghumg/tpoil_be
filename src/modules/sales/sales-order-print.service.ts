@@ -36,8 +36,8 @@ export class SalesOrderPrintService {
         return order.lotInvoiceMode === SalesLotInvoiceMode.ON_WITHDRAWAL ? 'LOT_BY_PROGRESS' : 'LOT'
     }
 
-    async buildPrintData(salesOrderId: string): Promise<SalesOrderPrintData> {
-        const order = await this.prisma.salesOrder.findUnique({
+    async buildPrintData(salesOrderId: string, db: Prisma.TransactionClient = this.prisma): Promise<SalesOrderPrintData> {
+        const order = await db.salesOrder.findUnique({
             where: { id: salesOrderId },
             include: {
                 customer: {
@@ -116,7 +116,8 @@ export class SalesOrderPrintService {
      * Kế toán thường in cả tháng của một khách, nên mở/đóng trình duyệt cho từng đơn là
      * chỗ tốn thời gian nhất — gom lại giúp in 50 đơn nhanh gần bằng in 1 đơn.
      */
-    private async renderMergedPdf(htmls: string[]): Promise<Buffer> {
+    /** Dùng chung cho các mẫu in khác của bán hàng (vd. bảng kê giao nhận kiêm đối chiếu hàng gửi). */
+    async renderMergedPdf(htmls: string[]): Promise<Buffer> {
         let browser: Browser | null = null
         try {
             browser = await puppeteer.launch({

@@ -1,4 +1,5 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common'
+import { SalesQuotaService } from './sales-quota.service'
 import {
     Prisma,
     SalesApprovalStatus,
@@ -19,6 +20,7 @@ import {
     SalesActor,
     SalesOrderWorkflowService,
 } from './sales-order-workflow.service'
+import { salesApprovalTaskTargets, transportTaskTarget } from './sales-work-items'
 import { ListSalesApprovalsQueryDto } from './dto/sales-order.dto'
 import { SalesReservationService } from './sales-reservation.service'
 import { SalesWithdrawalsService } from './sales-withdrawals.service'
@@ -52,6 +54,7 @@ export class SalesApprovalsService {
         private readonly reservations: SalesReservationService,
         private readonly withdrawals: SalesWithdrawalsService,
         private readonly holdReallocations: SalesHoldReallocationService,
+        private readonly quotas: SalesQuotaService,
     ) {}
 
     async list(query: ListSalesApprovalsQueryDto, actor: SalesActor) {
@@ -135,6 +138,15 @@ export class SalesApprovalsService {
                             status: true,
                             orderDate: true,
                             approvalCycle: true,
+                            createdById: true,
+                            submittedById: true,
+                            oversellStatus: true,
+                            oversellRequestedBy: true,
+                            oversellRequestNote: true,
+                            oversellDecisionNote: true,
+                            quotaOverrideStatus: true,
+                            quotaOverrideRequestNote: true,
+                            quotaOverrideDecisionNote: true,
                             legalEntity: { select: { partyId: true } },
                             customer: { select: { id: true, code: true, name: true } },
                             lines: {
@@ -381,6 +393,13 @@ export class SalesApprovalsService {
             })
         }
         const holdPlansByLine = await this.holdReallocations.plansForLines(this.prisma, [...previewLines.keys()])
+        // Hạn mức bán lúc khan hàng: đơn chờ duyệt nào làm vượt hạn mức của mặt hàng nào.
+        const quotaExceededByOrder = new Map<string, Awaited<ReturnType<SalesQuotaService['exceededForOrder']>>>()
+        for (const row of rows) {
+            const order = row.salesOrder
+            if (!order || order.status !== SalesOrderStatus.PENDING_REVIEW || quotaExceededByOrder.has(order.id)) continue
+            quotaExceededByOrder.set(order.id, await this.quotas.exceededForOrder(this.prisma, order.id))
+        }
 
         return {
             items: rows.map((row) => ({
@@ -411,6 +430,10 @@ export class SalesApprovalsService {
                                 supplierPreview: supplierPreviewByLine.get(line.id) ?? null,
                                 // Nguồn hàng đang giữ của đơn khác mà người duyệt đã chọn cho dòng này.
                                 holdPlans: holdPlansByLine.get(line.id) ?? [],
+                                quotaExceeded:
+                                    quotaExceededByOrder
+                                        .get(row.salesOrder!.id)
+                                        ?.find((item) => item.productId === line.productId) ?? null,
                                 lineNetAmount: salesLineNetAmount(line).toString(),
                           })),
                           orderNetAmount: row.salesOrder.lines
@@ -657,7 +680,15 @@ export class SalesApprovalsService {
                     }, tx)
                 }
             } else {
+                const cancelled = await tx.salesOrderTransportRequest.findUnique({ where: { salesOrderId: line.salesOrder.id }, select: { id: true } })
                 await tx.salesOrderTransportRequest.updateMany({ where: { salesOrderId: line.salesOrder.id }, data: { status: 'CANCELLED' } })
+                // Bỏ cước vận chuyển khi đang duyệt: việc của đội xe không còn nữa.
+                if (cancelled) {
+                    await this.notificationOutbox.resolveWorkItems(
+                        [transportTaskTarget(cancelled.id)],
+                        tx,
+                    )
+                }
             }
             await this.events.record(tx, { entityType: 'SALES_ORDER', entityId: line.salesOrder.id, eventType: 'ADJUST_TRANSPORT_FEE', actorId: actor.userId, metadata: { salesOrderLineId: lineId, transportFeeUnitPrice: fee.toString() } })
             const lines = await tx.salesOrderLine.findMany({ where: { salesOrderId: line.salesOrder.id }, select: { orderedActualQty: true, unitPrice: true, discountAmount: true, transportFeeUnitPrice: true } })
@@ -984,6 +1015,13 @@ export class SalesApprovalsService {
                 cycle: request.approvalCycle,
                 metadata: { salesOrderId: order.id, type: request.type },
             })
+            if (decision === 'APPROVED') {
+                // Loại duyệt này đã có người ký: rút việc khỏi hàng chờ của những người cùng quyền.
+                await this.notificationOutbox.resolveWorkItems(
+                    salesApprovalTaskTargets(order.id, [request.type], request.approvalCycle),
+                    tx,
+                )
+            }
 
             if (decision === 'REJECTED') {
                 // One rejection rejects the order; sibling pending requests become moot.
@@ -1038,6 +1076,8 @@ export class SalesApprovalsService {
                             deciderName: decider?.name ?? decider?.username ?? 'Người duyệt',
                             decisionNote: note!.trim(),
                             cycle: order.approvalCycle,
+                            // Một loại từ chối là cả đơn bị từ chối: mọi việc chờ duyệt của vòng này đóng lại.
+                            resolveWorkItems: salesApprovalTaskTargets(order.id, undefined, order.approvalCycle),
                             recipientUserIds: [order.createdById, order.submittedById].filter(
                                 (value): value is string => !!value,
                             ),

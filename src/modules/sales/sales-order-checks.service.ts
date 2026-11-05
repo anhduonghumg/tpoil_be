@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common'
+import { SalesQuotaService } from './sales-quota.service'
 import { ContractTermsService } from '../contracts/contract-terms.service'
 import {
     ContractStatus,
@@ -61,6 +62,7 @@ export class SalesOrderChecksService {
         private readonly prisma: PrismaService,
         private readonly costLayers: PurchaseTermCostLayerService,
         private readonly contractTerms: ContractTermsService,
+        private readonly quotas: SalesQuotaService,
     ) {}
 
     /**
@@ -431,12 +433,12 @@ export class SalesOrderChecksService {
                     },
                 },
             })
+            // Được bán = tồn thực − đã giữ − khóa. Hàng chờ mở xuất vẫn bán được (chỉ chưa xuất kho).
             const available = availability.reduce(
                 (sum, balance) =>
                     sum
                         .plus(balance.onHandActualQty)
                         .minus(balance.reservedActualQty)
-                        .minus(balance.pendingActualQty)
                         .minus(balance.blockedActualQty),
                 new Prisma.Decimal(0),
             )
@@ -453,7 +455,7 @@ export class SalesOrderChecksService {
             if (available.lessThan(stillNeeded)) {
                 warnings.push({
                     code: 'INSUFFICIENT_AVAILABLE_STOCK',
-                    message: `${line.issueWarehouse ? 'Kho' : 'Khu vực'} ${line.issueWarehouse?.name ?? line.receivingWarehouseArea?.name} chỉ còn khả dụng ${available.toString()} cho ${line.product.name} (cần ${line.orderedActualQty.toString()}).`,
+                    message: `${line.issueWarehouse ? 'Kho' : 'Khu vực'} ${line.issueWarehouse?.name ?? line.receivingWarehouseArea?.name} chỉ còn được bán ${available.toString()} cho ${line.product.name} (cần ${line.orderedActualQty.toString()}).`,
                     detail: {
                         lineNo: line.lineNo,
                         warehouseId: line.issueWarehouse?.id,
@@ -461,6 +463,17 @@ export class SalesOrderChecksService {
                         availableQty: available.toString(),
                         requestedQty: line.orderedActualQty.toString(),
                     },
+                })
+            }
+        }
+        // Hạn mức bán lúc khan hàng: đơn lẻ/đơn lô làm vượt hạn mức thì chỉ duyệt được khi quản lý
+        // Sale đã cho phép vượt (kiểm lại có khóa lúc duyệt).
+        if (order.quotaOverrideStatus !== 'APPROVED') {
+            for (const row of await this.quotas.exceededForOrder(db, order.id)) {
+                warnings.push({
+                    code: 'SALES_QUOTA_EXCEEDED',
+                    message: `Vượt hạn mức bán — ${this.quotas.describeExceeded(row)}.`,
+                    detail: row,
                 })
             }
         }

@@ -35,7 +35,8 @@ export class SalesOrderStatusService {
                 },
                 invoices: {
                     where: {
-                        documentType: SalesInvoiceDocumentType.ORIGINAL,
+                        // Hóa đơn thay thế đã phát hành cũng là hóa đơn hiệu lực của đơn.
+                        documentType: { in: [SalesInvoiceDocumentType.ORIGINAL, SalesInvoiceDocumentType.REPLACEMENT] },
                         status: SalesInvoiceStatus.ISSUED,
                     },
                     select: { id: true },

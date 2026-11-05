@@ -1,6 +1,6 @@
-import { Body, Controller, Get, Param, Patch, Post, Put, Query, Req, UseGuards } from '@nestjs/common'
+import { Body, Controller, Get, Param, Patch, Post, Put, Query, Req, Res, UseGuards } from '@nestjs/common'
 import { ShipCharterOrderStatus } from '@prisma/client'
-import type { Request } from 'express'
+import type { Request, Response } from 'express'
 import type { ScopedActor } from 'src/modules/sales/sales-warehouse-scope.service'
 import { RequirePermissions } from 'src/common/auth/permissions.decorator'
 import { PermissionsGuard } from 'src/common/auth/permissions.guard'
@@ -49,12 +49,15 @@ import {
     PostStorageTermCostDto,
     WarehouseOwnerType,
     WarehouseReservationStatus,
+    DailyStockReportQueryDto,
 } from './dto/operations.dto'
 import { OperationsDashboardService } from './operations-dashboard.service'
 import { WarehouseDashboardService } from './warehouse-dashboard.service'
 import { RoadOperationsService } from './road-operations.service'
 import { ShipCharterService } from './ship-charter.service'
 import { WarehouseOperationsService } from './warehouse-operations.service'
+import { DailyStockReportService } from './daily-stock-report.service'
+import { renderDailyStockReportWorkbook } from './daily-stock-report.workbook'
 
 function actorFrom(req: Request): ScopedActor {
     const auth = (req.session as any)?.auth
@@ -75,6 +78,7 @@ export class OperationsController {
         private readonly charter: ShipCharterService,
         private readonly warehouse: WarehouseOperationsService,
         private readonly road: RoadOperationsService,
+        private readonly dailyStockReport: DailyStockReportService,
     ) {}
 
     @Get('dashboard')
@@ -85,6 +89,24 @@ export class OperationsController {
     @Get('warehouse-dashboard')
     getWarehouseDashboard(@Query('warehouseId') warehouseId?: string) {
         return this.warehouseDashboard.get(warehouseId)
+    }
+
+    /** Báo cáo tồn hằng ngày cho sếp — bản xem trước trên màn hình. */
+    @Get('daily-stock-report')
+    async getDailyStockReport(@Query() q: DailyStockReportQueryDto, @Req() req: Request) {
+        const report = await this.dailyStockReport.build({ ...q, userId: actorFrom(req).userId })
+        return this.dailyStockReport.summarize(report)
+    }
+
+    /** Báo cáo tồn hằng ngày — tổng hợp của khách/của mình và số dư từng khách. */
+    @Get('daily-stock-report.xlsx')
+    async exportDailyStockReport(@Query() q: DailyStockReportQueryDto, @Req() req: Request, @Res() res: Response) {
+        const report = await this.dailyStockReport.build({ ...q, userId: actorFrom(req).userId })
+        const buffer = await renderDailyStockReportWorkbook(report)
+        const [year, month, day] = report.dateTo.split('-')
+        res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        res.setHeader('Content-Disposition', `attachment; filename="bao-cao-ton-kho-${day}-${month}-${year}.xlsx"`)
+        res.send(buffer)
     }
 
     @Get('ship-charters/dashboard')

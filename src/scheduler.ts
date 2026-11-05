@@ -9,6 +9,5 @@ async function bootstrap() {
     const app = await NestFactory.createApplicationContext(SchedulerModule, { logger: ['log', 'error', 'warn'] })
     app.enableShutdownHooks()
     new Logger('Scheduler').log('Scheduler READY')
-    console.log('[BOOT][SCHEDULER] REDIS_URL=', process.env.REDIS_URL)
 }
 bootstrap()

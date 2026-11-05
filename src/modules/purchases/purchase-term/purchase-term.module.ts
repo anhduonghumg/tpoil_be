@@ -1,3 +1,5 @@
+import { PurchaseTermDossierController } from './purchase-term-dossier.controller'
+import { PurchaseTermDossierService } from './purchase-term-dossier.service'
 import { Module } from '@nestjs/common'
 
 import { PurchaseTermCostLayerController } from './purchase-term-cost-layer.controller'
@@ -32,6 +34,7 @@ import { InventoryCoreService } from 'src/modules/inventory/inventory-core.servi
         PurchaseTermOrdersController,
         PurchaseTermOrderDocumentsController,
         PurchaseTermFlowDocumentsController,
+        PurchaseTermDossierController,
         PurchaseTermReceiptsController,
         PurchaseTermPricingController,
         PurchaseTermCostLayerController,
@@ -42,6 +45,7 @@ import { InventoryCoreService } from 'src/modules/inventory/inventory-core.servi
         PurchaseTermOrdersService,
         PurchaseTermOrderDocumentsService,
         PurchaseTermFlowDocumentsService,
+        PurchaseTermDossierService,
         PurchaseTermReceiptsService,
         PurchaseTermPricingService,
         PurchaseTermCostLayerService,

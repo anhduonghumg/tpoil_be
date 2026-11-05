@@ -81,13 +81,15 @@ const addTo = (
     bucket: Bucket,
     row: { onHand: number; reserved: number; pending: number; blocked: number },
 ) => {
-    const available = row.onHand - row.reserved - row.pending - row.blocked
+    // Được bán = tồn − giữ − khóa (hàng chờ mở xuất vẫn bán được, phần giữ chồng lên nó).
+    const available = row.onHand - row.reserved - row.blocked
+    const overCommitted = Math.min(available, row.onHand - row.pending - row.blocked)
     bucket.onHand += row.onHand
     bucket.reserved += row.reserved
     bucket.pending += row.pending
     bucket.blocked += row.blocked
     bucket.sellable += Math.max(available, 0)
-    bucket.shortfall += Math.max(-available, 0)
+    bucket.shortfall += Math.max(-overCommitted, 0)
 }
 
 /** Một dòng tồn bất thường, đủ để người kho biết phải mở kho nào, mặt hàng nào. */
@@ -190,12 +192,20 @@ export class WarehouseDashboardService {
                 },
             }),
             this.prisma.goodsReceipt.count({
-                where: { status: GoodsReceiptStatus.DRAFT, ...atWarehouse },
+                // Chờ kho nhập: phiếu mua thường còn nháp + phiếu giao nhận TERM đã yêu cầu nhập kho.
+                where: {
+                    ...atWarehouse,
+                    OR: [
+                        { status: GoodsReceiptStatus.DRAFT, NOT: { purchaseOrder: { is: { bizType: 'TERM' } } } },
+                        { status: GoodsReceiptStatus.CONFIRMED, stockInRequestedAt: { not: null }, stockPostedAt: null },
+                    ],
+                },
             }),
             this.prisma.goodsReceipt.count({
                 where: {
                     status: GoodsReceiptStatus.CONFIRMED,
                     receiptDate: { gte: todayStart, lt: tomorrow },
+                    stockPostedAt: { not: null },
                     ...atWarehouse,
                 },
             }),
@@ -424,7 +434,10 @@ export class WarehouseDashboardService {
             // kể cả khi tồn bằng 0 mà vẫn đang giữ hàng — đó chính là ca cần cảnh báo.
             if (!row.onHand && !row.reserved && !row.pending && !row.blocked) continue
 
-            const available = row.onHand - row.reserved - row.pending - row.blocked
+            const available = Math.min(
+                row.onHand - row.reserved - row.blocked,
+                row.onHand - row.pending - row.blocked,
+            )
             if (row.onHand < 0 || available < 0) {
                 const alertRow: StockAlertRow = {
                     warehouseId: balance.warehouseId,

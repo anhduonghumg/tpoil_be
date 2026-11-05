@@ -14,11 +14,21 @@ import { Pool } from 'pg'
 import 'dotenv/config'
 
 async function bootstrap() {
+    const production = process.env.NODE_ENV === 'production'
+    const allowedOrigins = (process.env.CORS_ORIGINS || (production ? '' : 'http://localhost:5173,http://192.168.1.65:5173'))
+        .split(',').map(origin => origin.trim()).filter(Boolean)
+    if (production && (!process.env.SESSION_SECRET || process.env.SESSION_SECRET.length < 32)) {
+        throw new Error('Production requires SESSION_SECRET with at least 32 characters')
+    }
+    if (production && allowedOrigins.length === 0) throw new Error('Production requires CORS_ORIGINS')
     const app = await NestFactory.create(WebModule, { bufferLogs: true })
     app.setGlobalPrefix('api')
+    app.enableShutdownHooks()
+    // Production topology: one trusted reverse proxy; API port is not published.
+    if (production) app.getHttpAdapter().getInstance().set('trust proxy', 1)
 
     app.enableCors({
-        origin: ['http://localhost:5173', 'http://192.168.1.65:5173'],
+        origin: allowedOrigins,
         credentials: true,
     })
 
@@ -32,7 +42,18 @@ async function bootstrap() {
     )
 
     const PgSession = pgSession(session)
-    const pgPool = new Pool({ connectionString: process.env.DATABASE_URL })
+    const pgPool = new Pool({ connectionString: process.env.DATABASE_URL, connectionTimeoutMillis: 3000, query_timeout: 3000 })
+    pgPool.on('error', error => app.get(Logger).error({ err: error }, 'Session database connection error'))
+    const express = app.getHttpAdapter().getInstance()
+    express.get('/healthz', (_req, res) => res.json({ status: 'ok' }))
+    express.get('/readyz', async (_req, res) => {
+        try {
+            await pgPool.query('SELECT 1')
+            res.json({ status: 'ok' })
+        } catch {
+            res.status(503).json({ status: 'unavailable' })
+        }
+    })
     app.use(
         session({
             name: 'sid',
@@ -50,7 +71,7 @@ async function bootstrap() {
             rolling: true,
             cookie: {
                 httpOnly: true,
-                secure: false,
+                secure: production,
                 sameSite: 'lax',
                 maxAge: 30 * 60 * 1000,
             },

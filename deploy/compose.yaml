@@ -1,0 +1,133 @@
+name: tpoil
+
+x-logging: &logging
+  driver: local
+  options:
+    max-size: '10m'
+    max-file: '5'
+
+x-app: &app
+  image: tpoil-backend:${APP_VERSION:?Set APP_VERSION in deploy/.env}
+  build:
+    context: ..
+    dockerfile: deploy/docker/backend.Dockerfile
+    target: runtime
+  restart: unless-stopped
+  env_file:
+    - path: ./app.env
+      format: raw
+  environment:
+    NODE_ENV: production
+    TZ: Asia/Ho_Chi_Minh
+    DATABASE_URL: postgresql://${POSTGRES_USER:-tpoil}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-tpoil}?schema=public
+    REDIS_URL: redis://redis:6379
+    PORT: '3000'
+    LOCAL_ROOT: /app/uploads
+    LOCAL_PUBLIC_BASE: /static
+    PRICE_PDF_DIR: /app/storage/price-pdfs
+    CHROME_PATH: /usr/bin/chromium
+  volumes:
+    - ${DATA_ROOT:-/srv/tpoil}/uploads:/app/uploads
+    - ${DATA_ROOT:-/srv/tpoil}/storage:/app/storage
+    - ${DATA_ROOT:-/srv/tpoil}/public-po:/app/public/po
+  shm_size: 512mb
+  stop_grace_period: 120s
+  logging: *logging
+  depends_on:
+    db:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+
+services:
+  db:
+    image: postgres:${POSTGRES_MAJOR:?Set POSTGRES_MAJOR to match existing database}-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-tpoil}
+      POSTGRES_USER: ${POSTGRES_USER:-tpoil}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      TZ: Asia/Ho_Chi_Minh
+    volumes:
+      - ${DATA_ROOT:-/srv/tpoil}/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    logging: *logging
+
+  redis:
+    image: redis:7-bookworm
+    restart: unless-stopped
+    command: ['redis-server', '--appendonly', 'yes', '--appendfsync', 'everysec', '--maxmemory-policy', 'noeviction']
+    volumes:
+      - ${DATA_ROOT:-/srv/tpoil}/redis:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    logging: *logging
+
+  api:
+    <<: *app
+    environment:
+      # YAML merge is shallow, so this service repeats the shared environment.
+      NODE_ENV: production
+      TZ: Asia/Ho_Chi_Minh
+      APP_TYPE: web
+      DATABASE_URL: postgresql://${POSTGRES_USER:-tpoil}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-tpoil}?schema=public
+      REDIS_URL: redis://redis:6379
+      PORT: '3000'
+      LOCAL_ROOT: /app/uploads
+      LOCAL_PUBLIC_BASE: /static
+      PRICE_PDF_DIR: /app/storage/price-pdfs
+      CHROME_PATH: /usr/bin/chromium
+    command: ['node', 'dist/main.js']
+    healthcheck:
+      test: ['CMD', 'node', '-e', "fetch('http://127.0.0.1:3000/readyz',{signal:AbortSignal.timeout(4000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
+
+  worker:
+    <<: *app
+    command: ['sh', '-c', 'APP_TYPE=worker exec node dist/worker.js']
+
+  scheduler:
+    <<: *app
+    command: ['sh', '-c', 'APP_TYPE=scheduler exec node dist/scheduler.js']
+
+  migrate:
+    <<: *app
+    image: tpoil-tools:${APP_VERSION:?Set APP_VERSION}
+    build:
+      context: ..
+      dockerfile: deploy/docker/backend.Dockerfile
+      target: tools
+    profiles: ['tools']
+    restart: 'no'
+    command: ['npx', 'prisma', 'migrate', 'deploy']
+
+  edge:
+    image: tpoil-frontend:${APP_VERSION:?Set APP_VERSION}
+    build:
+      context: ../../frontend
+      dockerfile: ../backend/deploy/docker/frontend.Dockerfile
+    restart: unless-stopped
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:?Set APP_DOMAIN}
+      ACME_EMAIL: ${ACME_EMAIL:?Set ACME_EMAIL}
+    ports:
+      - '80:80'
+      - '443:443'
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${DATA_ROOT:-/srv/tpoil}/caddy-data:/data
+      - ${DATA_ROOT:-/srv/tpoil}/caddy-config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+    logging: *logging

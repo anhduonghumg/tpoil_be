@@ -96,3 +96,22 @@ export class CreateTermSettlementAdjustmentDto {
     @IsString()
     note?: string
 }
+
+export class RecordTermSettlementRefundDto {
+    /** Dòng sao kê tiền vào NCC chuyển hoàn. Bỏ trống khi ghi tay (bù trừ...). */
+    @IsOptional()
+    @IsUUID()
+    bankTransactionId?: string
+
+    @IsOptional()
+    @IsDateString()
+    receivedAt?: string
+
+    @IsOptional()
+    @IsNumber()
+    amountVnd?: number
+
+    @IsOptional()
+    @IsString()
+    note?: string
+}

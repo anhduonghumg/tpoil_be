@@ -28,6 +28,11 @@ function makeService(supplies: Record<string, { fulfilled: number; status: Expec
         },
         inventoryPosting: { findUnique: jest.fn().mockResolvedValue({ id: 'posting', postingNo: 'GR-1' }) },
         inventoryPendingRelease: { findMany: jest.fn().mockResolvedValue([]) },
+        inventoryLedgerEntry: {
+            findMany: jest.fn().mockResolvedValue([{ warehouseId: 'W', ownerPartyId: 'O', inventoryLotId: 'L' }]),
+        },
+        // Không có đơn nào đang giữ trên lô của phiếu.
+        inventoryReservationLine: { findMany: jest.fn().mockResolvedValue([]) },
     }
     const inventory = { reverse: jest.fn().mockResolvedValue({ id: 'reversal' }), changeRestriction: jest.fn() }
     const service = new GoodsReceiptPostingService(inventory as any)

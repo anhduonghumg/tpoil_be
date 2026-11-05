@@ -1,6 +1,8 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
 import { Prisma, SalesTransportRequestStatus, VehicleDispatchStatus } from '@prisma/client'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
+import { NotificationOutboxService } from 'src/modules/notifications/notification-outbox.service'
+import { transportTaskTarget } from 'src/modules/sales/sales-work-items'
 import {
     PageQueryDto,
     UpsertDriverDocumentDto,
@@ -17,7 +19,10 @@ import {
 
 @Injectable()
 export class RoadOperationsService {
-    constructor(private readonly prisma: PrismaService) {}
+    constructor(
+        private readonly prisma: PrismaService,
+        private readonly notificationOutbox: NotificationOutboxService,
+    ) {}
 
     private page(q: PageQueryDto) {
         const page = Math.max(Number(q.page ?? 1) || 1, 1)
@@ -599,9 +604,14 @@ export class RoadOperationsService {
             throw new BadRequestException('SALES_TRANSPORT_REQUEST_CANCELLED')
         }
         if (request.status === SalesTransportRequestStatus.ACKNOWLEDGED || request.status === SalesTransportRequestStatus.COMPLETED) return request
-        return this.prisma.salesOrderTransportRequest.update({
-            where: { id },
-            data: { status: SalesTransportRequestStatus.ACKNOWLEDGED, acknowledgedAt: new Date() },
+        return this.prisma.$transaction(async (tx) => {
+            const updated = await tx.salesOrderTransportRequest.update({
+                where: { id },
+                data: { status: SalesTransportRequestStatus.ACKNOWLEDGED, acknowledgedAt: new Date() },
+            })
+            // Đội xe đã nhận chuyến: việc rút khỏi hàng chờ của cả đội.
+            await this.notificationOutbox.resolveWorkItems([transportTaskTarget(id)], tx)
+            return updated
         })
     }
 
@@ -671,6 +681,10 @@ export class RoadOperationsService {
                   ]
                 : []),
         ])
+        if (request.status === SalesTransportRequestStatus.NEW) {
+            // Nhập chuyến thực tế là đã nhận việc, kể cả khi chưa bấm "Đã nhận".
+            await this.notificationOutbox.resolveWorkItems([transportTaskTarget(id)])
+        }
         return this.salesTransportRequest(id)
     }
 

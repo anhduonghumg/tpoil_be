@@ -10,6 +10,31 @@ generator client {
   provider = "prisma-client-js"
 }
 
+/// Immutable PDF signing attempts shared by business modules. Bytes are private DB data,
+/// never served through the public uploads directory. Provider PIN/private key stay local.
+model SigningDocument {
+  id            String    @id @default(uuid()) @db.Uuid
+  sourceType    String    @db.VarChar(80)
+  sourceId      String    @db.Uuid
+  sourceHash    String    @db.Char(64)
+  title         String
+  provider      String    @default("VNPT")
+  status        String    @default("PREPARED")
+  preparedPdf   Bytes
+  preparedHash  String    @db.Char(64)
+  signedPdf     Bytes?
+  signedHash    String?   @db.Char(64)
+  cmsHash       String?   @db.Char(64)
+  certificate   Json?
+  createdById   String    @db.Uuid
+  completedById String?   @db.Uuid
+  createdAt     DateTime  @default(now()) @db.Timestamptz(6)
+  expiresAt     DateTime  @db.Timestamptz(6)
+  completedAt   DateTime? @db.Timestamptz(6)
+
+  @@index([sourceType, sourceId, createdAt])
+}
+
 // =======================================
 // Enums
 // =======================================
@@ -312,6 +337,12 @@ enum CommercialLotWithdrawalStatus {
   CANCELLED
 }
 
+enum SalesOversellStatus {
+  REQUESTED
+  APPROVED
+  REJECTED
+}
+
 enum SalesOrderStatus {
   DRAFT
   PENDING_REVIEW
@@ -415,6 +446,9 @@ enum SalesInvoiceStatus {
   ISSUED
   ISSUE_FAILED
   CANCELLED
+  /// Đã phát hành nhưng bị một hóa đơn thay thế (đã phát hành) thay chỗ. Hóa đơn vẫn còn đó
+  /// cho lịch sử và bảng kê kỳ cũ, nhưng không còn là hóa đơn hiệu lực của chứng từ.
+  REPLACED
 }
 
 /// ADJUSTMENT/REPLACEMENT are new documents pointing at the original; cancelling is a
@@ -757,6 +791,7 @@ enum OperationalPartyRole {
   INSURER
   STORAGE_LESSOR
   ROAD_CARRIER
+  OTHER
 }
 
 enum VesselDocumentType {
@@ -904,6 +939,8 @@ enum PartyRoleType {
   SHIPPING_AGENT
   INSURER
   STORAGE_LESSOR
+  /// Đối tác khác: không thuộc vai trò nào ở trên (tư vấn, dịch vụ chung...).
+  OTHER
 }
 
 enum MasterStatus {
@@ -1935,6 +1972,7 @@ model Product {
   updatedAt                     DateTime                        @updatedAt
   purchaseOrderLines            PurchaseOrderLine[]
   salesOrderLines               SalesOrderLine[]
+  salesQuotas                   SalesQuota[]
   priceQuotes                   CommodityPriceQuote[]
   environmentalTaxRates         EnvironmentalTaxRate[]
   pricingTemplates              SupplierPricingTemplate[]
@@ -2052,6 +2090,8 @@ model PurchaseOrder {
   termPaymentRequests       PurchaseTermPaymentRequest[]
   termBankInstructions      PurchaseTermBankInstruction[]
   termSettlementAdjustments PurchaseTermSettlementAdjustment[]
+  termDossierItems          PurchaseTermDossierItem[]
+  termDossierFiles          PurchaseTermDossierFile[]
   termPaymentBatchItems     TermPaymentBatchItem[]
   shipCharterOrders         ShipCharterOrder[]
   shipCharterAppendices     ShipCharterAppendix[]
@@ -2332,10 +2372,11 @@ model PurchaseTermPaymentRequest {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  bankInstructions PurchaseTermBankInstruction[]
-  batchItems       TermPaymentBatchItem[]
-  payments         PaymentRequestPayment[]
-  plan             PaymentRequestPlan?
+  bankInstructions      PurchaseTermBankInstruction[]
+  batchItems            TermPaymentBatchItem[]
+  payments              PaymentRequestPayment[]
+  plan                  PaymentRequestPlan?
+  settlementAdjustments PurchaseTermSettlementAdjustment[]
 
   @@unique([supplierInvoiceId])
   @@index([purchaseOrderId, status])
@@ -2691,6 +2732,46 @@ model PurchaseTermBankInstruction {
   @@index([instructionDate])
 }
 
+/// Theo dõi bản giấy của từng mục trong bộ hồ sơ TERM (17 mục): có bản photo / bản gốc, giấy tờ hai bên ký đã đủ dấu chưa.
+model PurchaseTermDossierItem {
+  id              String        @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  purchaseOrderId String        @db.Uuid
+  purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  itemNo      Int
+  hasPhoto    Boolean @default(false)
+  hasOriginal Boolean @default(false)
+  /// Bản đính kèm đã có chữ ký, dấu của cả hai bên (đơn đặt hàng, phụ lục, biên bản...).
+  bothSigned  Boolean @default(false)
+  note        String?
+
+  updatedById String?  @db.Uuid
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([purchaseOrderId, itemNo])
+}
+
+/// File đính kèm cho một mục của bộ hồ sơ TERM (bản scan, file NCC gửi...).
+model PurchaseTermDossierFile {
+  id              String        @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  purchaseOrderId String        @db.Uuid
+  purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  itemNo       Int
+  fileName     String
+  fileUrl      String
+  fileChecksum String?
+  mimeType     String?
+  sizeBytes    Int?
+  note         String?
+
+  uploadedById String?  @db.Uuid
+  createdAt    DateTime @default(now())
+
+  @@index([purchaseOrderId, itemNo])
+}
+
 model PurchaseTermSettlementAdjustment {
   id              String        @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
   purchaseOrderId String        @db.Uuid
@@ -2703,8 +2784,27 @@ model PurchaseTermSettlementAdjustment {
   amountVnd      Decimal                      @default(0) @db.Decimal(18, 2)
   reason         String?
 
-  status TermSettlementAdjustmentStatus @default(DRAFT)
-  note   String?
+  /// Số biên bản quyết toán và số liệu lúc lập/chốt (để in lại đúng như đã ký).
+  documentNo     String?
+  settlementDate DateTime? @db.Date
+  finalAmountVnd Decimal?  @db.Decimal(18, 2)
+  paidAmountVnd  Decimal?  @db.Decimal(18, 2)
+
+  status        TermSettlementAdjustmentStatus @default(DRAFT)
+  note          String?
+  confirmedAt   DateTime?
+  confirmedById String?                        @db.Uuid
+
+  /// Trả thêm: đề nghị thanh toán bổ sung được tạo khi chốt; tiền đi theo luồng bảng kê như thường.
+  paymentRequestId String?                     @db.Uuid
+  paymentRequest   PurchaseTermPaymentRequest? @relation(fields: [paymentRequestId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+  /// NCC hoàn: dòng sao kê tiền vào (hoặc ghi nhận tay khi NCC bù trừ sang đơn khác).
+  bankTransactionId String?          @db.Uuid
+  bankTransaction   BankTransaction? @relation(fields: [bankTransactionId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  receivedAmountVnd Decimal?         @db.Decimal(18, 2)
+  receivedAt        DateTime?        @db.Date
+  receivedNote      String?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -2712,6 +2812,8 @@ model PurchaseTermSettlementAdjustment {
   @@index([purchaseOrderId, status])
   @@index([finalPricingStageId])
   @@index([adjustmentType])
+  @@index([paymentRequestId])
+  @@index([bankTransactionId])
 }
 
 model PurchaseShipment {
@@ -2773,20 +2875,20 @@ model PurchaseShipmentLine {
 }
 
 model SalesOrder {
-  id              String           @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
-  legalEntityId   String           @db.Uuid
+  id                String           @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  legalEntityId     String           @db.Uuid
   /// Đơn lẻ còn nháp mang số tạm (= draftNo); gửi duyệt mới được cấp số BH chính thức.
-  orderNo         String
+  orderNo           String
   /// Số nháp "N<stt>" của đơn lẻ, giữ nguyên sau khi có số BH để còn tra lại lịch sử gộp/tách.
-  draftNo         String?          @unique
+  draftNo           String?          @unique
   /// Đơn nháp đã được gộp vào đơn này (đơn nguồn chuyển CANCELLED, không xóa).
-  mergedIntoOrderId String?        @db.Uuid
-  customerPartyId String           @db.Uuid
-  kind            SalesOrderKind   @default(DAY_TRADE)
-  status          SalesOrderStatus @default(DRAFT)
-  orderDate       DateTime         @db.Date
-  currency        String           @db.Char(3)
-  note            String?
+  mergedIntoOrderId String?          @db.Uuid
+  customerPartyId   String           @db.Uuid
+  kind              SalesOrderKind   @default(DAY_TRADE)
+  status            SalesOrderStatus @default(DRAFT)
+  orderDate         DateTime         @db.Date
+  currency          String           @db.Char(3)
+  note              String?
 
   /// Cờ nghiệp vụ của đơn bán lẻ: đơn có ít nhất một dòng thu cước vận chuyển.
   /// Không dùng trạng thái của chuyến xe để chặn luồng bán hàng.
@@ -2807,18 +2909,34 @@ model SalesOrder {
 
   // Approval workflow (SINGLE/LOT). approvalCycle increments on each resubmission;
   // approvedById stays null when every internal check passed and no manual approval was needed.
-  approvalCycle   Int       @default(0)
-  policySnapshot  Json?
-  createdById     String?   @db.Uuid
+  approvalCycle             Int                  @default(0)
+  policySnapshot            Json?
+  createdById               String?              @db.Uuid
   /// Snapshot Sale phụ trách khi tạo đơn; đổi người phụ trách trên khách hàng không làm sai báo cáo lịch sử.
-  salesOwnerEmpId String?   @db.Uuid
-  submittedById   String?   @db.Uuid
-  submittedAt     DateTime? @db.Timestamptz(6)
-  approvedById    String?   @db.Uuid
-  approvedAt      DateTime? @db.Timestamptz(6)
-  rejectedReason  String?
-  cancelledById   String?   @db.Uuid
-  cancelledAt     DateTime? @db.Timestamptz(6)
+  salesOwnerEmpId           String?              @db.Uuid
+  submittedById             String?              @db.Uuid
+  submittedAt               DateTime?            @db.Timestamptz(6)
+  approvedById              String?              @db.Uuid
+  approvedAt                DateTime?            @db.Timestamptz(6)
+  rejectedReason            String?
+  /// Xin bán vượt: Sale gửi khi kho thiếu hàng; quản lý Sale cho phép thì Sale mới được chọn mượn hàng khách gửi (đơn lô chưa rút).
+  oversellStatus            SalesOversellStatus?
+  oversellRequestedAt       DateTime?            @db.Timestamptz(6)
+  oversellRequestedBy       String?              @db.Uuid
+  oversellRequestNote       String?
+  oversellDecidedAt         DateTime?            @db.Timestamptz(6)
+  oversellDecidedBy         String?              @db.Uuid
+  oversellDecisionNote      String?
+  /// Xin vượt hạn mức bán (lúc khan hàng): Sale gửi, quản lý Sale cho phép thì đơn được duyệt vượt hạn mức.
+  quotaOverrideStatus       SalesOversellStatus?
+  quotaOverrideRequestedAt  DateTime?            @db.Timestamptz(6)
+  quotaOverrideRequestedBy  String?              @db.Uuid
+  quotaOverrideRequestNote  String?
+  quotaOverrideDecidedAt    DateTime?            @db.Timestamptz(6)
+  quotaOverrideDecidedBy    String?              @db.Uuid
+  quotaOverrideDecisionNote String?
+  cancelledById             String?              @db.Uuid
+  cancelledAt               DateTime?            @db.Timestamptz(6)
 
   version   Int      @default(1)
   createdAt DateTime @default(now()) @db.Timestamptz(6)
@@ -2918,8 +3036,8 @@ model SalesOrderLine {
 
   // Truck and driver as told by the customer; free text since they are not our fleet.
   // For SINGLE they are the prefill for the SalesDelivery of each warehouse + truck.
-  vehiclePlate String?
-  driverName   String?
+  vehiclePlate     String?
+  driverName       String?
   /// Số "Đơn 1/2/3…" khách ghi trong tin nhắn — chỉ để đối chiếu với khách, không phải số đơn.
   customerOrderRef String?
 
@@ -3189,6 +3307,34 @@ enum SalesHoldReallocationStatus {
 /// Phiếu phân bổ lại hàng giữ: hàng của công ty đang giữ cho đơn A (đã duyệt, chưa xuất kho)
 /// được chuyển sang giữ cho đơn B. Hàng không rời bồn nên không có bút toán kho; phiếu này
 /// là chứng từ duy nhất cho biết đơn A đang chờ bù bao nhiêu và lô bù vào lãi hay lỗ.
+enum SalesQuotaPeriod {
+  /// Một mức cho cả đợt (từ lúc bắt đầu tới khi kết thúc).
+  CAMPAIGN
+  /// Mỗi ngày bán tối đa bấy nhiêu (tính theo ngày giờ Việt Nam).
+  DAILY
+}
+
+/// Hạn mức bán lúc khan hàng: quản lý Sale khóa lượng được bán ra của một mặt hàng.
+/// Đơn lẻ và đơn lô tính vào hạn mức lúc được duyệt (đơn lô tính cả lô); vượt thì phải xin.
+model SalesQuota {
+  id          String           @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  productId   String           @db.Uuid
+  product     Product          @relation(fields: [productId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  period      SalesQuotaPeriod @default(CAMPAIGN)
+  quotaQty    Decimal          @db.Decimal(24, 6)
+  startsAt    DateTime         @db.Timestamptz(6)
+  /// Bỏ trống = áp dụng tới khi quản lý bấm kết thúc.
+  endsAt      DateTime?        @db.Timestamptz(6)
+  closedAt    DateTime?        @db.Timestamptz(6)
+  closedById  String?          @db.Uuid
+  note        String?
+  createdById String?          @db.Uuid
+  createdAt   DateTime         @default(now()) @db.Timestamptz(6)
+  updatedAt   DateTime         @updatedAt @db.Timestamptz(6)
+
+  @@index([productId, startsAt])
+}
+
 model SalesHoldReallocation {
   id                        String                      @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
   reallocationNo            String                      @unique
@@ -3594,6 +3740,15 @@ model SalesInvoice {
   cancelledAt       DateTime? @db.Timestamptz(6)
   cancelledById     String?   @db.Uuid
   cancelReason      String?
+  /// Lúc hóa đơn thay thế cho hóa đơn này phát hành (status chuyển REPLACED).
+  replacedAt        DateTime? @db.Timestamptz(6)
+
+  /// Hóa đơn điều chỉnh / thay thế: lý do và văn bản thỏa thuận với người mua (NĐ 70/2025).
+  correctionReason        String?
+  /// Mã lý do điều chỉnh / thay thế theo quy định CQT (MISA AdjustReplaceReasonCode, 1–14).
+  adjustReplaceReasonCode Int?
+  agreementNo             String?
+  agreementDate           DateTime? @db.Date
 
   createdById String?  @db.Uuid
   version     Int      @default(1)
@@ -4180,7 +4335,15 @@ model GoodsReceipt {
 
   shippingFee Decimal? @default(0) @db.Decimal(18, 2)
 
-  status GoodsReceiptStatus @default(DRAFT)
+  status             GoodsReceiptStatus @default(DRAFT)
+  /// TERM: mua hàng bấm "Yêu cầu nhập kho" lúc nào (gửi thông báo cho kho/vận hành). Nhập tồn vẫn ở bước xác nhận.
+  stockInRequestedAt DateTime?          @db.Timestamptz(6)
+  /// Lúc hàng thực sự vào tồn (kho xác nhận nhập). TERM: phiếu CONFIRMED = giao nhận xong, có thể chưa nhập kho.
+  stockPostedAt      DateTime?          @db.Timestamptz(6)
+  /// Kho duyệt nhập theo kiểu "được bán, chưa được xuất": hàng nằm ở Chờ mở xuất cho tới khi quản lý kho bấm Mở xuất.
+  issueHeld          Boolean            @default(false)
+  issueReleasedAt    DateTime?          @db.Timestamptz(6)
+  issueReleasedById  String?            @db.Uuid
 
   purchaseOrderId String?        @db.Uuid
   purchaseOrder   PurchaseOrder? @relation(fields: [purchaseOrderId], references: [id], onDelete: SetNull, onUpdate: Cascade)
@@ -4820,6 +4983,7 @@ model BankTransaction {
   customerReceipt                  CustomerReceipt?
   termBankInstructions             PurchaseTermBankInstruction[]
   termPaymentBatchItems            TermPaymentBatchItem[]
+  termSettlementAdjustments        PurchaseTermSettlementAdjustment[]
   generalPaymentReconciliations    GeneralPaymentReconciliation[]
   commercialPaymentReconciliations CommercialPaymentReconciliation[]
   disbursementPlanLines            PaymentRequestPlanLine[]
@@ -5020,19 +5184,23 @@ model PurchasePricingStage {
 
   paymentAmountUsd Decimal? @db.Decimal(18, 6)
 
-  transportLossAmountVnd      Decimal? @db.Decimal(18, 2)
-  transportDeductionVnd       Decimal? @db.Decimal(18, 2)
-  billTotalVnd                Decimal? @db.Decimal(18, 2)
-  tankUnitPriceVndPerLiter    Decimal? @db.Decimal(18, 6)
-  sellingUnitPriceVndPerLiter Decimal? @db.Decimal(18, 6)
-  temporaryAmountVnd          Decimal? @db.Decimal(18, 2)
-  fundAdjustmentVndPerLiter   Decimal? @db.Decimal(18, 6)
-  fundAdjustmentAmountVnd     Decimal? @db.Decimal(18, 2)
-  discountVndPerLiter         Decimal? @db.Decimal(18, 6)
-  contractPaymentRate         Decimal? @db.Decimal(18, 6)
-  contractPaymentAmountVnd    Decimal? @db.Decimal(18, 2)
-  bankGuaranteeRate           Decimal? @db.Decimal(18, 6)
-  bankGuaranteeFeeVnd         Decimal? @db.Decimal(18, 2)
+  transportLossAmountVnd        Decimal? @db.Decimal(18, 2)
+  transportDeductionVnd         Decimal? @db.Decimal(18, 2)
+  billTotalVnd                  Decimal? @db.Decimal(18, 2)
+  tankUnitPriceVndPerLiter      Decimal? @db.Decimal(18, 6)
+  sellingUnitPriceVndPerLiter   Decimal? @db.Decimal(18, 6)
+  temporaryAmountVnd            Decimal? @db.Decimal(18, 2)
+  fundAdjustmentVndPerLiter     Decimal? @db.Decimal(18, 6)
+  fundAdjustmentAmountVnd       Decimal? @db.Decimal(18, 2)
+  discountVndPerLiter           Decimal? @db.Decimal(18, 6)
+  contractPaymentRate           Decimal? @db.Decimal(18, 6)
+  contractPaymentAmountVnd      Decimal? @db.Decimal(18, 2)
+  bankGuaranteeRate             Decimal? @db.Decimal(18, 6)
+  bankGuaranteeFeeVnd           Decimal? @db.Decimal(18, 2)
+  /// Thuế suất VAT (%) của bảng; tổng sau VAT = thành tiền trước VAT + VAT.
+  vatRate                       Decimal? @db.Decimal(7, 4)
+  /// Giá trị thanh toán theo đơn hàng nhập tay (đè số hệ thống tính). Null = dùng số tự tính.
+  contractPaymentAmountInputVnd Decimal? @db.Decimal(18, 2)
 
   note String?
 
@@ -5238,11 +5406,29 @@ model VatRate {
 
   salesOrderLines SalesOrderLine[]
   invoiceConfigs  InvoiceProviderConfig[]
+  periods         VatRatePeriod[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([isActive, sortOrder])
+}
+
+/// Lịch sử áp dụng thuế GTGT: mỗi khoảng thời gian một mức thuế, không chồng nhau.
+/// effectiveTo để trống là đang áp dụng tới nay. "VAT hiện tại" (VatRate.isDefault) suy ra từ mốc phủ ngày hôm nay.
+model VatRatePeriod {
+  id            String    @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  vatRateId     String    @db.Uuid
+  effectiveFrom DateTime  @db.Date
+  effectiveTo   DateTime? @db.Date
+  note          String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  vatRate VatRate @relation(fields: [vatRateId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([effectiveFrom, effectiveTo])
+  @@index([vatRateId])
 }
 
 // =======================================
@@ -6612,6 +6798,9 @@ model SalesOrderAdjustment {
   /// Xe / lái xe cho lần xuất bổ sung; bỏ trống thì lấy theo lệnh xuất gốc.
   supplementaryVehiclePlate   String?
   supplementaryDriverName     String?
+  /// Phiếu lập từ màn hóa đơn ("Xử lý hóa đơn"): loại hóa đơn kế toán muốn lập sau khi duyệt
+  /// (ADJUSTMENT | REPLACEMENT), hóa đơn nguồn, lý do, biên bản và thông tin người mua sửa.
+  invoiceCorrection           Json?
   createdAt                   DateTime            @default(now()) @db.Timestamptz(6)
   updatedAt                   DateTime            @updatedAt @db.Timestamptz(6)
 

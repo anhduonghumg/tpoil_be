@@ -18,6 +18,7 @@ import {
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { NotificationOutboxService } from 'src/modules/notifications/notification-outbox.service'
 import { SALES_NOTIFICATION_EVENTS } from 'src/modules/notifications/notification-events'
+import { deliveryTaskTargets } from './sales-work-items'
 import { PERMISSIONS } from 'src/common/auth/permissions.constant'
 import { SalesIssuePostingService } from 'src/modules/inventory/sales-issue-posting.service'
 import { SalesWorkflowEventsService } from './sales-workflow-events.service'
@@ -602,6 +603,9 @@ export class SalesDeliveriesService {
                     workItemSourceId: args.deliveryId,
                     actionRequired: true,
                     sourceVersion: args.version,
+                    // Đóng việc của phiên bản trước (Sale sửa lệnh bị trả, hoặc kho cũ khi lệnh chuyển
+                    // sang kho khác) rồi mới giao lại cho người nhận hiện tại.
+                    resolveWorkItems: deliveryTaskTargets(args.deliveryId, args.version),
                     deliveryNo: args.deliveryNo,
                     orderNo: args.orderNo,
                     customerName: args.customerName,
@@ -731,6 +735,8 @@ export class SalesDeliveriesService {
                         workItemSourceId: id,
                         actionRequired: true,
                         sourceVersion: nextVersion,
+                        // Kho đã trả lệnh: việc "xác nhận xuất" của kho đóng lại.
+                        resolveWorkItems: [deliveryTaskTargets(id, nextVersion)[0]],
                         deliveryNo: delivery.deliveryNo,
                         orderNo: delivery.salesOrder.orderNo,
                         customerName: delivery.salesOrder.customer.name,
@@ -1069,10 +1075,8 @@ export class SalesDeliveriesService {
                         orderNo: delivery.salesOrder.orderNo,
                         customerName: delivery.salesOrder.customer.name,
                         warehouseName: delivery.warehouse.name,
-                        recipientUserIds: [
-                            delivery.salesOrder.createdById,
-                            delivery.salesOrder.submittedById,
-                        ].filter((value): value is string => !!value),
+                        // Chỉ người đối soát cần biết (bước tiếp theo của họ). Sale theo dõi đơn qua
+                        // các mốc "đã duyệt" và "đã phát hành hóa đơn", không cần thêm tin này.
                         recipientPermissionCodes: [PERMISSIONS.sales.reconcile],
                         excludeUserIds: actor.userId ? [actor.userId] : [],
                     },
@@ -1355,6 +1359,11 @@ export class SalesDeliveriesService {
                 version: delivery.version + 1,
             })
         }
+        // Lệnh hủy theo đơn: kho không còn gì để xuất, Sale không còn gì để sửa.
+        await this.notificationOutbox.resolveWorkItems(
+            open.flatMap((delivery) => deliveryTaskTargets(delivery.id)),
+            tx,
+        )
         return open.length
     }
 

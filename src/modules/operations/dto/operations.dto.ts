@@ -101,6 +101,30 @@ export class PageQueryDto {
     sourceType?: string
 
     @IsOptional()
+    @IsString()
+    contractNo?: string
+
+    @IsOptional()
+    @IsString()
+    ownerName?: string
+
+    @IsOptional()
+    @IsString()
+    appendixNo?: string
+
+    @IsOptional()
+    @IsString()
+    vesselName?: string
+
+    @IsOptional()
+    @IsString()
+    rateCode?: string
+
+    @IsOptional()
+    @IsString()
+    routeName?: string
+
+    @IsOptional()
     @IsUUID()
     contractId?: string
 
@@ -1535,4 +1559,15 @@ export class ChangeVehicleDispatchStatusDto {
     @IsOptional()
     @IsDateString()
     at?: string
+}
+
+/** Báo cáo tồn kho hằng ngày: kỳ chi tiết theo ngày nghiệp vụ VN (YYYY-MM-DD). */
+export class DailyStockReportQueryDto {
+    @IsOptional()
+    @IsDateString()
+    dateFrom?: string
+
+    @IsOptional()
+    @IsDateString()
+    dateTo?: string
 }

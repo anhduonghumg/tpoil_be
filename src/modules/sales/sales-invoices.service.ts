@@ -10,6 +10,7 @@ import {
     Prisma,
     PurchaseOrderStatus,
     SalesDeliveryStatus,
+    SalesInvoiceAdjustmentDirection,
     SalesInvoiceDocumentType,
     SalesInvoiceStatus,
     SalesLotInvoiceMode,
@@ -21,6 +22,7 @@ import {
     SupplierInvoiceStatus,
 } from '@prisma/client'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
+import { DEFAULT_ADJUST_REPLACE_REASON, isValidAdjustReplaceReason } from 'src/infra/misa/adjust-replace-reasons'
 import {
     MisaAdjustmentReference,
     MisaClientService,
@@ -101,6 +103,8 @@ const detailInclude = Prisma.validator<Prisma.SalesInvoiceInclude>()({
         },
     },
     corrections: {
+        // Nháp bỏ đi trước khi gửi MISA không phải chứng từ — không liệt kê.
+        where: { NOT: { status: SalesInvoiceStatus.CANCELLED, issuedAt: null } },
         select: {
             id: true,
             invoiceNoInternal: true,
@@ -109,10 +113,20 @@ const detailInclude = Prisma.validator<Prisma.SalesInvoiceInclude>()({
             adjustmentDirection: true,
             status: true,
             grandTotal: true,
+            invoiceDate: true,
         },
+        orderBy: { createdAt: 'asc' },
     },
     originalInvoice: {
-        select: { id: true, invoiceNoInternal: true, misaInvoiceNo: true, invoiceDate: true, grandTotal: true },
+        select: {
+            id: true,
+            invoiceNoInternal: true,
+            misaInvoiceNo: true,
+            invoiceDate: true,
+            grandTotal: true,
+            documentType: true,
+            status: true,
+        },
     },
     salesOrderAdjustment: { select: { id: true, adjustmentNo: true, reason: true } },
 })
@@ -168,6 +182,48 @@ function vatOf(orderLine: OrderLineVat, fallback: VatRateSource | null) {
     // VatRate.rate lưu theo phần trăm (10.00), còn dòng đơn lưu theo phân số (0.1).
     const rate = new Prisma.Decimal(vat.rate).div(100)
     return { taxRate: rate, taxRateName: vatRateName(rate.toString()) }
+}
+
+export type InvoiceCorrectionBuyer = {
+    name?: string | null
+    taxCode?: string | null
+    address?: string | null
+    email?: string | null
+}
+
+/** Yêu cầu lập hóa đơn điều chỉnh / thay thế từ màn hóa đơn, lưu trên phiếu DCBH chờ duyệt. */
+export type InvoiceCorrectionRequest = {
+    mode: 'ADJUSTMENT' | 'REPLACEMENT'
+    sourceInvoiceId: string
+    reason: string
+    /** Mã lý do theo quy định CQT (adjust-replace-reasons.ts). */
+    reasonCode?: number | null
+    agreementNo?: string | null
+    /** "YYYY-MM-DD" */
+    agreementDate?: string | null
+    buyer?: InvoiceCorrectionBuyer
+}
+
+export function parseCorrectionRequest(value: Prisma.JsonValue | null | undefined): InvoiceCorrectionRequest | null {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+    const row = value as Record<string, any>
+    if (row.mode !== 'ADJUSTMENT' && row.mode !== 'REPLACEMENT') return null
+    return row as InvoiceCorrectionRequest
+}
+
+/** Người mua sửa trên hóa đơn thay thế; ô bỏ trống thì giữ như hóa đơn cũ. */
+function buyerOf(
+    source: { buyerName: string; buyerTaxCode: string | null; buyerAddress: string | null; buyerEmail: string | null },
+    buyer?: InvoiceCorrectionBuyer,
+) {
+    const pick = (value: string | null | undefined, fallback: string | null) =>
+        value === undefined || value === null ? fallback : value.trim() || null
+    return {
+        buyerName: pick(buyer?.name, source.buyerName) ?? source.buyerName,
+        buyerTaxCode: pick(buyer?.taxCode, source.buyerTaxCode),
+        buyerAddress: pick(buyer?.address, source.buyerAddress),
+        buyerEmail: pick(buyer?.email, source.buyerEmail),
+    }
 }
 
 /**
@@ -1086,18 +1142,67 @@ export class SalesInvoicesService {
         if (invoice.status !== SalesInvoiceStatus.DRAFT && invoice.status !== SalesInvoiceStatus.ISSUE_FAILED) {
             throw new BadRequestException('Chỉ xem trước hóa đơn nháp hoặc phát hành lỗi. Hóa đơn đã phát hành dùng chức năng xem hóa đơn.')
         }
-        let adjustment: MisaAdjustmentReference | undefined
-        if (invoice.documentType === SalesInvoiceDocumentType.ADJUSTMENT) {
-            const original = invoice.originalInvoice
-            if (!original) throw new BadRequestException('Không tìm thấy hóa đơn gốc.')
-            adjustment = {
-                direction: invoice.adjustmentDirection!,
-                originalInvoiceNo: original.misaInvoiceNo ?? original.invoiceNoInternal,
-                originalTemplateNo: original.misaTemplateNo ?? '', originalSerial: original.misaSerial ?? '',
-                originalInvoiceDate: original.invoiceDate.toISOString().slice(0, 10), note: invoice.note ?? '',
-            }
+        return this.misa.previewUrl({ ...this.misaRequestFor(invoice), adjustment: this.correctionReference(invoice) })
+    }
+
+    /** Phần "hóa đơn liên quan" gửi MISA cho hóa đơn điều chỉnh / thay thế; hóa đơn gốc thì không có. */
+    private correctionReference(invoice: {
+        documentType: SalesInvoiceDocumentType
+        adjustmentDirection: SalesInvoiceAdjustmentDirection | null
+        note: string | null
+        correctionReason?: string | null
+        adjustReplaceReasonCode?: number | null
+        originalInvoice: {
+            invoiceNoInternal: string
+            misaInvoiceNo: string | null
+            misaTemplateNo: string | null
+            misaSerial: string | null
+            invoiceDate: Date
+        } | null
+    }): MisaAdjustmentReference | undefined {
+        if (invoice.documentType === SalesInvoiceDocumentType.ORIGINAL) return undefined
+        const original = invoice.originalInvoice
+        if (!original) throw new BadRequestException('Không tìm thấy hóa đơn gốc.')
+        return {
+            kind: invoice.documentType === SalesInvoiceDocumentType.REPLACEMENT ? 'REPLACEMENT' : 'ADJUSTMENT',
+            direction: invoice.adjustmentDirection ?? undefined,
+            originalInvoiceNo: original.misaInvoiceNo ?? original.invoiceNoInternal,
+            originalTemplateNo: original.misaTemplateNo ?? '',
+            originalSerial: original.misaSerial ?? '',
+            // Đúng ngày đã gửi làm InvDate khi phát hành hóa đơn gốc (misaRequestFor).
+            originalInvoiceDate: original.invoiceDate.toISOString().slice(0, 10),
+            note: invoice.note ?? invoice.correctionReason ?? '',
+            reasonCode: invoice.adjustReplaceReasonCode ?? DEFAULT_ADJUST_REPLACE_REASON,
         }
-        return this.misa.previewUrl({ ...this.misaRequestFor(invoice), adjustment })
+    }
+
+    /**
+     * Đổi mã lý do CQT của hóa đơn điều chỉnh / thay thế chưa phát hành (nháp hoặc phát hành
+     * lỗi) — như chọn lại ô "Lý do thay thế theo quy định của CQT" trên meInvoice.
+     */
+    async updateAdjustReplaceReason(id: string, code: number, actor: ScopedActor) {
+        const invoice = await this.prisma.salesInvoice.findUnique({ where: { id } })
+        if (!invoice) throw new NotFoundException('SALES_INVOICE_NOT_FOUND')
+        if (invoice.documentType === SalesInvoiceDocumentType.ORIGINAL) {
+            throw new BadRequestException('Hóa đơn gốc không có lý do điều chỉnh / thay thế.')
+        }
+        if (invoice.status !== SalesInvoiceStatus.DRAFT && invoice.status !== SalesInvoiceStatus.ISSUE_FAILED) {
+            throw new BadRequestException('Chỉ đổi lý do khi hóa đơn còn nháp hoặc phát hành lỗi.')
+        }
+        if (!isValidAdjustReplaceReason(code, invoice.documentType)) {
+            throw new BadRequestException({ code: 'SALES_CORRECTION_REASON_CODE_INVALID', message: 'Mã lý do không hợp với loại hóa đơn.' })
+        }
+        await this.prisma.$transaction(async (tx) => {
+            await tx.salesInvoice.update({ where: { id }, data: { adjustReplaceReasonCode: code, version: { increment: 1 } } })
+            await this.events.record(tx, {
+                entityType: 'SALES_INVOICE',
+                entityId: id,
+                eventType: 'REASON_CODE_CHANGED',
+                actorId: actor.userId,
+                metadata: { from: invoice.adjustReplaceReasonCode, to: code },
+            })
+        })
+        return this.detail(id)
     }
 
     async preview(source: InvoiceSourceDto) {
@@ -1246,6 +1351,7 @@ export class SalesInvoicesService {
                     payload: { entityType: 'SALES_INVOICE', entityId: invoice.id, changeId: change.id,
                         invoiceNo: invoice.invoiceNoInternal, reasonSummary: source.changeReason!.trim(),
                         recipientUserIds: audience.userIds, recipientPermissionCodes: [PERMISSIONS.sales.approveOrder],
+                        excludeUserIds: actor.userId ? [actor.userId] : [],
                     },
                 }, tx)
             }
@@ -1295,9 +1401,10 @@ export class SalesInvoicesService {
             if (live.length) return { invoiceIds: live.map((row) => row.id), corrected: false }
             if (adjustment.invoiceCorrectedAt) return { invoiceIds: [], corrected: true }
 
+            // Hóa đơn đang hiệu lực của đơn: hóa đơn gốc, hoặc hóa đơn thay thế mới nhất của nó.
             const originals = await tx.salesInvoice.findMany({
                 where: {
-                    documentType: SalesInvoiceDocumentType.ORIGINAL,
+                    documentType: { in: [SalesInvoiceDocumentType.ORIGINAL, SalesInvoiceDocumentType.REPLACEMENT] },
                     status: SalesInvoiceStatus.ISSUED,
                     OR: [
                         { salesOrderId: adjustment.salesOrderId },
@@ -1327,8 +1434,41 @@ export class SalesInvoicesService {
             if (pendingCorrection) {
                 throw new ConflictException({
                     code: 'SALES_INVOICE_CORRECTION_PENDING',
-                    message: `Hóa đơn gốc đang có hóa đơn điều chỉnh ${pendingCorrection.invoiceNoInternal} chưa phát hành — phát hành hoặc hủy nó trước.`,
+                    message: `Hóa đơn gốc đang có hóa đơn điều chỉnh / thay thế ${pendingCorrection.invoiceNoInternal} chưa phát hành — phát hành hoặc hủy nó trước.`,
                 })
+            }
+
+            // Loại hóa đơn: theo yêu cầu lập từ màn hóa đơn; chuỗi đã thay thế thì luôn thay
+            // thế tiếp, đã điều chỉnh thì luôn điều chỉnh tiếp (NĐ 70/2025).
+            const request = parseCorrectionRequest(adjustment.invoiceCorrection)
+            const mode =
+                original.documentType === SalesInvoiceDocumentType.REPLACEMENT
+                    ? 'REPLACEMENT'
+                    : (request?.mode ?? 'ADJUSTMENT')
+            if (mode === 'REPLACEMENT') {
+                if (original.corrections.some((row) => row.documentType === SalesInvoiceDocumentType.ADJUSTMENT)) {
+                    throw new BadRequestException({
+                        code: 'SALES_INVOICE_ALREADY_ADJUSTED',
+                        message: 'Hóa đơn đã được xử lý bằng hóa đơn điều chỉnh — lần sau tiếp tục lập điều chỉnh, không thay thế.',
+                    })
+                }
+                const target = await this.buildDraft(tx, {
+                    salesOrderId: original.withdrawalRequestId ? undefined : original.salesOrderId!,
+                    withdrawalRequestId: original.withdrawalRequestId ?? undefined,
+                })
+                const replacement = await this.insertReplacement(tx, {
+                    source: original,
+                    lines: target.lines,
+                    totals: target.totals,
+                    reason: request?.reason ?? adjustment.reason,
+                    reasonCode: request?.reasonCode ?? null,
+                    agreementNo: request?.agreementNo ?? null,
+                    agreementDate: request?.agreementDate ?? null,
+                    buyer: request?.buyer,
+                    salesOrderAdjustmentId,
+                    actor,
+                })
+                return { invoiceIds: [replacement.id], corrected: false }
             }
 
             // Đã xuất hóa đơn tới đâu, theo từng dòng đơn.
@@ -1516,7 +1656,11 @@ export class SalesInvoicesService {
                         invoiceDate,
                         paymentTermDays: original.paymentTermDays,
                         dueDate: original.dueDate,
-                        note: `Điều chỉnh ${direction === 'INCREASE' ? 'tăng' : 'giảm'} cho hóa đơn số ${originalNo} theo phiếu ${adjustment.adjustmentNo}. Lý do: ${adjustment.reason}`,
+                        note: `Điều chỉnh ${direction === 'INCREASE' ? 'tăng' : 'giảm'} cho hóa đơn số ${originalNo} theo phiếu ${adjustment.adjustmentNo}. Lý do: ${request?.reason ?? adjustment.reason}`,
+                        correctionReason: request?.reason ?? adjustment.reason,
+                        adjustReplaceReasonCode: request?.reasonCode ?? DEFAULT_ADJUST_REPLACE_REASON,
+                        agreementNo: request?.agreementNo ?? null,
+                        agreementDate: request?.agreementDate ? new Date(request.agreementDate) : null,
                         createdById: actor.userId,
                         lines: { create: lines },
                     },
@@ -1542,6 +1686,245 @@ export class SalesInvoicesService {
             corrected: result.corrected,
             invoices: await Promise.all(result.invoiceIds.map((id) => this.detail(id))),
         }
+    }
+
+    /**
+     * Hóa đơn kế toán đang muốn xử lý ("Xử lý hóa đơn" trên màn hóa đơn), kèm lượng đã xuất
+     * hóa đơn theo từng dòng đơn (gốc ± các hóa đơn điều chỉnh lượng đã phát hành).
+     *
+     * Quy tắc như meInvoice / NĐ 70: chỉ xử lý hóa đơn đang hiệu lực; chuỗi đã điều chỉnh thì
+     * tiếp tục điều chỉnh, chuỗi đã thay thế thì tiếp tục thay thế; đang có bản nháp thì làm
+     * xong bản đó trước.
+     */
+    async correctionSource(
+        db: Prisma.TransactionClient | PrismaService,
+        invoiceId: string,
+        mode: 'ADJUSTMENT' | 'REPLACEMENT',
+    ) {
+        const source = await db.salesInvoice.findUnique({
+            where: { id: invoiceId },
+            include: {
+                lines: { orderBy: { lineNo: 'asc' } },
+                corrections: {
+                    where: { status: { not: SalesInvoiceStatus.CANCELLED } },
+                    include: { lines: true },
+                },
+            },
+        })
+        if (!source) throw new NotFoundException('SALES_INVOICE_NOT_FOUND')
+        if (source.status !== SalesInvoiceStatus.ISSUED || source.documentType === SalesInvoiceDocumentType.ADJUSTMENT) {
+            throw new BadRequestException({
+                code: 'SALES_INVOICE_NOT_CORRECTABLE',
+                message: 'Chỉ xử lý được hóa đơn đang hiệu lực: hóa đơn gốc hoặc hóa đơn thay thế đã phát hành.',
+            })
+        }
+        const pending = source.corrections.find((row) => row.status !== SalesInvoiceStatus.ISSUED)
+        if (pending) {
+            throw new ConflictException({
+                code: 'SALES_INVOICE_CORRECTION_PENDING',
+                message: `Hóa đơn đang có ${pending.documentType === SalesInvoiceDocumentType.REPLACEMENT ? 'hóa đơn thay thế' : 'hóa đơn điều chỉnh'} ${pending.invoiceNoInternal} chưa phát hành — phát hành hoặc hủy nó trước.`,
+            })
+        }
+        if (mode === 'REPLACEMENT' && source.corrections.some((row) => row.documentType === SalesInvoiceDocumentType.ADJUSTMENT)) {
+            throw new BadRequestException({
+                code: 'SALES_INVOICE_ALREADY_ADJUSTED',
+                message: 'Hóa đơn đã được xử lý bằng hóa đơn điều chỉnh — lần sau tiếp tục lập điều chỉnh, không thay thế.',
+            })
+        }
+        if (mode === 'ADJUSTMENT' && source.documentType === SalesInvoiceDocumentType.REPLACEMENT) {
+            throw new BadRequestException({
+                code: 'SALES_INVOICE_ALREADY_REPLACED',
+                message: 'Đây là hóa đơn thay thế — sai tiếp thì lập hóa đơn thay thế cho nó, không điều chỉnh.',
+            })
+        }
+        const invoicedQty = new Map<string, Prisma.Decimal>()
+        const add = (lineId: string, qty: Prisma.Decimal) =>
+            invoicedQty.set(lineId, (invoicedQty.get(lineId) ?? new Prisma.Decimal(0)).plus(qty))
+        for (const line of source.lines) add(line.salesOrderLineId, new Prisma.Decimal(line.qty))
+        for (const correction of source.corrections) {
+            if (correction.documentType !== SalesInvoiceDocumentType.ADJUSTMENT) continue
+            const sign = correction.adjustmentDirection === 'DECREASE' ? -1 : 1
+            for (const line of correction.lines) {
+                if (line.adjustsQty) add(line.salesOrderLineId, new Prisma.Decimal(line.qty).mul(sign))
+            }
+        }
+        return { source, invoicedQty }
+    }
+
+    /**
+     * Hóa đơn thay thế chỉ sửa thông tin (người mua, tên hàng): chép nguyên hóa đơn cũ, tiền
+     * và lượng giữ nguyên nên không cần duyệt — kế toán phát hành luôn như trên meInvoice.
+     */
+    async createReplacementDraft(
+        invoiceId: string,
+        input: {
+            reason: string
+            reasonCode?: number | null
+            agreementNo?: string | null
+            agreementDate?: string | null
+            buyer?: InvoiceCorrectionBuyer
+            /** Tên hàng sửa theo số dòng của hóa đơn cũ. */
+            descriptions?: Record<number, string>
+        },
+        actor: ScopedActor,
+    ) {
+        const reason = input.reason?.trim()
+        if (!reason) {
+            throw new BadRequestException({ code: 'SALES_CORRECTION_REASON_REQUIRED', message: 'Nhập lý do lập hóa đơn thay thế.' })
+        }
+        const id = await this.prisma.$transaction(async (tx) => {
+            const head = await tx.salesInvoice.findUnique({
+                where: { id: invoiceId },
+                select: { salesOrderId: true, withdrawalRequest: { select: { salesOrderId: true } } },
+            })
+            if (!head) throw new NotFoundException('SALES_INVOICE_NOT_FOUND')
+            const orderId = head.salesOrderId ?? head.withdrawalRequest?.salesOrderId
+            if (orderId) await tx.$queryRaw`SELECT "id" FROM "SalesOrder" WHERE "id" = ${orderId}::uuid FOR UPDATE`
+            const { source } = await this.correctionSource(tx, invoiceId, 'REPLACEMENT')
+            const lines = source.lines.map((line) => ({
+                ...line,
+                description: input.descriptions?.[line.lineNo]?.trim() || line.description,
+            }))
+            const unchanged =
+                lines.every((line, index) => line.description === source.lines[index].description) &&
+                JSON.stringify(buyerOf(source, input.buyer)) === JSON.stringify(buyerOf(source))
+            if (unchanged) {
+                throw new BadRequestException({
+                    code: 'SALES_CORRECTION_UNCHANGED',
+                    message: 'Hóa đơn thay thế chưa sửa gì so với hóa đơn cũ.',
+                })
+            }
+            const created = await this.insertReplacement(tx, {
+                source,
+                lines,
+                totals: source,
+                reason,
+                reasonCode: input.reasonCode ?? null,
+                agreementNo: input.agreementNo ?? null,
+                agreementDate: input.agreementDate ?? null,
+                buyer: input.buyer,
+                salesOrderAdjustmentId: null,
+                actor,
+            })
+            return created.id
+        })
+        return this.detail(id)
+    }
+
+    private async insertReplacement(
+        tx: Prisma.TransactionClient,
+        args: {
+            source: {
+                id: string
+                salesOrderId: string | null
+                withdrawalRequestId: string | null
+                legalEntityId: string
+                customerPartyId: string
+                accountantEmployeeId: string | null
+                buyerName: string
+                buyerTaxCode: string | null
+                buyerAddress: string | null
+                buyerEmail: string | null
+                currency: string
+                paymentTermDays: number | null
+                dueDate: Date | null
+                invoiceNoInternal: string
+                misaInvoiceNo: string | null
+                misaSerial: string | null
+                invoiceDate: Date
+            }
+            lines: Array<{
+                salesOrderLineId: string
+                salesDeliveryLineId: string | null
+                productId: string
+                description: string
+                uom: string
+                qty: Prisma.Decimal
+                unitPrice: Prisma.Decimal
+                discountAmount: Prisma.Decimal
+                taxRate: Prisma.Decimal | null
+                taxRateName: string | null
+                netAmount: Prisma.Decimal
+                taxAmount: Prisma.Decimal
+                lineTotal: Prisma.Decimal
+            }>
+            totals: {
+                subtotal: Prisma.Decimal
+                discountTotal: Prisma.Decimal
+                taxTotal: Prisma.Decimal
+                grandTotal: Prisma.Decimal
+            }
+            reason: string
+            reasonCode?: number | null
+            agreementNo: string | null
+            agreementDate: string | null
+            buyer?: InvoiceCorrectionBuyer
+            salesOrderAdjustmentId: string | null
+            actor: ScopedActor
+        },
+    ) {
+        const { source } = args
+        const invoiceDate = new Date()
+        const sourceNo = source.misaInvoiceNo ?? source.invoiceNoInternal
+        const sourceDate = source.invoiceDate.toISOString().slice(0, 10).split('-').reverse().join('/')
+        const invoice = await tx.salesInvoice.create({
+            data: {
+                invoiceNoInternal: await this.nextInvoiceNo(tx, invoiceDate),
+                salesOrderId: source.salesOrderId,
+                withdrawalRequestId: source.withdrawalRequestId,
+                documentType: SalesInvoiceDocumentType.REPLACEMENT,
+                originalInvoiceId: source.id,
+                salesOrderAdjustmentId: args.salesOrderAdjustmentId,
+                status: SalesInvoiceStatus.DRAFT,
+                legalEntityId: source.legalEntityId,
+                customerPartyId: source.customerPartyId,
+                accountantEmployeeId: source.accountantEmployeeId,
+                ...buyerOf(source, args.buyer),
+                currency: source.currency,
+                subtotal: args.totals.subtotal,
+                discountTotal: args.totals.discountTotal,
+                taxTotal: args.totals.taxTotal,
+                grandTotal: args.totals.grandTotal,
+                invoiceDate,
+                paymentTermDays: source.paymentTermDays,
+                dueDate: source.dueDate,
+                note: `Thay thế cho hóa đơn số ${sourceNo}${source.misaSerial ? ` ký hiệu ${source.misaSerial}` : ''} ngày ${sourceDate}. Lý do: ${args.reason}`,
+                correctionReason: args.reason,
+                adjustReplaceReasonCode: args.reasonCode ?? DEFAULT_ADJUST_REPLACE_REASON,
+                agreementNo: args.agreementNo?.trim() || null,
+                agreementDate: args.agreementDate ? new Date(args.agreementDate) : null,
+                createdById: args.actor.userId,
+                lines: {
+                    create: args.lines.map((line, index) => ({
+                        lineNo: index + 1,
+                        salesOrderLineId: line.salesOrderLineId,
+                        salesDeliveryLineId: line.salesDeliveryLineId,
+                        productId: line.productId,
+                        description: line.description,
+                        uom: line.uom,
+                        qty: line.qty,
+                        unitPrice: line.unitPrice,
+                        discountAmount: line.discountAmount,
+                        taxRate: line.taxRate,
+                        taxRateName: line.taxRateName,
+                        netAmount: line.netAmount,
+                        taxAmount: line.taxAmount,
+                        lineTotal: line.lineTotal,
+                    })),
+                },
+            },
+            select: { id: true },
+        })
+        await this.events.record(tx, {
+            entityType: 'SALES_INVOICE',
+            entityId: invoice.id,
+            eventType: 'CREATE_REPLACEMENT',
+            toStatus: SalesInvoiceStatus.DRAFT,
+            actorId: args.actor.userId,
+            reason: args.reason,
+            metadata: { originalInvoiceId: source.id, salesOrderAdjustmentId: args.salesOrderAdjustmentId },
+        })
+        return invoice
     }
 
     /**
@@ -1650,6 +2033,151 @@ export class SalesInvoicesService {
                 },
             })
         }
+    }
+
+    /**
+     * Công nợ chuyển sang hóa đơn thay thế thế nào.
+     *
+     * Tiền khách đã trả nằm yên trên khoản phải thu của hóa đơn cũ (lịch sử thu tiền không bị
+     * xáo trộn). Hóa đơn mới nhận phần CÒN PHẢI THU theo đúng từng đợt cũ, cộng/trừ phần chênh:
+     * tăng thì dồn vào đợt cuối, giảm thì trừ từ đợt đến hạn muộn nhất trước — như hóa đơn
+     * điều chỉnh giảm. Khách đã trả nhiều hơn hóa đơn mới thì chặn, vì hệ thống chưa có số dư
+     * trả trước để giữ phần thừa.
+     */
+    private async replacementReceivablePlan(
+        db: Prisma.TransactionClient | PrismaService,
+        oldInvoiceId: string,
+        newTotal: Prisma.Decimal,
+        fallbackDueDate: Date | null,
+    ) {
+        const items = await db.receivableOpenItem.findMany({
+            where: { salesInvoiceId: oldInvoiceId, status: { not: 'VOIDED' } },
+            orderBy: { installmentNo: 'asc' },
+        })
+        const zero = new Prisma.Decimal(0)
+        const billed = items.reduce((sum, item) => sum.plus(item.originalAmount), zero)
+        const paid = items.reduce((sum, item) => sum.plus(item.originalAmount).minus(item.outstandingAmount), zero)
+        if (new Prisma.Decimal(newTotal).lessThan(paid)) {
+            throw new BadRequestException({
+                code: 'SALES_REPLACEMENT_BELOW_PAID',
+                message: `Khách đã trả ${paid.toString()} trên hóa đơn cũ, nhiều hơn hóa đơn thay thế ${newTotal.toString()}. Đảo bớt khoản thu ở màn công nợ rồi phát hành lại.`,
+            })
+        }
+        const rows = items.map((item) => ({
+            installmentNo: item.installmentNo,
+            dueDate: item.dueDate ?? fallbackDueDate,
+            amount: new Prisma.Decimal(item.outstandingAmount),
+        }))
+        if (!rows.length) rows.push({ installmentNo: 1, dueDate: fallbackDueDate, amount: zero })
+        let delta = new Prisma.Decimal(newTotal).minus(billed)
+        if (delta.greaterThan(0)) {
+            rows[rows.length - 1].amount = rows[rows.length - 1].amount.plus(delta)
+        } else if (delta.lessThan(0)) {
+            const latestFirst = [...rows].sort(
+                (a, b) => (b.dueDate?.getTime() ?? Infinity) - (a.dueDate?.getTime() ?? Infinity) || b.installmentNo - a.installmentNo,
+            )
+            for (const row of latestFirst) {
+                const take = Prisma.Decimal.min(row.amount, delta.negated())
+                row.amount = row.amount.minus(take)
+                delta = delta.plus(take)
+                if (delta.isZero()) break
+            }
+        }
+        return { items, rows: rows.filter((row) => row.amount.greaterThan(0)) }
+    }
+
+    /**
+     * Hóa đơn thay thế vừa phát hành: hóa đơn cũ thành REPLACED, phần còn phải thu của nó
+     * chuyển sang hóa đơn mới. Trả về false nếu hóa đơn cũ đã không còn ISSUED (đã có ai xử lý).
+     */
+    private async applyReplacement(
+        tx: Prisma.TransactionClient,
+        invoice: {
+            id: string
+            originalInvoiceId: string | null
+            invoiceNoInternal: string
+            grandTotal: Prisma.Decimal
+            currency: string
+            legalEntityId: string
+            customerPartyId: string
+            dueDate: Date | null
+        },
+        issuedAt: Date,
+        actor: ScopedActor,
+    ) {
+        const oldId = invoice.originalInvoiceId!
+        const moved = await tx.salesInvoice.updateMany({
+            where: { id: oldId, status: SalesInvoiceStatus.ISSUED },
+            data: { status: SalesInvoiceStatus.REPLACED, replacedAt: issuedAt, version: { increment: 1 } },
+        })
+        // MISA đã phát hành rồi thì không được làm hỏng bước ghi nhận: hóa đơn cũ đã đổi trạng
+        // thái (ví dụ vừa bị hủy) thì chỉ mở công nợ cho hóa đơn mới theo cách tính bên dưới.
+        const old = await tx.salesInvoice.findUniqueOrThrow({
+            where: { id: oldId },
+            select: { invoiceNoInternal: true, misaInvoiceNo: true },
+        })
+        for (const item of await tx.receivableOpenItem.findMany({
+            where: { salesInvoiceId: oldId, status: { not: 'VOIDED' } },
+            select: { id: true },
+        })) {
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'receivable:' + item.id}))`
+        }
+        const plan = await this.replacementReceivablePlan(tx, oldId, invoice.grandTotal, invoice.dueDate)
+        for (const item of plan.items) {
+            const outstanding = new Prisma.Decimal(item.outstandingAmount)
+            if (!outstanding.greaterThan(0)) continue
+            // Sổ chỉ ghi thêm: lần ghi nhận trước (đã bị đảo) vẫn giữ khóa. Bút cũ còn hiệu lực
+            // thì không trừ lần nữa; đã bị đảo thì ghi bút mới với khóa đánh số tiếp.
+            const baseKey = `receivable-invoice-replaced:${invoice.id}:${item.id}`
+            const previous = await tx.receivableLedgerEntry.findMany({
+                where: { idempotencyKey: { startsWith: baseKey } },
+                select: { id: true, reversedBy: { select: { id: true } } },
+            })
+            if (previous.some((entry) => !entry.reversedBy)) continue
+            await tx.receivableLedgerEntry.create({
+                data: {
+                    openItemId: item.id,
+                    type: 'CREDIT_NOTE',
+                    amountDelta: outstanding.negated(),
+                    idempotencyKey: previous.length ? `${baseKey}:${previous.length + 1}` : baseKey,
+                    effectiveAt: issuedAt,
+                },
+            })
+            const paid = new Prisma.Decimal(item.originalAmount).minus(outstanding)
+            await tx.receivableOpenItem.update({
+                where: { id: item.id },
+                data: {
+                    outstandingAmount: 0,
+                    status: paid.greaterThan(0) ? 'SETTLED' : 'VOIDED',
+                    version: { increment: 1 },
+                },
+            })
+        }
+        const oldNo = old.misaInvoiceNo ?? old.invoiceNoInternal
+        // Số đợt là duy nhất theo hóa đơn kể cả dòng đã hủy (sổ chỉ ghi thêm, không xóa):
+        // đợt nào đã bị một dòng cũ chiếm thì dùng số kế tiếp còn trống.
+        const taken = new Set(
+            (await tx.receivableOpenItem.findMany({ where: { salesInvoiceId: invoice.id }, select: { installmentNo: true } }))
+                .map((row) => row.installmentNo),
+        )
+        let nextFree = Math.max(0, ...taken) + 1
+        for (const row of plan.rows) {
+            const installmentNo = taken.has(row.installmentNo) ? nextFree++ : row.installmentNo
+            taken.add(installmentNo)
+            await this.receivables.openItemForOrder(tx, {
+                salesInvoiceId: invoice.id,
+                installmentNo,
+                amount: row.amount,
+                currency: invoice.currency,
+                legalEntityId: invoice.legalEntityId,
+                customerPartyId: invoice.customerPartyId,
+                dueDate: row.dueDate,
+                note: `Hóa đơn thay thế ${invoice.invoiceNoInternal} cho HĐ ${oldNo} - đợt ${row.installmentNo}`,
+                actorId: actor.userId,
+                effectiveAt: issuedAt,
+            })
+        }
+        return moved.count === 1
     }
 
     /** Hóa đơn điều chỉnh vừa phát hành/hủy: cập nhật phần "Điều chỉnh HĐ" của phiếu DCBH. */
@@ -1853,26 +2381,22 @@ export class SalesInvoicesService {
 
         // Kiểm trước khi động vào MISA: đã gửi đi rồi thì không rút lại được nữa.
         let adjustmentReference: MisaAdjustmentReference | undefined
-        if (invoice.documentType === SalesInvoiceDocumentType.ADJUSTMENT) {
+        if (invoice.documentType !== SalesInvoiceDocumentType.ORIGINAL) {
             const original = invoice.originalInvoice
             if (!original || original.status !== SalesInvoiceStatus.ISSUED) {
                 throw new BadRequestException({
                     code: 'SALES_INVOICE_ORIGINAL_NOT_ISSUED',
-                    message: 'Hóa đơn gốc không còn ở trạng thái đã phát hành — không phát hành điều chỉnh được.',
+                    message: 'Hóa đơn gốc không còn ở trạng thái đã phát hành — không phát hành điều chỉnh / thay thế được.',
                 })
             }
             if (invoice.adjustmentDirection === 'DECREASE') {
                 await this.assertCreditFits(this.prisma, original.id, invoice.grandTotal)
             }
-            adjustmentReference = {
-                direction: invoice.adjustmentDirection!,
-                originalInvoiceNo: original.misaInvoiceNo ?? original.invoiceNoInternal,
-                originalTemplateNo: original.misaTemplateNo ?? '',
-                originalSerial: original.misaSerial ?? '',
-                // Đúng ngày đã gửi làm InvDate khi phát hành hóa đơn gốc (misaRequestFor).
-                originalInvoiceDate: original.invoiceDate.toISOString().slice(0, 10),
-                note: invoice.note ?? '',
+            if (invoice.documentType === SalesInvoiceDocumentType.REPLACEMENT) {
+                // Chặn trước MISA: khách đã trả nhiều hơn hóa đơn thay thế thì không chuyển nợ được.
+                await this.replacementReceivablePlan(this.prisma, original.id, invoice.grandTotal, invoice.dueDate)
             }
+            adjustmentReference = this.correctionReference(invoice)
         } else {
             await this.confirmDayTradePurchaseInvoice(invoice, actor, dto)
             // Read-only allocation validation BEFORE MISA. Edited quantities must
@@ -1932,7 +2456,7 @@ export class SalesInvoicesService {
                 },
             })
             if (known.published) {
-                return this.markIssued(invoiceId, known, actor, 'RECOVERED')
+                return this.recordIssued(invoiceId, known, actor, 'RECOVERED')
             }
         }
 
@@ -1987,7 +2511,7 @@ export class SalesInvoicesService {
             })
         }
 
-        return this.markIssued(
+        return this.recordIssued(
             invoiceId,
             {
                 invoiceNo: result.invoiceNo,
@@ -2000,6 +2524,39 @@ export class SalesInvoicesService {
             actor,
             'PUBLISHED',
         )
+    }
+
+    /**
+     * Ghi nhận hóa đơn MISA đã phát hành. Hỏng ở bước này (lỗi dữ liệu bên mình) thì hóa đơn
+     * không được kẹt mãi ở "Đang phát hành": chuyển "Phát hành lỗi" kèm lời giải thích; Thử lại
+     * sẽ hỏi MISA trước, thấy đã ra thì chỉ ghi nhận, không gửi lại.
+     */
+    private async recordIssued(
+        invoiceId: string,
+        misaResult: Parameters<SalesInvoicesService['markIssued']>[1],
+        actor: ScopedActor,
+        eventType: string,
+    ) {
+        try {
+            return await this.markIssued(invoiceId, misaResult, actor, eventType)
+        } catch (error) {
+            const message = error instanceof Error ? error.message : String(error)
+            const explained = `MISA đã phát hành${misaResult.invoiceNo ? ` số ${misaResult.invoiceNo}` : ''} nhưng hệ thống chưa ghi nhận được (${message.slice(0, 300)}). Bấm Thử lại để ghi nhận — không phát hành lại.`
+            const attempt = await this.prisma.salesInvoiceIssuance.count({ where: { salesInvoiceId: invoiceId, action: 'PUBLISH' } })
+            await this.prisma.salesInvoiceIssuance.create({
+                data: {
+                    salesInvoiceId: invoiceId,
+                    attempt,
+                    action: 'RECORD',
+                    status: 'FAILED',
+                    errorCode: 'LOCAL_RECORD_FAILED',
+                    errorMessage: explained.slice(0, 2000),
+                    finishedAt: new Date(),
+                },
+            })
+            await this.markFailed(invoiceId, 'LOCAL_RECORD_FAILED', explained, actor)
+            throw error
+        }
     }
 
     /** Records success and opens the receivable in one transaction. */
@@ -2061,6 +2618,45 @@ export class SalesInvoicesService {
                     version: { increment: 1 },
                 },
             })
+            // Đã phát hành thì việc "phát hành lại" của mọi lần lỗi trước phải đóng — kể cả hóa đơn
+            // thay thế / điều chỉnh, vốn kết thúc sớm ở dưới mà không gửi thông báo "đã phát hành".
+            await this.notificationOutbox.resolveWorkItems(
+                [{ sourceType: 'SALES_INVOICE', sourceId: invoiceId, actions: ['RETRY_SALES_INVOICE'] }],
+                tx,
+            )
+
+            if (invoice.documentType === SalesInvoiceDocumentType.REPLACEMENT) {
+                // Như hóa đơn điều chỉnh, hóa đơn thay thế không ghi sổ kho-kế toán: hàng đã
+                // ra theo bút của hóa đơn cũ, bút đó giữ nguyên.
+                const replaced = await this.applyReplacement(tx, invoice, issuedAt, actor)
+                if (invoice.salesOrderAdjustmentId) {
+                    await this.syncAdjustmentInvoiceState(tx, invoice.salesOrderAdjustmentId)
+                }
+                await this.events.record(tx, {
+                    entityType: 'SALES_INVOICE',
+                    entityId: invoiceId,
+                    eventType,
+                    toStatus: SalesInvoiceStatus.ISSUED,
+                    actorId: actor.userId,
+                    metadata: {
+                        misaInvoiceNo: misaResult.invoiceNo ?? null,
+                        documentType: invoice.documentType,
+                        replacedInvoiceId: invoice.originalInvoiceId,
+                    },
+                })
+                if (replaced) {
+                    await this.events.record(tx, {
+                        entityType: 'SALES_INVOICE',
+                        entityId: invoice.originalInvoiceId!,
+                        eventType: 'REPLACED',
+                        fromStatus: SalesInvoiceStatus.ISSUED,
+                        toStatus: SalesInvoiceStatus.REPLACED,
+                        actorId: actor.userId,
+                        metadata: { replacementInvoiceId: invoiceId },
+                    })
+                }
+                return
+            }
 
             if (invoice.documentType === SalesInvoiceDocumentType.ADJUSTMENT) {
                 // Hóa đơn điều chỉnh không ghi sổ kho-kế toán (postSalesInvoice): bút đó
@@ -2277,6 +2873,21 @@ export class SalesInvoicesService {
         const invoice = await this.prisma.salesInvoice.findUnique({ where: { id: invoiceId } })
         if (!invoice) throw new NotFoundException('SALES_INVOICE_NOT_FOUND')
         if (invoice.status === SalesInvoiceStatus.CANCELLED) return this.detail(invoiceId)
+        if (invoice.status === SalesInvoiceStatus.REPLACED) {
+            throw new BadRequestException({
+                code: 'SALES_INVOICE_REPLACED',
+                message: 'Hóa đơn đã bị thay thế — không hủy được. Xử lý trên hóa đơn thay thế.',
+            })
+        }
+        if (
+            invoice.documentType === SalesInvoiceDocumentType.REPLACEMENT &&
+            invoice.status === SalesInvoiceStatus.ISSUED
+        ) {
+            throw new BadRequestException({
+                code: 'SALES_REPLACEMENT_NOT_CANCELLABLE',
+                message: 'Hóa đơn thay thế đã phát hành không hủy được. Sai tiếp thì lập hóa đơn thay thế cho chính nó.',
+            })
+        }
 
         // Kiểm trước khi gọi MISA hủy — hủy bên MISA rồi mới phát hiện thì không quay lại được.
         const liveCorrection = await this.prisma.salesInvoice.findFirst({
@@ -2384,6 +2995,11 @@ export class SalesInvoicesService {
                 if (invoice.salesOrderAdjustmentId) {
                     await this.syncAdjustmentInvoiceState(tx, invoice.salesOrderAdjustmentId)
                 }
+            } else if (invoice.documentType === SalesInvoiceDocumentType.REPLACEMENT) {
+                // Chỉ có thể là nháp / phát hành lỗi: hóa đơn cũ vẫn còn hiệu lực, đơn không đổi.
+                if (invoice.salesOrderAdjustmentId) {
+                    await this.syncAdjustmentInvoiceState(tx, invoice.salesOrderAdjustmentId)
+                }
             } else if (invoice.salesOrderId) {
                 // The order is billable again.
                 await tx.salesOrder.updateMany({
@@ -2438,7 +3054,10 @@ export class SalesInvoicesService {
                       status: SalesInvoiceStatus.CANCELLED,
                       issuedAt: { not: null },
                   }
-                : selectedStatus
+                : selectedStatus === SalesInvoiceStatus.ISSUED
+                  ? // Hóa đơn bị thay thế vẫn là hóa đơn đã phát hành; danh sách gắn nhãn riêng.
+                    { status: { in: [SalesInvoiceStatus.ISSUED, SalesInvoiceStatus.REPLACED] } }
+                  : selectedStatus
                   ? { status: selectedStatus }
                   : {
                         NOT: {
@@ -2842,8 +3461,9 @@ export class SalesInvoicesService {
                     invoiceNo: audience.invoice.misaInvoiceNo ?? audience.invoice.invoiceNoInternal,
                     reasonSummary: dto.reason?.trim() ?? 'Đã xác nhận lại thông tin',
                     decisionLabel: dto.decision === 'REJECTED' ? 'Từ chối xác nhận' : 'Đã xác nhận',
-                    recipientUserIds: [...new Set([...audience.userIds, audience.invoice.createdById].filter((value): value is string => !!value))],
-                    recipientPermissionCodes: [PERMISSIONS.sales.approveOrder],
+                    // Kết quả xác nhận chỉ cần báo kế toán đã sửa hóa đơn; Sale và quản lý là người bấm.
+                    recipientUserIds: audience.invoice.createdById ? [audience.invoice.createdById] : [],
+                    excludeUserIds: [actor.userId],
                 } }, tx)
         })
         return this.accountingChange(id, actor)
@@ -2855,6 +3475,99 @@ export class SalesInvoicesService {
             include: detailInclude,
         })
         if (!invoice) throw new NotFoundException('SALES_INVOICE_NOT_FOUND')
-        return { ...invoice, accountingChange: await this.accountingChangeHistory(this.prisma, id) }
+        return {
+            ...invoice,
+            accountingChange: await this.accountingChangeHistory(this.prisma, id),
+            correction: await this.correctionOptions(invoice),
+        }
+    }
+
+    /**
+     * Những gì menu "Xử lý hóa đơn" cần: được lập điều chỉnh / thay thế không, vì sao không,
+     * và số liệu hiện tại theo từng dòng đơn để form chép sẵn như meInvoice.
+     */
+    private async correctionOptions(invoice: {
+        id: string
+        status: SalesInvoiceStatus
+        documentType: SalesInvoiceDocumentType
+        salesOrderId: string | null
+        withdrawalRequestId: string | null
+        corrections: Array<{ documentType: SalesInvoiceDocumentType; status: SalesInvoiceStatus; invoiceNoInternal: string }>
+    }) {
+        if (invoice.status !== SalesInvoiceStatus.ISSUED || invoice.documentType === SalesInvoiceDocumentType.ADJUSTMENT) {
+            return null
+        }
+        const live = invoice.corrections.filter((row) => row.status !== SalesInvoiceStatus.CANCELLED)
+        const pending = live.find((row) => row.status !== SalesInvoiceStatus.ISSUED)
+        const adjusted = live.some((row) => row.documentType === SalesInvoiceDocumentType.ADJUSTMENT)
+        const orderId = invoice.salesOrderId
+        const pendingRequest = orderId
+            ? await this.prisma.salesOrderAdjustment.findFirst({
+                  where: { salesOrderId: orderId, status: 'PENDING' },
+                  select: { id: true, adjustmentNo: true, reason: true },
+              })
+            : null
+        const blocked = pending
+            ? `Đang có hóa đơn ${pending.invoiceNoInternal} chưa phát hành — phát hành hoặc hủy nó trước.`
+            : pendingRequest
+              ? `Đơn đang có phiếu điều chỉnh ${pendingRequest.adjustmentNo} chờ duyệt.`
+              : null
+        let basis: Array<{
+            salesOrderLineId: string
+            lineNo: number
+            productCode: string | null
+            description: string
+            uom: string
+            invoicedQty: string
+            unitPrice: string
+            transportFeeUnitPrice: string
+            discountUnit: string
+        }> = []
+        if (!blocked) {
+            // Chỉ để dựng form: lỗi ở đây không được làm hỏng màn chi tiết hóa đơn.
+            const found = await this.correctionSource(
+                this.prisma,
+                invoice.id,
+                adjusted || invoice.documentType === SalesInvoiceDocumentType.ORIGINAL ? 'ADJUSTMENT' : 'REPLACEMENT',
+            ).catch(() => null)
+            if (!found) return null
+            const { invoicedQty } = found
+            const orderLines = await this.prisma.salesOrderLine.findMany({
+                where: { id: { in: [...invoicedQty.keys()] } },
+                orderBy: { lineNo: 'asc' },
+                select: {
+                    id: true,
+                    lineNo: true,
+                    unitPrice: true,
+                    transportFeeUnitPrice: true,
+                    discountAmount: true,
+                    product: { select: { code: true, name: true, uom: true } },
+                },
+            })
+            basis = orderLines.map((line) => ({
+                salesOrderLineId: line.id,
+                lineNo: line.lineNo,
+                productCode: line.product.code,
+                description: line.product.name,
+                uom: line.product.uom,
+                invoicedQty: invoicedQty.get(line.id)!.toString(),
+                unitPrice: line.unitPrice.toString(),
+                transportFeeUnitPrice: (line.transportFeeUnitPrice ?? 0).toString(),
+                discountUnit: line.discountAmount.toString(),
+            }))
+        }
+        return {
+            blockedReason: blocked,
+            pendingRequest,
+            canAdjust: !blocked && invoice.documentType === SalesInvoiceDocumentType.ORIGINAL,
+            canReplace: !blocked && !adjusted,
+            /** Đổi tiền / lượng chỉ làm được với hóa đơn theo đơn (không theo phiếu rút lô). */
+            canChangeAmounts: !blocked && !!orderId && !invoice.withdrawalRequestId,
+            adjustReason: invoice.documentType === SalesInvoiceDocumentType.REPLACEMENT
+                ? 'Hóa đơn thay thế: sai tiếp thì lập thay thế tiếp.'
+                : null,
+            replaceReason: adjusted ? 'Hóa đơn đã điều chỉnh: lần sau tiếp tục điều chỉnh.' : null,
+            lines: basis,
+        }
     }
 }

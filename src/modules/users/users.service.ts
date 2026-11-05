@@ -11,12 +11,25 @@ export class UsersService {
 
     async list(q: any) {
         const keyword = String(q.keyword ?? '').trim()
+        const username = String(q.username ?? '').trim()
+        const email = String(q.email ?? '').trim()
+        const name = String(q.name ?? '').trim()
+        const employee = String(q.employee ?? '').trim()
+        const role = String(q.role ?? '').trim()
         const isActive = q.isActive === undefined ? undefined : String(q.isActive) === '1'
         const hasEmployee = q.hasEmployee === undefined ? undefined : String(q.hasEmployee) === '1'
 
         const page = Math.max(1, Number(q.page ?? 1))
         const limit = Math.min(200, Math.max(1, Number(q.limit ?? 20)))
         const skip = (page - 1) * limit
+
+        const employeeFilters: Prisma.UserWhereInput[] = []
+        if (hasEmployee !== undefined) {
+            employeeFilters.push(hasEmployee ? { employee: { isNot: null } } : { employee: { is: null } })
+        }
+        if (employee) {
+            employeeFilters.push({ employee: { is: { fullName: { contains: employee, mode: 'insensitive' } } } })
+        }
 
         const where: Prisma.UserWhereInput = {
             ...(isActive === undefined ? {} : { isActive }),
@@ -29,7 +42,23 @@ export class UsersService {
                       ],
                   }
                 : {}),
-            ...(hasEmployee === undefined ? {} : hasEmployee ? { employee: { isNot: null } } : { employee: { is: null } }),
+            ...(username ? { username: { contains: username, mode: 'insensitive' } } : {}),
+            ...(email ? { email: { contains: email, mode: 'insensitive' } } : {}),
+            ...(name ? { name: { contains: name, mode: 'insensitive' } } : {}),
+            ...(employeeFilters.length ? { AND: employeeFilters } : {}),
+            ...(role ? {
+                roleBindings: {
+                    some: {
+                        scopeType: ScopeType.global,
+                        scopeId: null,
+                        endAt: null,
+                        role: { OR: [
+                            { name: { contains: role, mode: 'insensitive' } },
+                            { code: { contains: role, mode: 'insensitive' } },
+                        ] },
+                    },
+                },
+            } : {}),
         }
 
         const [total, rows] = await Promise.all([

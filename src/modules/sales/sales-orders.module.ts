@@ -1,4 +1,9 @@
 import { Module } from '@nestjs/common'
+import { SalesQuotaController } from './sales-quota.controller'
+import { SalesQuotaService } from './sales-quota.service'
+import { DocumentSigningModule } from '../document-signing/document-signing.module'
+import { SalesOrderSigningController } from './sales-order-signing.controller'
+import { SalesOrderSigningService } from './sales-order-signing.service'
 import { BackgroundJobsModule } from '../background-jobs/background-jobs.module'
 import { SalesInvoiceBatchesService } from './sales-invoice-batches.service'
 import { SalesInvoiceBatchesController } from './sales-invoice-batches.controller'
@@ -31,6 +36,10 @@ import { ReceivableInterestService } from './receivable-interest.service'
 import { SalesCreditController } from './sales-credit.controller'
 import { SalesCreditService } from './sales-credit.service'
 import { SalesOrderPrintService } from './sales-order-print.service'
+import { SalesConsignmentStatementService } from './sales-consignment-statement.service'
+import { ConsignmentLedgerService } from './consignment-ledger.service'
+import { SalesInvoiceRegisterService } from './sales-invoice-register.service'
+import { SalesInvoiceRegisterController } from './sales-invoice-register.controller'
 import { SalesDiscountController } from './sales-discount.controller'
 import { SalesDiscountService } from './sales-discount.service'
 import { MailService } from 'src/mail/mail.service'
@@ -62,8 +71,9 @@ import { SalesHoldReallocationController } from './sales-hold-reallocation.contr
 import { SalesHoldReallocationService } from './sales-hold-reallocation.service'
 
 @Module({
-    imports: [ContractsModule, BackgroundJobsModule],
+    imports: [ContractsModule, BackgroundJobsModule, DocumentSigningModule],
     controllers: [
+        SalesOrderSigningController,
         SalesInvoiceBatchesController,
         SalesOrdersController,
         SalesApprovalsController,
@@ -73,6 +83,7 @@ import { SalesHoldReallocationService } from './sales-hold-reallocation.service'
         SalesLotController,
         SalesWithdrawalsController,
         SalesCustomerStockController,
+        SalesInvoiceRegisterController,
         SalesInvoicesController,
         SalesProfitabilityController,
         SalesAliasController,
@@ -85,8 +96,10 @@ import { SalesHoldReallocationService } from './sales-hold-reallocation.service'
         SalesDashboardController,
         SalesManagementReportController,
         SalesHoldReallocationController,
+        SalesQuotaController,
     ],
     providers: [
+        SalesOrderSigningService,
         SalesInvoiceBatchesService,
         InventoryCoreService,
         AccountingInventoryService,
@@ -94,7 +107,11 @@ import { SalesHoldReallocationService } from './sales-hold-reallocation.service'
         SalesIssuePostingService,
         SalesOrdersService,
         SalesOrderPrintService,
+        SalesConsignmentStatementService,
+        ConsignmentLedgerService,
+        SalesInvoiceRegisterService,
         SalesOrderChecksService,
+        SalesQuotaService,
         SalesOrderStatusService,
         SalesOrderWorkflowService,
         SalesWorkflowEventsService,
@@ -125,6 +142,7 @@ import { SalesHoldReallocationService } from './sales-hold-reallocation.service'
         SalesHoldReallocationService,
     ],
     exports: [
+        ConsignmentLedgerService,
         SalesInvoiceBatchesService,
         SalesOrdersService,
         SalesOrderWorkflowService,

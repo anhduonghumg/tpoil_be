@@ -12,6 +12,7 @@ import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { SalesOrderChecksService } from './sales-order-checks.service'
 import { NotificationOutboxService } from 'src/modules/notifications/notification-outbox.service'
 import { PURCHASE_NOTIFICATION_EVENTS } from 'src/modules/notifications/notification-events'
+import { PERMISSIONS } from 'src/common/auth/permissions.constant'
 import {
     CreateSalesOrderDto,
     CreateSalesOrderFromPurchaseDto,
@@ -566,7 +567,7 @@ export class SalesOrdersService {
                         // No actor exclusion: this is purchasing's work queue, so whoever
                         // holds the purchasing role must get the task even if they typed
                         // the order in themselves.
-                        recipientPermissionPrefixes: ['purchases.'],
+                        recipientPermissionCodes: [PERMISSIONS.purchases.create],
                     },
                 },
                 tx,

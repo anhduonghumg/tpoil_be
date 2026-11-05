@@ -7,6 +7,9 @@ import { UpdateTermGoodsReceiptDto } from './dto/update-term-goods-receipt.dto'
 import pdf = require('pdf-parse')
 import Tesseract = require('tesseract.js')
 import { GoodsReceiptPostingService } from 'src/modules/inventory/goods-receipt-posting.service'
+import { NotificationOutboxService } from 'src/modules/notifications/notification-outbox.service'
+import { PURCHASE_NOTIFICATION_EVENTS } from 'src/modules/notifications/notification-events'
+import { PurchaseTermPricingService } from './purchase-term-pricing.service'
 
 type TermReceiptDocumentTemplate = 'TEMPLATE_1' | 'TEMPLATE_2'
 
@@ -16,7 +19,19 @@ export class PurchaseTermReceiptsService {
         private readonly prisma: PrismaService,
         private readonly uploadService: UploadService,
         private readonly receiptPosting: GoodsReceiptPostingService,
+        private readonly notificationOutbox: NotificationOutboxService,
+        private readonly pricing: PurchaseTermPricingService,
     ) {}
+
+    /** Ngày bill đổi thì bảng sếp đã lưu tự lấy lại Platts T±5 quanh ngày mốc mới (lỗi ở đây không chặn việc lưu phiếu). */
+    private async syncBossSheet(orderId?: string | null) {
+        if (!orderId) return
+        try {
+            await this.pricing.refreshBossSheetPlatts(orderId)
+        } catch (error) {
+            console.error('refreshBossSheetPlatts failed', orderId, error)
+        }
+    }
 
     private toDateOnly(value?: string | Date | null): Date | undefined {
         if (!value) return undefined
@@ -425,10 +440,10 @@ export class PurchaseTermReceiptsService {
             throw new BadRequestException('TERM_GOODS_RECEIPT_ALREADY_VOID')
         }
 
-        // Phiếu đã xác nhận đã ghi tồn kho theo lượng lên bồn (thực tế) và rút tạm tính (V15):
+        // Phiếu kho đã nhập tồn theo lượng lên bồn (thực tế) và rút tạm tính (V15):
         // chỉ cho sửa các thông tin ghi nhận khác, muốn đổi hai số này thì hủy phiếu và lập lại.
-        const isConfirmed = current.status === GoodsReceiptStatus.CONFIRMED
-        if (isConfirmed) {
+        // Giao nhận xong nhưng kho chưa nhập thì vẫn sửa được hết.
+        if (current.stockPostedAt) {
             const changed = (next: number | undefined, prev: unknown) =>
                 next !== undefined && next !== null && Number(next) !== Number(prev ?? 0)
             if (
@@ -445,7 +460,35 @@ export class PurchaseTermReceiptsService {
         const usedInPostedRun = await this.isUsedInPostedPricing(id)
 
         if (usedInPostedRun) {
-            throw new BadRequestException('RECEIPT_USED_IN_POSTED_PRICING_NOT_EDITABLE')
+            // Bảng giá đã chốt tính trên số lượng của phiếu: chỉ khóa số lượng, mặt hàng, kho. Ngày bill vẫn sửa được.
+            const qtyKeys = [
+                'qty',
+                'standardQtyV15',
+                'billQty',
+                'tankQty',
+                'temporaryWithdrawQty',
+                'billToTankLossQty',
+                'billQtyV15',
+                'tankQtyV15',
+                'billToTankLossQtyV15',
+                'factoryBarrelQty',
+            ] as const
+            const prev = current as unknown as Record<string, unknown>
+            const qtyChanged = qtyKeys.some((key) => {
+                const next = dto[key]
+                if (next === undefined || next === null) return false
+                return Math.abs(Number(next) - Number(prev[key] ?? 0)) > 1e-6
+            })
+            if (
+                qtyChanged ||
+                (dto.productId && dto.productId !== current.productId) ||
+                (dto.supplierLocationId && dto.supplierLocationId !== current.supplierLocationId)
+            ) {
+                throw new BadRequestException({
+                    code: 'RECEIPT_USED_IN_POSTED_PRICING_NOT_EDITABLE',
+                    message: 'Phiếu đã dùng trong bảng giá đã chốt: không sửa được số lượng, mặt hàng, kho (ngày bill vẫn sửa được).',
+                })
+            }
         }
 
         const line = current.purchaseOrderLine
@@ -554,6 +597,10 @@ export class PurchaseTermReceiptsService {
             })
         })
 
+        if (current.status === GoodsReceiptStatus.CONFIRMED && dto.billDate !== undefined) {
+            await this.syncBossSheet(current.purchaseOrderId)
+        }
+
         return this.findById(id)
     }
 
@@ -600,15 +647,49 @@ export class PurchaseTermReceiptsService {
                     },
                 })
             }
+            // Giao nhận xong chưa vào tồn: mua hàng bấm "Yêu cầu nhập kho", kho xác nhận nhập
+            // ở hàng chờ Nhập kho (GoodsReceiptsService.confirm) thì hàng mới vào tồn.
+        })
 
-            await this.increasePendingInventory(tx, {
-                supplierLocationId: current.supplierLocationId,
-                productId: current.productId,
-                qty: current.qty,
-                sourceId: current.id,
-                occurredAt: current.receiptDate,
-                note: `TERM receipt confirmed: ${current.receiptNo}`,
-            })
+        await this.syncBossSheet(current.purchaseOrderId)
+        return this.findById(id)
+    }
+
+    /** Phiếu giao nhận xong: gửi sang hàng chờ Nhập kho và báo kho/vận hành. Bấm lại = nhắc lại. */
+    async requestStockIn(id: string) {
+        const current = await this.findById(id)
+
+        if (current.status !== GoodsReceiptStatus.CONFIRMED) {
+            throw new BadRequestException({ code: 'TERM_GOODS_RECEIPT_NOT_DELIVERED', message: 'Phiếu chưa xác nhận giao nhận.' })
+        }
+        if (current.stockPostedAt) {
+            throw new BadRequestException({ code: 'TERM_GOODS_RECEIPT_ALREADY_STOCKED', message: 'Kho đã nhập phiếu này.' })
+        }
+
+        const requestedAt = new Date()
+        await this.prisma.$transaction(async (tx) => {
+            await tx.goodsReceipt.update({ where: { id }, data: { stockInRequestedAt: requestedAt } })
+            const event = PURCHASE_NOTIFICATION_EVENTS.RECEIPT_REQUESTED
+            await this.notificationOutbox.emit(
+                {
+                    eventType: event,
+                    aggregateType: 'PURCHASE_RECEIPT',
+                    aggregateId: id,
+                    dedupeKey: `${event}:${id}:${requestedAt.getTime()}`,
+                    payload: {
+                        entityType: 'PURCHASE_RECEIPT',
+                        entityId: id,
+                        workItemSourceType: 'PURCHASE_RECEIPT',
+                        workItemSourceId: id,
+                        orderNo: current.purchaseOrder?.orderNo ?? '',
+                        receiptNo: current.receiptNo,
+                        warehouseCode: current.warehouse?.code || current.warehouse?.name || '',
+                        actionRequired: true,
+                        recipientPermissionCodes: ['operations.warehouse.manage'],
+                    },
+                },
+                tx,
+            )
         })
 
         return this.findById(id)
@@ -635,7 +716,8 @@ export class PurchaseTermReceiptsService {
                 },
             })
 
-            if (current.status === GoodsReceiptStatus.CONFIRMED && current.purchaseOrderLineId) {
+            // Chỉ phiếu kho đã nhập mới có tồn để đảo.
+            if (current.stockPostedAt && current.purchaseOrderLineId) {
                 await this.decreasePendingInventory(tx, {
                     supplierLocationId: current.supplierLocationId,
                     productId: current.productId,
@@ -647,6 +729,7 @@ export class PurchaseTermReceiptsService {
             }
         })
 
+        if (current.status === GoodsReceiptStatus.CONFIRMED) await this.syncBossSheet(current.purchaseOrderId)
         return this.findById(id)
     }
 
@@ -661,50 +744,6 @@ export class PurchaseTermReceiptsService {
             select: {
                 runId: true,
             },
-        })
-    }
-
-    private async increasePendingInventory(
-        tx: Prisma.TransactionClient,
-        args: {
-            supplierLocationId: string
-            productId: string
-            qty: Prisma.Decimal
-            sourceId: string
-            occurredAt: Date
-            note?: string
-        },
-    ) {
-        const receipt = await tx.goodsReceipt.findUniqueOrThrow({
-            where: { id: args.sourceId },
-            select: {
-                lines: {
-                    orderBy: { lineNo: 'asc' },
-                    take: 1,
-                    select: {
-                        purchaseOrderLineId: true,
-                        productId: true,
-                        actualQty: true,
-                        v15Qty: true,
-                        temperatureC: true,
-                        density: true,
-                    },
-                },
-            },
-        })
-        const line = receipt.lines[0]
-        if (!line) throw new BadRequestException('TERM_GOODS_RECEIPT_LINE_NOT_FOUND')
-        await this.receiptPosting.postSingleLineReceipt({
-            tx,
-            goodsReceiptId: args.sourceId,
-            warehouseId: args.supplierLocationId,
-            productId: line.productId,
-            purchaseOrderLineId: line.purchaseOrderLineId,
-            actualQty: line.actualQty,
-            v15Qty: line.v15Qty,
-            temperatureC: line.temperatureC,
-            density: line.density,
-            effectiveAt: args.occurredAt,
         })
     }
 

@@ -3,6 +3,7 @@ import {
     Prisma,
     GoodsReceiptStatus,
     MasterStatus,
+    PurchaseBizType,
     PurchaseOrderStatus,
     PurchaseOrderType,
     SalesOrderKind,
@@ -13,6 +14,7 @@ import {
     CreateGoodsReceiptAutoConfirmDto,
     GoodsReceiptStockCardQueryDto,
     ListGoodsReceiptsQueryDto,
+    type GoodsReceiptIssueMode,
 } from './dto/create-goods-receipt.dto'
 import { GoodsReceiptPostingService } from 'src/modules/inventory/goods-receipt-posting.service'
 import { SalesWarehouseScopeService, type ScopedActor } from 'src/modules/sales/sales-warehouse-scope.service'
@@ -118,7 +120,7 @@ export class GoodsReceiptsService {
     private readonly receiptInclude = Prisma.validator<Prisma.GoodsReceiptInclude>()({
         warehouse: { select: { id: true, code: true, name: true } },
         supplier: { select: { id: true, code: true, name: true } },
-        purchaseOrder: { select: { id: true, orderNo: true, orderType: true } },
+        purchaseOrder: { select: { id: true, orderNo: true, orderType: true, bizType: true } },
         posting: { select: { id: true, postingNo: true, status: true, postedAt: true } },
         commercialLotWithdrawalLine: {
             select: {
@@ -139,6 +141,8 @@ export class GoodsReceiptsService {
         const line = receipt.lines?.[0] ?? null
         return {
             ...receipt,
+            // Phía kho: phiếu giao nhận TERM đã xong (CONFIRMED) mà kho chưa nhập vẫn là "chờ xác nhận nhập kho".
+            status: receipt.status === GoodsReceiptStatus.CONFIRMED && !receipt.stockPostedAt ? GoodsReceiptStatus.DRAFT : receipt.status,
             supplierLocationId: receipt.warehouseId,
             supplierLocation: receipt.warehouse,
             purchaseOrderLineId: line?.purchaseOrderLineId ?? null,
@@ -188,6 +192,27 @@ export class GoodsReceiptsService {
         }
     }
 
+    /**
+     * Phiếu đang chờ kho nhập: phiếu mua thường còn nháp, hoặc phiếu giao nhận TERM đã giao nhận xong
+     * (CONFIRMED) và mua hàng đã bấm "Yêu cầu nhập kho" mà kho chưa nhập. Phiếu TERM còn nháp là
+     * việc của mua hàng, không vào hàng chờ của kho.
+     */
+    private pendingStockInWhere(): Prisma.GoodsReceiptWhereInput {
+        return {
+            OR: [
+                { status: GoodsReceiptStatus.DRAFT, NOT: { purchaseOrder: { is: { bizType: PurchaseBizType.TERM } } } },
+                { status: GoodsReceiptStatus.CONFIRMED, stockInRequestedAt: { not: null }, stockPostedAt: null },
+            ],
+        }
+    }
+
+    private statusWhere(status?: string): Prisma.GoodsReceiptWhereInput {
+        if (status === GoodsReceiptStatus.DRAFT) return this.pendingStockInWhere()
+        // "Đã nhập" = đã vào tồn; phiếu TERM giao nhận xong mà kho chưa nhập không tính.
+        if (status === GoodsReceiptStatus.CONFIRMED) return { status: GoodsReceiptStatus.CONFIRMED, stockPostedAt: { not: null } }
+        return status ? { status: status as GoodsReceiptStatus } : {}
+    }
+
     async list(q: ListGoodsReceiptsQueryDto) {
         const page = Math.max(1, q.page ?? 1)
         const limit = Math.min(200, Math.max(1, q.limit ?? 20))
@@ -197,7 +222,11 @@ export class GoodsReceiptsService {
             purchaseOrderId: q.purchaseOrderId ?? undefined,
             supplierCustomerId: q.supplierCustomerId ?? undefined,
             warehouseId: q.warehouseId ?? undefined,
-            status: q.status ? (q.status as GoodsReceiptStatus) : undefined,
+            // Phiếu giao nhận TERM mua hàng chưa gửi kho (chưa yêu cầu, chưa nhập) không phải việc của kho.
+            AND: [
+                this.statusWhere(q.status),
+                { NOT: { purchaseOrder: { is: { bizType: PurchaseBizType.TERM } }, stockInRequestedAt: null, stockPostedAt: null } },
+            ],
             receiptDate: {
                 gte: q.dateFrom ? new Date(q.dateFrom) : undefined,
                 lte: q.dateTo ? new Date(`${q.dateTo}T23:59:59.999Z`) : undefined,
@@ -445,12 +474,12 @@ export class GoodsReceiptsService {
     }
 
     /** Warehouse accepts the goods: this is the step that actually moves stock. */
-    async confirm(id: string, actorId?: string | null, actor?: ScopedActor) {
+    async confirm(id: string, actorId?: string | null, actor?: ScopedActor, issueMode?: GoodsReceiptIssueMode) {
         /** Đơn bán đang chờ bù được bù ngay bằng hàng vừa nhập (nếu hàng đã tự do). */
         let holdBackfills: Array<{ salesOrderId: string; orderNo: string; qty: string }> = []
         const result = await this.prisma.$transaction(async (tx) => {
             const receipt = await tx.goodsReceipt.findFirst({
-                where: { id, status: GoodsReceiptStatus.DRAFT },
+                where: { id, ...this.pendingStockInWhere() },
                 include: {
                     lines: { orderBy: { lineNo: 'asc' } },
                     warehouse: { select: { code: true, name: true } },
@@ -458,6 +487,7 @@ export class GoodsReceiptsService {
                         select: {
                             id: true,
                             orderNo: true,
+                            bizType: true,
                             status: true,
                             createdById: true,
                             supplierCustomerId: true,
@@ -478,6 +508,16 @@ export class GoodsReceiptsService {
                     receipt.purchaseOrder.salesOrder?.kind === SalesOrderKind.DAY_TRADE &&
                     receipt.purchaseOrder.salesOrder.approvedAt,
             )
+            // TERM: hàng đã thuộc về mình từ lúc giao nhận nên không chờ hóa đơn NCC; quản lý kho
+            // chọn cho xuất ngay hay để "được bán, chưa được xuất" tới khi hàng về thật.
+            const isTerm = receipt.purchaseOrder?.bizType === PurchaseBizType.TERM
+            if (isTerm && !issueMode) {
+                throw new BadRequestException({
+                    code: 'GOODS_RECEIPT_ISSUE_MODE_REQUIRED',
+                    message: 'Chọn trạng thái nhập tồn: "Được bán + được xuất" hoặc "Được bán, chưa được xuất".',
+                })
+            }
+            const holdForIssueRelease = isTerm && issueMode === 'SELL_ONLY'
 
             await this.receiptPosting.postSingleLineReceipt({
                 tx,
@@ -497,12 +537,18 @@ export class GoodsReceiptsService {
                 // Đơn đối ứng được phép giao hàng trước khi NCC xuất hóa đơn. Hàng vừa
                 // nhập sẽ được giữ cho chính đơn bán liên kết ở bước reserveAndDispatch,
                 // không bị treo thêm ở trạng thái chờ hóa đơn NCC.
-                awaitingSupplierInvoice: !isApprovedDayTradeReceipt,
+                awaitingSupplierInvoice: !isApprovedDayTradeReceipt && !isTerm,
+                holdForIssueRelease,
             })
 
+            // Phiếu TERM đã CONFIRMED từ lúc giao nhận xong: chỉ đánh dấu đã vào tồn.
             await tx.goodsReceipt.update({
                 where: { id: receipt.id },
-                data: { status: GoodsReceiptStatus.CONFIRMED },
+                data: {
+                    status: GoodsReceiptStatus.CONFIRMED,
+                    stockPostedAt: new Date(),
+                    issueHeld: holdForIssueRelease,
+                },
             })
 
             if (receipt.purchaseOrder?.status === PurchaseOrderStatus.APPROVED) {
@@ -537,7 +583,7 @@ export class GoodsReceiptsService {
                     aggregateId: receipt.id,
                     dedupeKey: `${PURCHASE_NOTIFICATION_EVENTS.RECEIPT_CONFIRMED}:${receipt.id}`,
                     payload: {
-                        entityType: 'COMMERCIAL_PURCHASE_RETAIL',
+                        entityType: receipt.purchaseOrder?.bizType === PurchaseBizType.TERM ? 'TERM_PURCHASE' : 'COMMERCIAL_PURCHASE_RETAIL',
                         entityId: receipt.purchaseOrder?.id ?? receipt.id,
                         workItemSourceType: 'PURCHASE_RECEIPT',
                         workItemSourceId: receipt.id,
@@ -563,21 +609,79 @@ export class GoodsReceiptsService {
         return { receipt: this.mapReceipt(result), holdBackfills }
     }
 
+    /**
+     * Mở xuất (cả phiếu): quản lý kho xác nhận hàng TERM đã về thật, hàng "được bán, chưa được
+     * xuất" thành khả dụng; các đơn đã giữ trên lô này xuất kho được ngay.
+     */
+    async releaseIssue(id: string, actorId?: string | null, actor?: ScopedActor) {
+        const result = await this.prisma.$transaction(async (tx) => {
+            const receipt = await tx.goodsReceipt.findUnique({
+                where: { id },
+                select: {
+                    id: true,
+                    receiptNo: true,
+                    warehouseId: true,
+                    status: true,
+                    stockPostedAt: true,
+                    issueHeld: true,
+                    purchaseOrder: { select: { bizType: true } },
+                },
+            })
+            if (!receipt) throw new NotFoundException('GOODS_RECEIPT_NOT_FOUND')
+            if (actor) this.scope.assertCanAct(actor, receipt.warehouseId)
+            if (receipt.purchaseOrder?.bizType !== PurchaseBizType.TERM) {
+                throw new BadRequestException({
+                    code: 'GOODS_RECEIPT_RELEASE_TERM_ONLY',
+                    message: 'Chỉ phiếu TERM mới mở xuất tay. Hàng mua thường tự mở xuất khi kế toán ghi sổ hóa đơn NCC.',
+                })
+            }
+            if (receipt.status !== GoodsReceiptStatus.CONFIRMED || !receipt.stockPostedAt) {
+                throw new BadRequestException({
+                    code: 'GOODS_RECEIPT_NOT_STOCKED',
+                    message: `Phiếu ${receipt.receiptNo} chưa nhập kho nên chưa có gì để mở xuất.`,
+                })
+            }
+            const { releasedQty } = await this.receiptPosting.releaseIssueHold(tx, {
+                goodsReceiptId: receipt.id,
+                includeSupplierInvoiceHold: true,
+                occurredAt: new Date(),
+                actorId,
+            })
+            if (!receipt.issueHeld && !releasedQty.greaterThan(0)) {
+                throw new BadRequestException({
+                    code: 'GOODS_RECEIPT_ALREADY_RELEASED',
+                    message: `Phiếu ${receipt.receiptNo} đã được xuất kho, không cần mở xuất.`,
+                })
+            }
+            await tx.goodsReceipt.update({
+                where: { id: receipt.id },
+                data: { issueHeld: false, issueReleasedAt: new Date(), issueReleasedById: actorId ?? null },
+            })
+            return tx.goodsReceipt.findUniqueOrThrow({
+                where: { id: receipt.id },
+                include: this.receiptInclude,
+            })
+        })
+        return { receipt: this.mapReceipt(result) }
+    }
+
     /** Warehouse rejects, or purchasing withdraws, a request that has not been posted. */
     async voidRequest(id: string, actorId?: string | null, actor?: ScopedActor) {
         const result = await this.prisma.$transaction(async (tx) => {
             const receipt = await tx.goodsReceipt.findFirst({
-                where: { id, status: GoodsReceiptStatus.DRAFT },
+                where: { id, ...this.pendingStockInWhere() },
                 include: {
-                    purchaseOrder: { select: { id: true, orderNo: true, createdById: true } },
+                    purchaseOrder: { select: { id: true, orderNo: true, createdById: true, bizType: true } },
                 },
             })
             if (!receipt) throw new BadRequestException('GOODS_RECEIPT_NOT_DRAFT')
             if (actor) this.scope.assertCanAct(actor, receipt.warehouseId)
+            const isTerm = receipt.purchaseOrder?.bizType === PurchaseBizType.TERM
 
+            // Phiếu giao nhận TERM là chứng từ của mua hàng: kho từ chối chỉ trả yêu cầu về, không hủy phiếu.
             await tx.goodsReceipt.update({
                 where: { id: receipt.id },
-                data: { status: GoodsReceiptStatus.VOID },
+                data: isTerm ? { stockInRequestedAt: null } : { status: GoodsReceiptStatus.VOID },
             })
 
             await this.notificationOutbox.emit(
@@ -585,9 +689,9 @@ export class GoodsReceiptsService {
                     eventType: PURCHASE_NOTIFICATION_EVENTS.RECEIPT_REJECTED,
                     aggregateType: 'PURCHASE_RECEIPT',
                     aggregateId: receipt.id,
-                    dedupeKey: `${PURCHASE_NOTIFICATION_EVENTS.RECEIPT_REJECTED}:${receipt.id}`,
+                    dedupeKey: `${PURCHASE_NOTIFICATION_EVENTS.RECEIPT_REJECTED}:${receipt.id}:${Date.now()}`,
                     payload: {
-                        entityType: 'COMMERCIAL_PURCHASE_RETAIL',
+                        entityType: isTerm ? 'TERM_PURCHASE' : 'COMMERCIAL_PURCHASE_RETAIL',
                         entityId: receipt.purchaseOrder?.id ?? receipt.id,
                         workItemSourceType: 'PURCHASE_RECEIPT',
                         workItemSourceId: receipt.id,

@@ -3,7 +3,7 @@ import { Prisma } from '@prisma/client'
 import { createHash, randomUUID } from 'crypto'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { SalesWarehouseScopeService, type ScopedActor } from '../sales/sales-warehouse-scope.service'
-import { DailyDecisionDto, DailyImportDto, DailySessionQueryDto } from './daily-reconciliation.dto'
+import { DailyDecisionDto, DailyImportDto, DailySessionQueryDto, DailySessionSearchDto } from './daily-reconciliation.dto'
 import { dayKey, inspectReport, internalFingerprint, internalRowFingerprint, parseReport, reconcile, validatePeriod } from './daily-reconciliation.logic'
 import type { Decision, ExternalRow, InternalRow, ResultRow } from './daily-reconciliation.logic'
 
@@ -67,6 +67,43 @@ export class DailyReconciliationService {
             select: { id: true, dateFrom: true, dateTo: true, mode: true, status: true, version: true, createdAt: true, updatedAt: true,
                 totalRows: true, matchedRows: true, pendingRows: true, ...meta },
             orderBy: { createdAt: 'desc' }, take: 100 })
+    }
+    async search(actor: ScopedActor, query: DailySessionSearchDto) {
+        if (query.from && query.to && query.from > query.to) throw new BadRequestException('Khoảng ngày không hợp lệ.')
+        const allowed = this.scope.allowedWarehouseIds(actor)
+        const keyword = query.keyword?.trim()
+        const warehouse = query.warehouse?.trim()
+        const supplier = query.supplier?.trim()
+        const base: Prisma.DailyStockReconciliationWhereInput = {
+            AND: [
+                ...(allowed ? [{ warehouseId: { in: allowed } }] : []),
+                ...(query.mode ? [{ mode: query.mode }] : []),
+                ...(query.from ? [{ dateTo: { gte: query.from } }] : []),
+                ...(query.to ? [{ dateFrom: { lte: query.to } }] : []),
+                ...(warehouse ? [{ warehouse: { OR: [{ code: { contains: warehouse, mode: 'insensitive' as const } }, { name: { contains: warehouse, mode: 'insensitive' as const } }] } }] : []),
+                ...(supplier ? [{ supplier: { OR: [{ code: { contains: supplier, mode: 'insensitive' as const } }, { name: { contains: supplier, mode: 'insensitive' as const } }] } }] : []),
+                ...(keyword ? [{ OR: [
+                    { warehouse: { code: { contains: keyword, mode: 'insensitive' as const } } },
+                    { warehouse: { name: { contains: keyword, mode: 'insensitive' as const } } },
+                    { supplier: { code: { contains: keyword, mode: 'insensitive' as const } } },
+                    { supplier: { name: { contains: keyword, mode: 'insensitive' as const } } },
+                ] }] : []),
+            ],
+        }
+        const groups: Record<'TODO' | 'READY' | 'CLOSED' | 'ALL', Prisma.DailyStockReconciliationWhereInput> = {
+            TODO: { status: 'DRAFT', pendingRows: { gt: 0 } },
+            READY: { status: 'DRAFT', pendingRows: 0 },
+            CLOSED: { status: 'CLOSED' },
+            ALL: {},
+        }
+        const tab = query.tab ?? 'ALL'
+        const where = { AND: [base, groups[tab]] }
+        const [items, todo, ready, closed, all] = await this.prisma.$transaction([
+            this.prisma.dailyStockReconciliation.findMany({ where, select: { id: true, dateFrom: true, dateTo: true, mode: true, status: true, version: true, createdAt: true, updatedAt: true, totalRows: true, matchedRows: true, pendingRows: true, ...meta }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], skip: (query.page - 1) * query.pageSize, take: query.pageSize }),
+            ...(['TODO', 'READY', 'CLOSED', 'ALL'] as const).map((key) => this.prisma.dailyStockReconciliation.count({ where: { AND: [base, groups[key]] } })),
+        ])
+        const counts = { TODO: todo, READY: ready, CLOSED: closed, ALL: all }
+        return { items, total: counts[tab], counts, page: query.page, pageSize: query.pageSize }
     }
     async detail(id: string, actor: ScopedActor) {
         const session = await this.prisma.dailyStockReconciliation.findUnique({ where: { id }, include: { ...meta,

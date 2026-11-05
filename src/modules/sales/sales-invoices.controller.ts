@@ -16,6 +16,7 @@ import {
     ActivateInvoiceEnvironmentDto,
     UpdateInvoiceProviderConfigDto,
     ReviewInvoiceChangeDto,
+    UpdateAdjustReplaceReasonDto,
 } from './dto/sales-invoice.dto'
 
 function actorFrom(req: Request): ScopedActor {
@@ -121,6 +122,13 @@ export class SalesInvoicesController {
     @RequirePermissions(PERMISSIONS.sales.invoiceIssue)
     createAdjustmentDrafts(@Body() dto: CreateAdjustmentInvoiceDto, @Req() req: Request) {
         return this.service.createAdjustmentDrafts(dto.salesOrderAdjustmentId, actorFrom(req))
+    }
+
+    /** Đổi mã lý do CQT của hóa đơn điều chỉnh / thay thế còn nháp hoặc phát hành lỗi. */
+    @Post(':id/reason-code')
+    @RequirePermissions(PERMISSIONS.sales.invoiceIssue)
+    updateReasonCode(@Param('id') id: string, @Body() dto: UpdateAdjustReplaceReasonDto, @Req() req: Request) {
+        return this.service.updateAdjustReplaceReason(id, dto.reasonCode, actorFrom(req))
     }
 
     @Post(':id/issue')

@@ -6,6 +6,7 @@ import { RequirePermissions } from 'src/common/auth/permissions.decorator'
 import { PERMISSIONS } from 'src/common/auth/permissions.constant'
 import { SalesOrderAdjustmentsService } from './sales-order-adjustments.service'
 import {
+    CreateInvoiceCorrectionDto,
     CreateSalesOrderAdjustmentDto,
     DecideSalesOrderAdjustmentDto,
 } from './dto/sales-order-adjustment.dto'
@@ -41,6 +42,13 @@ export class SalesOrderAdjustmentsController {
     @RequirePermissions(PERMISSIONS.sales.update)
     create(@Body() dto: CreateSalesOrderAdjustmentDto, @Req() req: Request) {
         return this.service.create(dto, actorFrom(req))
+    }
+
+    /** "Xử lý hóa đơn" trên màn hóa đơn: lập HĐ điều chỉnh / thay thế (đổi tiền thì chờ duyệt). */
+    @Post('from-invoice')
+    @RequirePermissions(PERMISSIONS.sales.invoiceIssue)
+    createFromInvoice(@Body() dto: CreateInvoiceCorrectionDto, @Req() req: Request) {
+        return this.service.createFromInvoice(dto, actorFrom(req))
     }
 
     @Post(':id/approve')
