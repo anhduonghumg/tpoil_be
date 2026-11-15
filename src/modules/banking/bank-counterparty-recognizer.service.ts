@@ -7,8 +7,10 @@ import {
     TermPaymentBatchFileType,
     TermPaymentBatchItemStatus,
     TermPaymentRequestStatus,
+    PurchaseBizType,
 } from '@prisma/client'
 import { PrismaService } from '../../infra/prisma/prisma.service'
+import { extractOrderMentions, orderMatchesMention, orderPrefixes } from './order-code'
 
 /*
  * Nhận diện đối tượng của một dòng sao kê: khách nào trả, hay là chuyển nội bộ / phí ngân hàng.
@@ -243,7 +245,7 @@ export class BankCounterpartyRecognizer {
 
     /** Mã đơn trong nội dung: "…THEO DH TM260900033TOANCAU331" → đầu mã "TM260900033". */
     private extractOrderPrefixes(text: string) {
-        return [...new Set([...text.matchAll(/\b(T[EM])\s?(\d{6,12})/g)].map((match) => `${match[1]}${match[2]}`))]
+        return orderPrefixes(extractOrderMentions(text))
     }
 
     /** Hồ sơ chi của các đơn nhắc tới trong nội dung tiền ra, gom theo đầu mã đơn. */
@@ -263,7 +265,7 @@ export class BankCounterpartyRecognizer {
                 supplier: { select: { name: true } },
                 termPaymentRequests: {
                     where: {
-                        supplierInvoiceId: { not: null },
+                        purchaseOrder: { bizType: PurchaseBizType.COMMERCIAL },
                         status: {
                             in: [
                                 TermPaymentRequestStatus.APPROVED,
@@ -329,8 +331,12 @@ export class BankCounterpartyRecognizer {
         const matches: PaymentMatch[] = []
         let supplier: { partyId: string; name: string } | null = null
         let orderNo: string | null = null
-        for (const prefix of this.extractOrderPrefixes(text)) {
-            for (const order of ctx.orderMatches.get(prefix) ?? []) {
+        const seenOrders = new Set<string>()
+        for (const mention of extractOrderMentions(text)) {
+            for (const order of ctx.orderMatches.get(mention.prefix) ?? []) {
+                // Đuôi mã NCC trong nội dung phải khớp đơn: "TE…0003-ANHPHATPETRO" ≠ "TE…0003-HAILINH".
+                if (seenOrders.has(order.orderNo) || !orderMatchesMention(order.orderNo, mention)) continue
+                seenOrders.add(order.orderNo)
                 supplier ??= { partyId: order.supplierPartyId, name: order.supplierName }
                 orderNo ??= order.orderNo
                 for (const request of order.commercial) {

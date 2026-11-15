@@ -166,6 +166,10 @@ export class SalesApprovalsService {
                                     discountAmount: true,
                                     transportFeeUnitPrice: true,
                                     taxRate: true,
+                                    // Người duyệt nhập cước theo xe: cần biết dòng nào đi xe nào.
+                                    vehiclePlate: true,
+                                    driverName: true,
+                                    customerOrderRef: true,
                                     product: { select: { code: true, name: true, uom: true } },
                                     issueWarehouse: {
                                         select: {
@@ -614,6 +618,16 @@ export class SalesApprovalsService {
     /** Chọn một mã NCC cụ thể hoặc trả về AUTO FIFO khi đơn còn ở hàng đợi duyệt. */
     /** Sửa CPVC trong lúc chờ duyệt; cờ đầu đơn được đồng bộ theo các dòng có cước. */
     async adjustLineTransportFee(lineId: string, transportFeeUnitPrice: number, actor: SalesActor) {
+        // Đơn có cước là một đơn riêng: thêm cước cho một xe của đơn nhiều xe thì xe đó tách ra.
+        const split = await this.workflow.splitPendingVehicleForTransport(lineId, transportFeeUnitPrice, actor)
+        if (split) {
+            return {
+                salesOrderLineId: lineId,
+                salesOrderId: split.newOrderId,
+                transportFeeUnitPrice: String(transportFeeUnitPrice),
+                split,
+            }
+        }
         return this.prisma.$transaction(async (tx) => {
             const line = await tx.salesOrderLine.findUnique({
                 where: { id: lineId },

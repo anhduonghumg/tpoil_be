@@ -3,6 +3,7 @@ import { Prisma, PurchaseBizType, PurchaseOrderStatus, PricingStageType, TermOrd
 import { createHash } from 'crypto'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { GenerateTermOrderDocumentDto, PrintTermOrderDocumentsDto } from './dto/print-term-order-documents.dto'
+import { TERM_ORDER_TEMPLATES, termOrderTemplateOf } from './pricing/order-templates'
 
 @Injectable()
 export class PurchaseTermOrderDocumentsService {
@@ -15,7 +16,13 @@ export class PurchaseTermOrderDocumentsService {
 
     constructor(private readonly prisma: PrismaService) {}
 
+    /** Lập đơn và trả bản để in (Hải Linh: gộp các sản phẩm cùng đề nghị mua hàng). */
     async generate(purchaseOrderId: string, options: GenerateTermOrderDocumentDto = {}) {
+        const created = await this.createDocument(purchaseOrderId, options)
+        return (await this.printable(created)).doc
+    }
+
+    private async createDocument(purchaseOrderId: string, options: GenerateTermOrderDocumentDto = {}) {
         const order = await this.getOrder(purchaseOrderId)
 
         return this.prisma.$transaction(async (tx) => {
@@ -79,7 +86,45 @@ export class PurchaseTermOrderDocumentsService {
             throw new NotFoundException('TERM_ORDER_DOCUMENT_NOT_FOUND')
         }
 
-        return this.toPrintDocument(document)
+        return (await this.printable(document)).doc
+    }
+
+    /**
+     * Hải Linh: một đề nghị mua hàng nhiều sản phẩm, mỗi sản phẩm một hồ sơ (thanh toán, giá, quyết toán riêng).
+     * In thì gộp dòng của mọi hồ sơ cùng nhóm vào một tờ, số đề nghị theo hồ sơ đầu nhóm.
+     */
+    private async printable(document: any): Promise<{ doc: any; groupId: string | null }> {
+        const base = this.toPrintDocument(document)
+        if (base.templateCode !== 'HAI_LINH') return { doc: base, groupId: null }
+        const profile = await this.prisma.termPurchaseProfile.findUnique({ where: { purchaseOrderId: document.purchaseOrderId }, select: { orderGroupId: true } })
+        const groupId = profile?.orderGroupId ?? null
+        if (!groupId) return { doc: base, groupId: null }
+        const docs = await this.prisma.purchaseTermOrderDocument.findMany({
+            where: {
+                status: TermOrderDocumentStatus.ACTIVE,
+                purchaseOrder: { termProfile: { orderGroupId: groupId }, status: { not: PurchaseOrderStatus.CANCELLED } },
+            },
+            include: { lines: { orderBy: { createdAt: 'asc' } }, purchaseOrder: { select: { orderNo: true } } },
+        })
+        if (docs.length <= 1) return { doc: base, groupId }
+        docs.sort((a, b) => (a.purchaseOrderId === groupId ? -1 : b.purchaseOrderId === groupId ? 1 : String(a.purchaseOrder.orderNo).localeCompare(String(b.purchaseOrder.orderNo))))
+        const leader = docs[0]
+        const lines = docs.flatMap((d) => this.toPrintDocument(d).lines)
+        const totalQty = lines.reduce((t: number, l: any) => t + l.qtyLiter, 0)
+        const totalAmount = lines.reduce((t: number, l: any) => t + l.amountVnd, 0)
+        return {
+            groupId,
+            doc: {
+                ...base,
+                documentNo: leader.documentNo,
+                documentDate: leader.documentDate,
+                lines,
+                totalQtyLiter: totalQty,
+                amountVnd: totalAmount,
+                totalAmountVnd: totalAmount,
+                groupOrderNos: docs.map((d) => d.purchaseOrder.orderNo),
+            },
+        }
     }
 
     async printBatch(dto: PrintTermOrderDocumentsDto) {
@@ -117,7 +162,7 @@ export class PurchaseTermOrderDocumentsService {
                 if (byOrderId.has(id)) continue
 
                 try {
-                    const created = await this.generate(id, dto.documentOptions ?? {})
+                    const created = await this.createDocument(id, dto.documentOptions ?? {})
                     byOrderId.set(id, created)
                 } catch (error: any) {
                     skipped.push({
@@ -137,10 +182,21 @@ export class PurchaseTermOrderDocumentsService {
             }
         }
 
-        return {
-            items: ids.map((id) => byOrderId.get(id)).filter(Boolean).map((document) => this.toPrintDocument(document)),
-            skipped,
+        // Hồ sơ cùng một đề nghị mua hàng Hải Linh chỉ in một tờ.
+        const items: any[] = []
+        const printedGroups = new Set<string>()
+        for (const id of ids) {
+            const document = byOrderId.get(id)
+            if (!document) continue
+            const { doc, groupId } = await this.printable(document)
+            if (groupId) {
+                if (printedGroups.has(groupId)) continue
+                printedGroups.add(groupId)
+            }
+            items.push(doc)
         }
+
+        return { items, skipped }
     }
 
     private async getOrder(id: string) {
@@ -152,6 +208,7 @@ export class PurchaseTermOrderDocumentsService {
             include: {
                 supplier: true,
                 contract: true,
+                termProfile: true,
                 lines: {
                     include: {
                         product: true,
@@ -192,6 +249,10 @@ export class PurchaseTermOrderDocumentsService {
     }
 
     private buildSnapshot(order: any, options: GenerateTermOrderDocumentDto = {}) {
+        if (order.termProfile?.pricingMethod === 'HAI_LINH') {
+            return this.buildHaiLinh(order, options)
+        }
+
         const estimate = this.findEstimateStage(order)
 
         if (estimate) {
@@ -282,6 +343,83 @@ export class PurchaseTermOrderDocumentsService {
         })
     }
 
+    /**
+     * Hải Linh: không có bảng giá tạm tính, đơn đặt hàng theo giá bán lẻ − chiết khấu tạm tính
+     * (đã gồm thuế GTGT, thuế BVMT, quỹ bình ổn). Giá chính thức tính sau theo từng hóa đơn NCC.
+     */
+    private buildHaiLinh(order: any, options: GenerateTermOrderDocumentDto = {}) {
+        if (!order.lines?.length) {
+            throw new BadRequestException('TERM_ORDER_LINES_REQUIRED')
+        }
+        const retail = this.toNumber(order.termProfile?.retailPriceVndPerLiter)
+        const discount = this.toNumber(order.termProfile?.provisionalDiscountVndPerLiter)
+        if (!(retail > 0)) {
+            throw new BadRequestException({
+                code: 'TERM_HAI_LINH_RETAIL_PRICE_REQUIRED',
+                message: 'Nhập giá bán lẻ và chiết khấu tạm tính ở tab Bảng giá trước khi lập đơn đặt hàng.',
+            })
+        }
+        const unitPrice = retail - discount
+        const vatRate = this.getVatRate(order)
+        const lines = order.lines.map((line: any) => {
+            const qty = this.toNumber(line.orderedQty)
+            return {
+                productId: line.productId,
+                productCode: line.product?.code ?? null,
+                productName: line.product?.name ?? 'Hàng hóa TERM',
+                qtyLiter: new Prisma.Decimal(qty),
+                unitPriceVndPerLiter: new Prisma.Decimal(unitPrice),
+                amountVnd: new Prisma.Decimal(Math.round(qty * unitPrice)),
+                vatRate: new Prisma.Decimal(vatRate),
+                retailPriceVndPerLiter: new Prisma.Decimal(retail),
+                discountVndPerLiter: new Prisma.Decimal(discount),
+                warehouseText: line.receivingWarehouse?.name ?? order.deliveryLocation ?? null,
+                note: `Giá bán lẻ ${retail.toLocaleString('vi-VN')} − chiết khấu tạm tính ${discount.toLocaleString('vi-VN')}`,
+            }
+        })
+        const totalQty = lines.reduce((sum: number, line: any) => sum + this.toNumber(line.qtyLiter), 0)
+        const totalAmount = lines.reduce((sum: number, line: any) => sum + this.toNumber(line.amountVnd), 0)
+
+        const header = this.buildHeader(order, {
+            sourceType: TermOrderDocumentSourceType.DIRECT,
+            sourcePricingStageId: null,
+            totalQtyLiter: totalQty,
+            unitPriceVndPerLiter: unitPrice,
+            amountVnd: totalAmount,
+            vatRate,
+            totalAmountVnd: totalAmount,
+            sourceHash: this.hash({
+                haiLinh: { retail, discount },
+                lines: order.lines.map((line: any) => ({ id: line.id, qty: line.orderedQty })),
+                updatedAt: order.updatedAt,
+                options,
+            }),
+        }, options)
+
+        // Câu chữ theo mẫu đề nghị mua hàng của Hải Linh.
+        const profile = order.termProfile ?? {}
+        const factory = options.originSource === 'NGHI_SON' ? 'NMLD Nghi Sơn' : options.originSource === 'IMPORT' ? 'hàng nhập khẩu' : 'NMLD Bình Sơn'
+        const bill = [
+            profile.cargoBillDate ? `bill ${this.formatFullDate(profile.cargoBillDate)}` : null,
+            profile.cargoVesselName ? `tàu ${profile.cargoVesselName}` : null,
+        ].filter(Boolean).join(' ')
+        header.priceBasisNote = `Giá thanh toán trên là giá tạm tính và sẽ được hai bên thống nhất sau khi có đủ giá của ${factory}${bill ? ` ${bill}` : ''}`
+        header.deliveryTimeText = order.expectedDate ? `Dự kiến từ ngày ${this.formatFullDate(order.expectedDate)}` : null
+        // Mục 6 (khi phụ lục cho chọn phương án giá), mỗi dòng một ý; mẫu in tách theo xuống dòng.
+        const params = (profile.pricingParams ?? {}) as { priceChoice?: boolean }
+        const laycan = bill ? ` theo ${bill}` : ''
+        header.officialPriceNote = params.priceChoice
+            ? [
+                  `Sau khi có giá chính thức của ${factory} bên mua có quyền chọn một trong hai phương án giá như sau:`,
+                  '6.1 Giá thanh toán theo chiết khấu như trên tại thời điểm xác nhận Đề nghị mua hàng;',
+                  `6.2 Giá thanh toán sẽ theo giá chính thức của ${factory}${laycan}`,
+              ].join('\n')
+            : null
+        header.includedTaxNote = 'Đơn giá trên đã bao gồm thuế GTGT, thuế BVMT và quỹ bình ổn'
+
+        return { header, lines }
+    }
+
     private buildDirect(order: any, options: GenerateTermOrderDocumentDto = {}) {
         if (!order.lines?.length) {
             throw new BadRequestException('TERM_ORDER_LINES_REQUIRED')
@@ -342,12 +480,14 @@ export class PurchaseTermOrderDocumentsService {
     private buildHeader(order: any, args: any, options: GenerateTermOrderDocumentDto = {}) {
         const nextVersion = (order.termOrderDocuments?.length || 0) + 1
         const paymentMethodText = options.paymentMethodText?.trim() || order.paymentNote || 'Chuyển khoản'
+        const templateCode = termOrderTemplateOf(order)
 
         return {
             purchaseOrderId: order.id,
             sourceType: args.sourceType,
             sourcePricingStageId: args.sourcePricingStageId,
-            documentNo: this.buildDocumentNo(order),
+            templateCode,
+            documentNo: this.buildDocumentNo(order) + TERM_ORDER_TEMPLATES[templateCode].numberSuffix,
             documentDate: this.toDateOnly(order.orderDate || new Date()),
             buyerName: this.buyer.name,
             buyerAddress: this.buyer.address,
@@ -357,14 +497,15 @@ export class PurchaseTermOrderDocumentsService {
             supplierAddress: order.supplier?.billingAddress ?? order.supplier?.shippingAddress ?? null,
             supplierPhone: order.supplier?.contactPhone ?? null,
             contractNo: order.contractNo ?? order.contract?.code ?? null,
-            appendixNo: null,
-            deliveryTimeText: order.expectedDate ? `Dự kiến ngày ${this.formatShortDate(order.expectedDate)}` : null,
+            contractDate: order.contract?.startDate ? this.toDateOnly(order.contract.startDate) : null,
+            appendixNo: (order.termProfile?.appendixNo as string | null | undefined)?.trim() || null,
+            deliveryTimeText: (order.expectedDate ? `Dự kiến ngày ${this.formatShortDate(order.expectedDate)}` : null) as string | null,
             deliveryLocation: this.buildDeliveryLocation(order, options.deliveryMode),
             deliveryMode: options.deliveryMode ?? null,
             paymentMethodText,
-            priceBasisNote: this.buildOriginPriceBasisNote(options.originSource, args.priceBasisNote),
-            officialPriceNote: 'Đơn giá thanh toán sẽ điều chỉnh khi có giá chính thức của nhà máy',
-            includedTaxNote: 'Đơn giá trên đã bao gồm thuế GTGT, thuế BVMT và quỹ bình ổn',
+            priceBasisNote: this.buildOriginPriceBasisNote(options.originSource, args.priceBasisNote) as string | null,
+            officialPriceNote: 'Đơn giá thanh toán sẽ điều chỉnh khi có giá chính thức của nhà máy' as string | null,
+            includedTaxNote: 'Đơn giá trên đã bao gồm thuế GTGT, thuế BVMT và quỹ bình ổn' as string | null,
             totalQtyLiter: new Prisma.Decimal(args.totalQtyLiter),
             unitPriceVndPerLiter: new Prisma.Decimal(args.unitPriceVndPerLiter),
             amountVnd: new Prisma.Decimal(args.amountVnd),
@@ -426,6 +567,7 @@ export class PurchaseTermOrderDocumentsService {
             purchaseOrderId: document.purchaseOrderId,
             sourceType: document.sourceType,
             sourcePricingStageId: document.sourcePricingStageId,
+            templateCode: document.templateCode ?? 'STANDARD',
             documentNo: document.documentNo,
             documentDate: document.documentDate,
             buyerName: document.buyerName,
@@ -436,6 +578,7 @@ export class PurchaseTermOrderDocumentsService {
             supplierAddress: document.supplierAddress,
             supplierPhone: document.supplierPhone,
             contractNo: document.contractNo,
+            contractDate: document.contractDate,
             appendixNo: document.appendixNo,
             deliveryTimeText: document.deliveryTimeText,
             deliveryLocation: document.deliveryLocation,
@@ -459,6 +602,9 @@ export class PurchaseTermOrderDocumentsService {
                 unitPriceVndPerLiter: this.toNumber(line.unitPriceVndPerLiter),
                 amountVnd: this.toNumber(line.amountVnd),
                 vatRate: this.toNumber(line.vatRate),
+                retailPriceVndPerLiter: line.retailPriceVndPerLiter == null ? null : this.toNumber(line.retailPriceVndPerLiter),
+                discountVndPerLiter: line.discountVndPerLiter == null ? null : this.toNumber(line.discountVndPerLiter),
+                warehouseText: line.warehouseText ?? null,
                 note: line.note,
             })),
         }
@@ -476,6 +622,11 @@ export class PurchaseTermOrderDocumentsService {
 
     private toDateOnly(value: Date) {
         return new Date(Date.UTC(value.getFullYear(), value.getMonth(), value.getDate()))
+    }
+
+    private formatFullDate(value: Date) {
+        const d = new Date(value)
+        return `${String(d.getUTCDate()).padStart(2, '0')}/${String(d.getUTCMonth() + 1).padStart(2, '0')}/${d.getUTCFullYear()}`
     }
 
     private formatShortDate(value: Date) {

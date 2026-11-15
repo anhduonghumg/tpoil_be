@@ -63,8 +63,9 @@ export class SalesOrderPrintService {
             const unitPrice = this.decimal(line.unitPrice)
             const discountPerUnit = this.decimal(line.discountAmount)
             const transportFeePerUnit = this.decimal(line.transportFeeUnitPrice)
-            // Đúng như đơn giấy: thành tiền = SL × (giá bán − chiết khấu mỗi đơn vị).
-            const lineTotal = qty.mul(unitPrice.minus(discountPerUnit).plus(transportFeePerUnit))
+            // Đúng như đơn giấy: thành tiền = SL × (giá bán − CK chốt). CPVC chỉ ghi nhận
+            // chuyến xe, không cộng vào tiền — CK chốt đã là chiết khấu cuối cùng.
+            const lineTotal = qty.mul(unitPrice.minus(discountPerUnit))
             totalAmount = totalAmount.plus(lineTotal)
             return {
                 index: index + 1,

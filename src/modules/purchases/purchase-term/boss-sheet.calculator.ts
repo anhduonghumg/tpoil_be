@@ -12,6 +12,11 @@ export type BossSheetQuantities = {
     /** Số lượng lên bồn kho, lít thực tế / L15. */
     tankQty: number
     tankQtyV15: number | null
+    /**
+     * Số lượng tính quỹ bình ổn và chi phí khác (dòng 30, 31). Trống = số lượng mua tại bill.
+     * Hải Linh: tổng "số lượng được rút tạm tính" của các phiếu giao nhận.
+     */
+    feeQty?: number | null
 }
 
 export type BossSheetInputs = {
@@ -54,8 +59,9 @@ export function calculateBossSheet(qty: BossSheetQuantities, input: BossSheetInp
 
     const purchaseQty = qty.billQty
     const purchaseAmountVnd = unitBeforeTaxVndPerLiter * purchaseQty
-    const fundAmountVnd = input.fundVndPerLiter * purchaseQty
-    const marginFeeVnd = input.marginFeeVndPerLiter * purchaseQty
+    const feeQty = qty.feeQty ?? purchaseQty
+    const fundAmountVnd = input.fundVndPerLiter * feeQty
+    const marginFeeVnd = input.marginFeeVndPerLiter * feeQty
     const subtotalBeforeVatVnd = purchaseAmountVnd + input.envFeeVnd + input.inspectionInsuranceVnd + fundAmountVnd + marginFeeVnd
     const vatAmountVnd = (subtotalBeforeVatVnd * input.vatRate) / 100
     const orderTotalVnd = subtotalBeforeVatVnd + vatAmountVnd
@@ -84,6 +90,7 @@ export function calculateBossSheet(qty: BossSheetQuantities, input: BossSheetInp
         amountBeforeTaxVnd,
         unitBeforeTaxVndPerLiter,
         purchaseQty,
+        feeQty,
         purchaseAmountVnd,
         fundAmountVnd,
         marginFeeVnd,
@@ -148,11 +155,11 @@ export function buildBossSheetRows(qty: BossSheetQuantities, input: BossSheetInp
         {
             stt: 30,
             code: 'FUND',
-            label: `Quỹ bình ổn ${input.fundVndPerLiter < 0 ? 'chi' : 'trích'} ${Math.abs(input.fundVndPerLiter)}đ/L`,
+            label: `Quỹ bình ổn ${input.fundVndPerLiter < 0 ? 'chi' : 'trích'} ${Math.abs(input.fundVndPerLiter)}đ/L${qty.feeQty != null ? ' × SL rút tạm tính' : ''}`,
             value: r.fundAmountVnd,
             unit: 'VNĐ',
         },
-        { stt: 31, code: 'MARGIN_FEE', label: `Phí LN biên ${input.marginFeeVndPerLiter}`, value: r.marginFeeVnd, unit: 'VNĐ' },
+        { stt: 31, code: 'MARGIN_FEE', label: `Phí LN biên ${input.marginFeeVndPerLiter}${qty.feeQty != null ? ' × SL rút tạm tính' : ''}`, value: r.marginFeeVnd, unit: 'VNĐ' },
         { stt: 32, code: 'SUBTOTAL', label: 'Tổng tiền trước thuế', value: r.subtotalBeforeVatVnd, unit: 'VNĐ', isBold: true },
         { stt: 33, code: 'VAT', label: `Thuế GTGT ${input.vatRate}%`, value: r.vatAmountVnd, unit: 'VNĐ' },
         { stt: 34, code: 'ORDER_TOTAL', label: 'Tổng giá trị đơn hàng', value: r.orderTotalVnd, unit: 'VNĐ', isBold: true },

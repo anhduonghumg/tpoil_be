@@ -26,7 +26,7 @@ function makeService(supplies: Record<string, { fulfilled: number; status: Expec
                 return Promise.resolve(state[where.id])
             }),
         },
-        inventoryPosting: { findUnique: jest.fn().mockResolvedValue({ id: 'posting', postingNo: 'GR-1' }) },
+        inventoryPosting: { findUnique: jest.fn().mockResolvedValue({ id: 'posting', postingNo: 'GR-1' }), findMany: jest.fn().mockResolvedValue([]) },
         inventoryPendingRelease: { findMany: jest.fn().mockResolvedValue([]) },
         inventoryLedgerEntry: {
             findMany: jest.fn().mockResolvedValue([{ warehouseId: 'W', ownerPartyId: 'O', inventoryLotId: 'L' }]),
@@ -42,7 +42,23 @@ function makeService(supplies: Record<string, { fulfilled: number; status: Expec
 }
 
 describe('GoodsReceiptPostingService.reverseReceipt — tồn dự kiến', () => {
-    it('mở lại nguồn dự kiến đã được phiếu nhập đáp ứng và xóa phân bổ', async () => {
+    it('đảo cả bút điều chỉnh lượng trước khi đảo phiếu nhập gốc', async () => {
+        const { reverse, tx, inventory } = makeService({})
+        tx.expectedSupplyAllocation.findMany.mockResolvedValue([])
+        tx.inventoryPosting.findMany.mockResolvedValue([{ id: 'correction', postingNo: 'DC-GR-1-2' }])
+        await reverse()
+        expect(inventory.reverse.mock.calls.map((call) => call[1].postingId)).toEqual(['correction', 'posting'])
+    })
+
+    it('đảo lại lần hai không trừ lặp phần đã đáp ứng của nguồn dự kiến', async () => {
+        const { reverse, tx, inventory } = makeService({})
+        tx.inventoryPosting.findUnique.mockResolvedValue({ id: 'posting', postingNo: 'GR-1', status: 'REVERSED' })
+        await reverse()
+        expect(tx.expectedSupplyAllocation.findMany).not.toHaveBeenCalled()
+        expect(inventory.reverse).not.toHaveBeenCalled()
+    })
+
+    it('mở lại nguồn dự kiến đã được phiếu nhập đáp ứng và giữ lịch sử phân bổ', async () => {
         const { reverse, tx, state, inventory } = makeService({
             'exp-full': { fulfilled: 100, status: ExpectedSupplyStatus.FULFILLED },
             'exp-part': { fulfilled: 80, status: ExpectedSupplyStatus.PARTIALLY_FULFILLED },
@@ -58,7 +74,7 @@ describe('GoodsReceiptPostingService.reverseReceipt — tồn dự kiến', () =
         expect(state['exp-full'].fulfilledActualQty.toNumber()).toBe(0)
         expect(state['exp-part']).toMatchObject({ status: ExpectedSupplyStatus.PARTIALLY_FULFILLED })
         expect(state['exp-part'].fulfilledActualQty.toNumber()).toBe(50)
-        expect(tx.expectedSupplyAllocation.delete).toHaveBeenCalledTimes(2)
+        expect(tx.expectedSupplyAllocation.delete).not.toHaveBeenCalled()
         expect(inventory.reverse).toHaveBeenCalledTimes(1)
     })
 

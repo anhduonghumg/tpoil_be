@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Get, Param, Post, Req, Res, UploadedFile, UseInterceptors } from '@nestjs/common'
+import { BadRequestException, Body, Controller, Get, Param, Post, Req, Res, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common'
 import { FileInterceptor } from '@nestjs/platform-express'
 import { diskStorage, memoryStorage } from 'multer'
 import { join } from 'path'
@@ -9,6 +9,7 @@ import { defaultUploadConfig } from './config'
 import { UploadService } from './uploads.service'
 import { DocumentStorageService } from './document-storage.service'
 import { success } from 'src/common/http/http.response.util'
+import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
 
 const cfg = defaultUploadConfig()
 
@@ -57,7 +58,9 @@ export class UploadController {
         return success(result, 'Uploaded', 200, requestId)
     }
 
+    // File chứng từ (hợp đồng, hồ sơ TERM...) chỉ xem được khi đã đăng nhập.
     @Get('files/:fileId')
+    @UseGuards(LoggedInGuard)
     async viewFile(@Param('fileId') fileId: string, @Res() res: Response) {
         const { stream, mimeType, name } = await this.documentStorage.download(fileId)
         res.setHeader('Content-Type', mimeType)

@@ -5,6 +5,8 @@ export type RecipientPayload = {
     recipientUserIds?: string[]
     recipientPermissionCodes?: string[]
     recipientPermissionPrefixes?: string[]
+    /** Chỉ người nhận có một trong các quyền này mới được giao việc; người còn lại chỉ nhận để biết. Bỏ trống = ai nhận cũng có việc. */
+    actionPermissionCodes?: string[]
     excludeUserIds?: string[]
 }
 
@@ -14,6 +16,14 @@ export type ResolvedNotificationRecipients = {
     /** Recipients who get an open work item when the event requires action. */
     actionUserIds: string[]
 }
+
+/**
+ * Việc thuần của kho: nhập kho, xác nhận/trả lại lệnh xuất. Trưởng phòng vận hành giữ các quyền này
+ * để làm thay khi cần, nhưng thông báo và việc chỉ giao cho người làm kho (Quản lý kho, nhân viên kho).
+ */
+const WAREHOUSE_WORK_PERMISSIONS = new Set(['operations.warehouse.manage', 'sales.delivery.confirm', 'sales.delivery.return'])
+/** Người có quyền điều phối tàu là người phụ trách tàu/xe (TP vận hành, quản trị), không phải người làm kho. */
+const NON_WAREHOUSE_MARKER = 'operations.charter.manage'
 
 /**
  * Người nhận = người được chỉ định trực tiếp + người có quyền nghiệp vụ tương ứng, trừ người
@@ -31,6 +41,8 @@ export class NotificationRecipientResolver {
         const prefixes = payload.recipientPermissionPrefixes ?? []
         const excluded = new Set((payload.excludeUserIds ?? []).filter(Boolean))
         const recipients = new Set<string>()
+        const actionCodes = new Set(payload.actionPermissionCodes ?? [])
+        const actionCapable = new Set<string>()
 
         const users = await this.prisma.user.findMany({
             where: { isActive: true },
@@ -58,19 +70,21 @@ export class NotificationRecipientResolver {
         for (const id of payload.recipientUserIds ?? []) {
             if (id && activeUserIds.has(id)) recipients.add(id)
         }
-        if (exact.size || prefixes.length) {
+        if (exact.size || prefixes.length || actionCodes.size) {
             for (const user of users) {
-                const matches = user.roleBindings.some((binding) =>
-                    binding.role.perms.some(
-                        ({ permission: { code } }) => exact.has(code) || prefixes.some((prefix) => code.startsWith(prefix)),
-                    ),
-                )
-                if (matches) recipients.add(user.id)
+                const codes = new Set(user.roleBindings.flatMap((binding) => binding.role.perms.map(({ permission }) => permission.code)))
+                if ([...actionCodes].some((code) => codes.has(code))) actionCapable.add(user.id)
+                if (!exact.size && !prefixes.length) continue
+                const matched = [...codes].filter((code) => exact.has(code) || prefixes.some((prefix) => code.startsWith(prefix)))
+                if (!matched.length) continue
+                // Chỉ khớp qua quyền kho mà lại là người phụ trách tàu/xe: không giao việc kho.
+                if (matched.every((code) => WAREHOUSE_WORK_PERMISSIONS.has(code)) && codes.has(NON_WAREHOUSE_MARKER)) continue
+                recipients.add(user.id)
             }
         }
         for (const id of excluded) recipients.delete(id)
 
         const userIds = [...recipients]
-        return { userIds, actionUserIds: userIds }
+        return { userIds, actionUserIds: actionCodes.size ? userIds.filter((id) => actionCapable.has(id)) : userIds }
     }
 }

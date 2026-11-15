@@ -16,6 +16,9 @@ import {
 } from '@prisma/client'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { PaymentPlansService } from 'src/modules/purchases/commercial-payments/payment-plans.service'
+import { NotificationOutboxService } from 'src/modules/notifications/notification-outbox.service'
+import { PURCHASE_NOTIFICATION_EVENTS } from 'src/modules/notifications/notification-events'
+import { PERMISSIONS } from 'src/common/auth/permissions.constant'
 import {
     CreateTermBankInstructionDto,
     CreateTermPaymentRequestDto,
@@ -29,7 +32,52 @@ export class PurchaseTermFlowDocumentsService {
     constructor(
         private readonly prisma: PrismaService,
         private readonly paymentPlans: PaymentPlansService,
+        private readonly notificationOutbox: NotificationOutboxService,
     ) {}
+
+    /**
+     * Khoản NCC phải hoàn theo quyết toán: ngân hàng có việc "Ghi nhận NCC hoàn tiền" (theo dõi tiền về);
+     * ghi nhận xong thì đóng việc và báo người lập đơn; hủy phiếu thì chỉ đóng việc.
+     */
+    private async notifyRefund(
+        tx: Prisma.TransactionClient,
+        kind: 'expected' | 'received' | 'closed',
+        adjustment: { id: string; purchaseOrderId: string; amountVnd: Prisma.Decimal | number | null },
+        actorId?: string | null,
+    ) {
+        const order = await tx.purchaseOrder.findUnique({ where: { id: adjustment.purchaseOrderId }, select: { orderNo: true, createdById: true } })
+        const eventType =
+            kind === 'expected' ? PURCHASE_NOTIFICATION_EVENTS.SETTLEMENT_REFUND_EXPECTED : PURCHASE_NOTIFICATION_EVENTS.SETTLEMENT_REFUND_RECEIVED
+        await this.notificationOutbox.emit(
+            {
+                eventType,
+                aggregateType: 'TERM_SETTLEMENT_ADJUSTMENT',
+                aggregateId: adjustment.id,
+                dedupeKey: `${eventType}:${adjustment.id}:${kind}:${Date.now()}`,
+                payload: {
+                    entityType: 'TERM_PURCHASE',
+                    entityId: adjustment.purchaseOrderId,
+                    workItemSourceType: 'TERM_SETTLEMENT_ADJUSTMENT',
+                    workItemSourceId: adjustment.id,
+                    orderNo: order?.orderNo ?? '',
+                    amountText: `${Math.round(Number(adjustment.amountVnd ?? 0)).toLocaleString('vi-VN')} đ`,
+                    ...(kind === 'expected'
+                        ? {
+                              actionRequired: true,
+                              recipientPermissionCodes: [PERMISSIONS.banking.update],
+                              actionPermissionCodes: [PERMISSIONS.banking.update],
+                          }
+                        : {
+                              resolvedActions: ['RECORD_SUPPLIER_REFUND'],
+                              silent: kind === 'closed',
+                              recipientUserIds: order?.createdById ? [order.createdById] : [],
+                          }),
+                    excludeUserIds: actorId ? [actorId] : [],
+                },
+            },
+            tx,
+        )
+    }
 
     private toDate(value?: string | null): Date {
         return value ? new Date(`${value}T00:00:00.000Z`) : new Date()
@@ -340,7 +388,7 @@ export class PurchaseTermFlowDocumentsService {
                 paymentRequestId = request.id
             }
 
-            return tx.purchaseTermSettlementAdjustment.update({
+            const confirmed = await tx.purchaseTermSettlementAdjustment.update({
                 where: { id },
                 data: {
                     status: TermSettlementAdjustmentStatus.CONFIRMED,
@@ -349,6 +397,10 @@ export class PurchaseTermFlowDocumentsService {
                     paymentRequestId,
                 },
             })
+            if (confirmed.adjustmentType === TermSettlementAdjustmentType.REFUND && Number(confirmed.amountVnd) > 0) {
+                await this.notifyRefund(tx, 'expected', confirmed, actorId)
+            }
+            return confirmed
         })
     }
 
@@ -378,10 +430,12 @@ export class PurchaseTermFlowDocumentsService {
                     data: { status: TermPaymentRequestStatus.CANCELLED, note: 'Hủy theo phiếu quyết toán' },
                 })
             }
-            return tx.purchaseTermSettlementAdjustment.update({
+            const cancelled = await tx.purchaseTermSettlementAdjustment.update({
                 where: { id },
                 data: { status: TermSettlementAdjustmentStatus.CANCELLED },
             })
+            if (adjustment.adjustmentType === TermSettlementAdjustmentType.REFUND) await this.notifyRefund(tx, 'closed', cancelled)
+            return cancelled
         })
     }
 
@@ -460,7 +514,7 @@ export class PurchaseTermFlowDocumentsService {
                         note: txn.note || `NCC hoàn tiền theo ${adjustment.documentNo ?? 'quyết toán TERM'}`,
                     },
                 })
-                return tx.purchaseTermSettlementAdjustment.update({
+                const received = await tx.purchaseTermSettlementAdjustment.update({
                     where: { id },
                     data: {
                         bankTransactionId: txn.id,
@@ -469,6 +523,8 @@ export class PurchaseTermFlowDocumentsService {
                         receivedNote: dto.note?.trim() || null,
                     },
                 })
+                await this.notifyRefund(tx, 'received', received, actorId)
+                return received
             }
 
             const note = dto.note?.trim()
@@ -478,7 +534,7 @@ export class PurchaseTermFlowDocumentsService {
                     message: 'Không chọn dòng sao kê thì ghi rõ cách NCC hoàn (ví dụ bù trừ sang đơn nào).',
                 })
             }
-            return tx.purchaseTermSettlementAdjustment.update({
+            const received = await tx.purchaseTermSettlementAdjustment.update({
                 where: { id },
                 data: {
                     receivedAmountVnd: new Prisma.Decimal(dto.amountVnd ?? Number(adjustment.amountVnd)),
@@ -486,6 +542,8 @@ export class PurchaseTermFlowDocumentsService {
                     receivedNote: note,
                 },
             })
+            await this.notifyRefund(tx, 'received', received, actorId)
+            return received
         })
     }
 
@@ -508,10 +566,13 @@ export class PurchaseTermFlowDocumentsService {
                     },
                 })
             }
-            return tx.purchaseTermSettlementAdjustment.update({
+            const reopened = await tx.purchaseTermSettlementAdjustment.update({
                 where: { id },
                 data: { bankTransactionId: null, receivedAmountVnd: null, receivedAt: null, receivedNote: null },
             })
+            // Bỏ ghi nhận (ghép nhầm): tiền NCC hoàn lại thành việc đang chờ của ngân hàng.
+            await this.notifyRefund(tx, 'expected', reopened)
+            return reopened
         })
     }
 }

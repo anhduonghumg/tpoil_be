@@ -572,6 +572,15 @@ enum TermPurchaseFlowType {
   DIRECT_ORDER
 }
 
+/// Cách tính giá hồ sơ TERM.
+/// STANDARD: kiểu STS — Thiên Phúc mua cả chuyến, tạm tính và chính thức đều theo MOPS.
+/// HAI_LINH: mua lại một phần hàng trên tàu NCC, nhận tại kho NCC; tạm tính = giá bán lẻ − chiết khấu,
+/// chính thức tính cho cả tàu rồi chia theo lượng lên bồn, theo từng hóa đơn NCC.
+enum TermPricingMethod {
+  STANDARD
+  HAI_LINH
+}
+
 enum TermPaymentRequestStatus {
   DRAFT
   /// Mua hàng đã gửi, chờ ngân hàng lập kế hoạch thanh toán.
@@ -2092,6 +2101,7 @@ model PurchaseOrder {
   termSettlementAdjustments PurchaseTermSettlementAdjustment[]
   termDossierItems          PurchaseTermDossierItem[]
   termDossierFiles          PurchaseTermDossierFile[]
+  termSupplierInvoices      PurchaseTermSupplierInvoice[]
   termPaymentBatchItems     TermPaymentBatchItem[]
   shipCharterOrders         ShipCharterOrder[]
   shipCharterAppendices     ShipCharterAppendix[]
@@ -2115,7 +2125,36 @@ model TermPurchaseProfile {
   charterRequired  Boolean              @default(false)
   flowType         TermPurchaseFlowType @default(ESTIMATE_FIRST)
 
+  pricingMethod TermPricingMethod @default(STANDARD)
+  /// Thông số phụ lục cho kiểu giá HAI_LINH (loại hàng DO/E10, hao hụt, cước, thuê kho, lợi nhuận biên, thuế...).
+  pricingParams Json?
+
+  /// Tạm tính kiểu Hải Linh: giá bán lẻ − chiết khấu tạm tính (đ/lít, đã gồm thuế/quỹ).
+  retailPriceVndPerLiter         Decimal? @db.Decimal(18, 2)
+  provisionalDiscountVndPerLiter Decimal? @db.Decimal(18, 2)
+  /// Phụ lục cho chọn phương án: DISCOUNT = giữ giá chiết khấu tạm tính, OFFICIAL = theo giá chính thức.
+  priceOption                    String?
+  /// Số phụ lục hợp đồng của lô (in trên đơn đặt hàng / đề nghị mua hàng).
+  appendixNo                     String?
+  /// Hải Linh: một đề nghị mua hàng nhiều sản phẩm, mỗi sản phẩm một hồ sơ. Các hồ sơ cùng đề nghị
+  /// mang chung id của hồ sơ đầu nhóm; in đề nghị thì gộp dòng của cả nhóm.
+  orderGroupId                   String?  @db.Uuid
+
+  /// Số liệu chung của chuyến tàu (cả tàu, mọi khách của NCC) cho bảng giá chính thức kiểu Hải Linh.
+  cargoVesselName      String?
+  cargoBillDate        DateTime? @db.Date
+  cargoMopsUsdPerBbl   Decimal?  @db.Decimal(18, 6)
+  cargoFxRate          Decimal?  @db.Decimal(18, 4)
+  cargoFxDate          DateTime? @db.Date
+  cargoBillBbl         Decimal?  @db.Decimal(24, 6)
+  cargoBillV15Liter    Decimal?  @db.Decimal(24, 3)
+  cargoBillActualLiter Decimal?  @db.Decimal(24, 3)
+  cargoTankActualLiter Decimal?  @db.Decimal(24, 3)
+  cargoTankV15Liter    Decimal?  @db.Decimal(24, 3)
+
   purchaseOrder PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([orderGroupId])
 }
 
 model PurchaseOrderLine {
@@ -2264,6 +2303,8 @@ model PurchaseTermOrderDocument {
 
   documentNo   String
   documentDate DateTime @db.Date
+  /// Mẫu in theo NCC (STANDARD = mẫu chung, HAI_LINH = đề nghị mua hàng của Hải Linh). Xem pricing/order-templates.ts.
+  templateCode String   @default("STANDARD")
 
   buyerName    String
   buyerAddress String?
@@ -2275,6 +2316,7 @@ model PurchaseTermOrderDocument {
   supplierPhone   String?
 
   contractNo        String?
+  contractDate      DateTime? @db.Date
   appendixNo        String?
   deliveryTimeText  String?
   deliveryLocation  String?
@@ -2321,6 +2363,11 @@ model PurchaseTermOrderDocumentLine {
   amountVnd            Decimal @db.Decimal(18, 2)
   vatRate              Decimal @default(0) @db.Decimal(5, 2)
   note                 String?
+
+  /// Cột riêng của một số mẫu (Hải Linh: giá bán lẻ, chiết khấu tạm tính, kho nhận hàng).
+  retailPriceVndPerLiter Decimal? @db.Decimal(18, 2)
+  discountVndPerLiter    Decimal? @db.Decimal(18, 2)
+  warehouseText          String?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -2582,6 +2629,26 @@ model GeneralPaymentReconciliation {
 
 /// Ghép một lần chi Mua TM (đã ghi nhận) với dòng tiền ra trên sao kê. Có số tiền trên
 /// từng dòng ghép: một lần chi có thể trả từ nhiều tài khoản, một lệnh có thể gộp nhiều lần chi.
+/// Phần của một dòng sao kê không thuộc hồ sơ chi nào, thường là phí chuyển tiền ngân hàng trừ chung
+/// vào lệnh. Số tiền dòng sao kê giữ nguyên (số dư không đổi); phần này chỉ được tính là đã xử lý.
+model BankTransactionAdjustment {
+  id                String    @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  bankTransactionId String    @db.Uuid
+  /// BANK_FEE: phí ngân hàng; OTHER: chênh lệch khác.
+  kind              String    @default("BANK_FEE")
+  amountVnd         Decimal   @db.Decimal(18, 2)
+  reason            String?
+  createdById       String?   @db.Uuid
+  createdAt         DateTime  @default(now())
+  reversedAt        DateTime?
+  reversedById      String?   @db.Uuid
+  reversalReason    String?
+
+  bankTransaction BankTransaction @relation(fields: [bankTransactionId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([bankTransactionId, reversedAt])
+}
+
 model CommercialPaymentReconciliation {
   id                String    @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
   bankTransactionId String    @db.Uuid
@@ -2772,6 +2839,59 @@ model PurchaseTermDossierFile {
   @@index([purchaseOrderId, itemNo])
 }
 
+/// Hóa đơn của NCC trong hồ sơ TERM kiểu Hải Linh: mỗi hóa đơn / đợt xuất tính giá chính thức riêng
+/// (quỹ bình ổn theo ngày hóa đơn, cước Bắc Ninh theo kho giao, lít 15 thực nhận của đợt).
+model PurchaseTermSupplierInvoice {
+  id              String        @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  purchaseOrderId String        @db.Uuid
+  purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  /// Phiếu giao nhận của đợt (lấy lít thực tế, lít 15 thực nhận, kho giao).
+  goodsReceiptId String?       @unique @db.Uuid
+  goodsReceipt   GoodsReceipt? @relation(fields: [goodsReceiptId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+  invoiceSymbol String?
+  invoiceNo     String?
+  invoiceDate   DateTime? @db.Date
+
+  warehouseId String?    @db.Uuid
+  warehouse   Warehouse? @relation(fields: [warehouseId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+  /// Lít thực tế trên hóa đơn.
+  qtyActual                Decimal  @db.Decimal(24, 3)
+  /// Lít 15 thực nhận (NCC xuất thực cho Thiên Phúc).
+  receivedV15              Decimal? @db.Decimal(24, 3)
+  /// Lít thực tế giao về Bắc Ninh (tính cước Hải Phòng → Bắc Ninh).
+  bnQtyActual              Decimal  @default(0) @db.Decimal(24, 3)
+  /// Quỹ bình ổn theo ngày hóa đơn, đ/lít: chi = âm, trích = dương. Nhập tay.
+  stabilizationVndPerLiter Decimal  @default(0) @db.Decimal(18, 2)
+  /// Giá cồn (E10), đ/lít 15.
+  ethanolVndPerV15         Decimal? @db.Decimal(18, 2)
+
+  /// Tạm tính đã xuất trên hóa đơn (trước VAT) và VAT.
+  provisionalAmountBeforeVat Decimal? @db.Decimal(20, 2)
+  provisionalVatAmount       Decimal? @db.Decimal(20, 2)
+
+  /// Kết quả bảng giá chính thức (lưu lại lúc tính).
+  officialAmountBeforeVat Decimal?  @db.Decimal(20, 2)
+  officialVatAmount       Decimal?  @db.Decimal(20, 2)
+  officialUnitVndPerLiter Decimal?  @db.Decimal(18, 6)
+  diffBeforeVat           Decimal?  @db.Decimal(20, 2)
+  officialRows            Json?
+  calculatedAt            DateTime? @db.Timestamptz(6)
+
+  /// Hóa đơn điều chỉnh NCC đã xuất.
+  adjustmentInvoiceNo   String?
+  adjustmentInvoiceDate DateTime? @db.Date
+
+  note        String?
+  createdById String?  @db.Uuid
+  createdAt   DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt   DateTime @updatedAt @db.Timestamptz(6)
+
+  @@index([purchaseOrderId])
+}
+
 model PurchaseTermSettlementAdjustment {
   id              String        @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
   purchaseOrderId String        @db.Uuid
@@ -2832,8 +2952,10 @@ model PurchaseShipment {
   loadingPort   String?
   dischargePort String?
 
-  etd DateTime?
-  eta DateTime?
+  etd       DateTime?
+  eta       DateTime?
+  /// Ngày tàu cập cảng thực tế. Chưa có thì hộp việc coi tàu đã cập khi có phiếu giao nhận.
+  arrivedAt DateTime? @db.Timestamptz(6)
 
   surveyorName String?
   note         String?
@@ -2883,6 +3005,8 @@ model SalesOrder {
   draftNo           String?          @unique
   /// Đơn nháp đã được gộp vào đơn này (đơn nguồn chuyển CANCELLED, không xóa).
   mergedIntoOrderId String?          @db.Uuid
+  /// Nháp Sale tách riêng ra: đơn lẻ nhập sau trong ngày không tự nối vào nháp này.
+  keepSeparate      Boolean          @default(false)
   customerPartyId   String           @db.Uuid
   kind              SalesOrderKind   @default(DAY_TRADE)
   status            SalesOrderStatus @default(DRAFT)
@@ -4358,10 +4482,39 @@ model GoodsReceipt {
   createdAt DateTime @default(now()) @db.Timestamptz(6)
   updatedAt DateTime @updatedAt @db.Timestamptz(6)
 
+  termSupplierInvoice PurchaseTermSupplierInvoice?
+  adjustmentRequests  ReceiptAdjustmentRequest[]
+
   @@unique([supplierCustomerId, receiptNo])
   @@index([supplierCustomerId, receiptDate])
   @@index([warehouseId, receiptDate])
   @@index([status, receiptDate])
+}
+
+enum ReceiptAdjustmentStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  SUPERSEDED
+}
+
+model ReceiptAdjustmentRequest {
+  id                    String                  @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  goodsReceiptId        String                  @db.Uuid
+  receipt               GoodsReceipt            @relation(fields: [goodsReceiptId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  status                ReceiptAdjustmentStatus @default(PENDING)
+  receiptVersion        Int
+  beforeSnapshot        Json
+  proposedSnapshot      Json
+  reason                String
+  requestedById         String                  @db.Uuid
+  reviewedById          String?                 @db.Uuid
+  reviewNote            String?
+  createdAt             DateTime                @default(now()) @db.Timestamptz(6)
+  reviewedAt            DateTime?               @db.Timestamptz(6)
+
+  @@index([goodsReceiptId, createdAt])
+  @@index([status, createdAt])
 }
 
 // =======================================
@@ -4986,6 +5139,7 @@ model BankTransaction {
   termSettlementAdjustments        PurchaseTermSettlementAdjustment[]
   generalPaymentReconciliations    GeneralPaymentReconciliation[]
   commercialPaymentReconciliations CommercialPaymentReconciliation[]
+  adjustments                      BankTransactionAdjustment[]
   disbursementPlanLines            PaymentRequestPlanLine[]
 
   isConfirmed Boolean   @default(false)
@@ -5746,6 +5900,8 @@ model Warehouse {
   commercialLotWithdrawalLines CommercialLotWithdrawalLine[]   @relation("CommercialLotWithdrawalLineDestinationWarehouse")
 
   lossRates WarehouseLossRate[]
+
+  termSupplierInvoices PurchaseTermSupplierInvoice[]
 
   @@unique([legalEntityId, code])
   @@index([status, name])
@@ -7128,4 +7284,105 @@ model DepositInterestRate {
   createdById   String?  @db.Uuid
   createdAt     DateTime @default(now()) @db.Timestamptz(6)
   updatedAt     DateTime @updatedAt @db.Timestamptz(6)
+}
+
+// =======================================
+// Hộp việc theo luồng (Workflow-driven task management)
+// Việc tự sinh từ trạng thái chứng từ: bước nào tới lượt thì phòng phụ trách thấy việc,
+// làm xong thì việc tự đóng và bước sau mở ra cho phòng khác.
+// =======================================
+enum WorkflowTaskStatus {
+  OPEN
+  IN_PROGRESS
+  DONE
+  CANCELLED
+}
+
+/// Một hồ sơ chạy theo luồng, ví dụ một đơn mua TERM.
+model WorkflowCase {
+  id             String    @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  /// Mã luồng, ví dụ TERM_PURCHASE.
+  flowCode       String
+  /// Id chứng từ gốc (purchaseOrderId với luồng TERM).
+  caseId         String    @db.Uuid
+  caseCode       String
+  title          String?
+  openedAt       DateTime  @db.Timestamptz(6)
+  completedAt    DateTime? @db.Timestamptz(6)
+  cancelledAt    DateTime? @db.Timestamptz(6)
+  /// Ngày dự kiến xong hẳn, tính theo tiến độ các bước còn lại.
+  projectedEndAt DateTime? @db.Timestamptz(6)
+  meta           Json?
+  lastSyncedAt   DateTime  @db.Timestamptz(6)
+  createdAt      DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime  @updatedAt @db.Timestamptz(6)
+
+  tasks WorkflowTask[]
+
+  @@unique([flowCode, caseId])
+  @@index([completedAt, cancelledAt])
+}
+
+/// Một việc = một bước của một hồ sơ, thuộc về một phòng.
+model WorkflowTask {
+  id             String             @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  workflowCaseId String             @db.Uuid
+  flowCode       String
+  caseId         String             @db.Uuid
+  stepKey        String
+  /// Nhánh của luồng: DOC, MONEY, SHIP, GOODS.
+  track          String
+  /// Phòng phụ trách: PURCHASE, BANKING, WAREHOUSE, OPERATIONS, ACCOUNTING, EXECUTIVE.
+  departmentKey  String
+  title          String
+  detail         String?
+  note           String?
+  status         WorkflowTaskStatus @default(OPEN)
+  /// Để trống: việc của cả phòng. Phòng hiện chỉ một người nên chưa giao theo người.
+  assigneeUserId String?            @db.Uuid
+  /// Lúc việc tới lượt (bước trước xong).
+  availableAt    DateTime           @db.Timestamptz(6)
+  /// Dự kiến xong, chỉ để xếp lịch và nhắc nhẹ, không phải hạn bắt buộc.
+  expectedAt     DateTime           @db.Timestamptz(6)
+  startedAt      DateTime?          @db.Timestamptz(6)
+  doneAt         DateTime?          @db.Timestamptz(6)
+  cancelledAt    DateTime?          @db.Timestamptz(6)
+  createdAt      DateTime           @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime           @updatedAt @db.Timestamptz(6)
+
+  case   WorkflowCase        @relation(fields: [workflowCaseId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  events WorkflowTaskEvent[]
+
+  @@unique([flowCode, caseId, stepKey])
+  @@index([departmentKey, status, expectedAt])
+  @@index([status, doneAt])
+  @@index([assigneeUserId, status])
+}
+
+/// Nhật ký việc: tạo, bắt đầu, xong, mở lại, nhắc. Nguồn số liệu hiệu suất.
+model WorkflowTaskEvent {
+  id          String   @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  taskId      String   @db.Uuid
+  /// CREATED, STARTED, PAUSED, DONE, REOPENED, CANCELLED, NUDGED
+  type        String
+  actorUserId String?  @db.Uuid
+  note        String?
+  at          DateTime @default(now()) @db.Timestamptz(6)
+
+  task WorkflowTask @relation(fields: [taskId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([taskId, at])
+}
+
+/// Cấu hình thời gian dự kiến từng bước; không có dòng thì dùng mặc định trong code.
+model WorkflowStepSetting {
+  id            String   @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  flowCode      String
+  stepKey       String
+  expectedHours Int
+  updatedById   String?  @db.Uuid
+  createdAt     DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt     DateTime @updatedAt @db.Timestamptz(6)
+
+  @@unique([flowCode, stepKey])
 }

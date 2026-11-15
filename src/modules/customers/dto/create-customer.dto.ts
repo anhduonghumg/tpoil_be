@@ -9,6 +9,7 @@ import {
     IsIn,
     IsOptional,
     IsString,
+    IsNotEmpty,
     MaxLength,
     ValidateNested,
 } from 'class-validator'
@@ -22,13 +23,16 @@ export class CreateCustomerDto {
     code?: string
 
     @IsString()
+    @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
+    @IsNotEmpty({ message: 'Tên đối tác là bắt buộc' })
     @MaxLength(255)
     name!: string
 
-    @IsOptional()
+    @Transform(({ value }) => typeof value === 'string' ? value.replace(/[\s-]/g, '').toUpperCase() : value)
+    @IsNotEmpty({ message: 'Mã số thuế là bắt buộc' })
     @IsString()
     @MaxLength(50)
-    taxCode?: string
+    taxCode!: string
 
     @IsOptional()
     @IsBoolean()
@@ -64,9 +68,10 @@ export class CreateCustomerDto {
     @IsEnum(PartyRoleType, { each: true })
     partnerRoles?: PartyRoleType[]
 
-    @IsOptional()
+    @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
+    @IsNotEmpty({ message: 'Địa chỉ xuất hóa đơn là bắt buộc' })
     @IsString()
-    billingAddress?: string
+    billingAddress!: string
 
     @IsOptional()
     @IsString()

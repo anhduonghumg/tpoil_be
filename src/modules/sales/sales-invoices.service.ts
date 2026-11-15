@@ -285,9 +285,8 @@ export class SalesInvoicesService {
             netUnitPrice: string; paymentUnitPrice: string; taxRateName: string; lineTotal: string;
         }> = []
         const total = lines.reduce((sum, line) => {
-            const netUnitPrice = new Prisma.Decimal(line.unitPrice)
-                .minus(line.discountAmount)
-                .plus(line.transportFeeUnitPrice ?? 0)
+            // CPVC không vào giá: CK chốt đã là chiết khấu cuối cùng.
+            const netUnitPrice = new Prisma.Decimal(line.unitPrice).minus(line.discountAmount)
             const net = line.qty.mul(netUnitPrice)
             const { taxRate, taxRateName } = vatOf(line, fallbackVat)
             const tax = taxRate ? net.mul(taxRate) : new Prisma.Decimal(0)
@@ -317,11 +316,7 @@ export class SalesInvoicesService {
             // Giữ giá gốc để tương thích API cũ; UI dùng giá sau CK bên dưới.
             estimatedUnitPrices: [
                 ...new Set(
-                    lines.map((line) =>
-                        new Prisma.Decimal(line.unitPrice)
-                            .plus(line.transportFeeUnitPrice ?? 0)
-                            .toString(),
-                    ),
+                    lines.map((line) => new Prisma.Decimal(line.unitPrice).toString()),
                 ),
             ],
             // Không bình quân các dòng khác giá thành một con số không có thật trên chứng từ.
@@ -402,9 +397,7 @@ export class SalesInvoicesService {
         for (const orderLine of order.lines) {
             const qty = new Prisma.Decimal(orderLine.orderedActualQty)
             if (!qty.greaterThan(0)) continue
-            const unitPrice = new Prisma.Decimal(orderLine.unitPrice).plus(
-                orderLine.transportFeeUnitPrice ?? 0,
-            )
+            const unitPrice = /* CPVC không vào giá — CK chốt là cuối cùng. */ new Prisma.Decimal(orderLine.unitPrice)
             const gross = qty.mul(unitPrice)
             const discount = new Prisma.Decimal(orderLine.discountAmount).mul(qty)
             const netAmount = gross.minus(discount)
@@ -692,9 +685,7 @@ export class SalesInvoicesService {
             }
 
             const qty = requested.qty
-            const unitPrice = new Prisma.Decimal(orderLine.unitPrice).plus(
-                orderLine.transportFeeUnitPrice ?? 0,
-            )
+            const unitPrice = /* CPVC không vào giá — CK chốt là cuối cùng. */ new Prisma.Decimal(orderLine.unitPrice)
             const gross = qty.mul(unitPrice)
             const discount = new Prisma.Decimal(orderLine.discountAmount).mul(qty)
             const netAmount = gross.minus(discount)
@@ -863,9 +854,7 @@ export class SalesInvoicesService {
                 const qty = new Prisma.Decimal(line.actualQty ?? 0).minus(returnedQty)
                 if (!qty.greaterThan(0)) continue
                 const orderLine = line.orderLine
-                const unitPrice = new Prisma.Decimal(orderLine.unitPrice).plus(
-                    orderLine.transportFeeUnitPrice ?? 0,
-                )
+                const unitPrice = /* CPVC không vào giá — CK chốt là cuối cùng. */ new Prisma.Decimal(orderLine.unitPrice)
                 const gross = qty.mul(unitPrice)
                 // discountAmount là chiết khấu TRÊN MỖI ĐƠN VỊ (Decimal(24,8) như đơn giá),
                 // đúng như đơn đặt hàng của kinh doanh: thành tiền = SL × (giá − chiết khấu).

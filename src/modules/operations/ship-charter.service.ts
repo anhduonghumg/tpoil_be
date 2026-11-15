@@ -1012,9 +1012,15 @@ export class ShipCharterService {
 
     async changeOrderStatus(id: string, status: ShipCharterOrderStatus, overrideDocumentCheck = false) {
         const updated = await this.changeOrderStatusTx(id, status, overrideDocumentCheck)
-        // Lệnh vừa xác nhận: chi phí tàu tự sang hồ sơ TERM (không phải nhớ bấm tay).
+        // Việc "hoàn thiện lệnh thuê tàu của đơn TERM" xong khi lệnh đã xác nhận (hoặc hủy).
+        if (status === ShipCharterOrderStatus.CONFIRMED || status === ShipCharterOrderStatus.CANCELLED) {
+            await this.notificationOutbox.resolveWorkItems([
+                { sourceType: 'SHIP_CHARTER_ORDER', sourceId: id, actions: ['COMPLETE_TERM_CHARTER'] },
+            ])
+        }
+        // Lệnh vừa xác nhận: chi phí tàu tự sang hồ sơ TERM ở dạng dự kiến (nháp); vận hành chốt sau khi tàu cập.
         if (status === ShipCharterOrderStatus.CONFIRMED && updated.purchaseOrderId) {
-            await this.postCostsToTerm(id)
+            await this.postCostsToTerm(id, { confirm: false })
         }
         return updated
     }
@@ -1439,8 +1445,11 @@ export class ShipCharterService {
      * - Cước = đơn giá × số lượng: theo bill thực tế (L15 hoặc lít thực tế theo lệnh) khi đã giao nhận,
      *   chưa có thì theo số kế hoạch. VAT theo lệnh (đơn giá gồm / chưa gồm VAT).
      * - Bấm lại thì cập nhật đúng dòng cũ (ví dụ khi đã có số bill), không tạo thêm; dòng đã hủy thì bỏ qua.
+     * - confirm: vận hành bấm chốt → chi phí "đã duyệt". Tự đẩy lúc xác nhận tàu (confirm = false) chỉ là
+     *   số dự kiến: vào dạng nháp, việc "Chốt chi phí logistics" còn mở tới khi vận hành chốt số thực tế.
      */
-    async postCostsToTerm(orderId: string) {
+    async postCostsToTerm(orderId: string, options: { confirm?: boolean } = {}) {
+        const confirm = options.confirm ?? true
         const order = await this.order(orderId)
         if (!order.purchaseOrderId) {
             throw new BadRequestException({ code: 'CHARTER_NOT_LINKED_TERM', message: 'Lệnh thuê tàu chưa gắn hồ sơ TERM.' })
@@ -1562,7 +1571,7 @@ export class ShipCharterService {
                                 vendorCustomerId: source.vendorCustomerId,
                                 documentNo: source.documentNo,
                                 status:
-                                    existing.logisticsCost.status === TermLogisticsCostStatus.DRAFT
+                                    confirm && existing.logisticsCost.status === TermLogisticsCostStatus.DRAFT
                                         ? TermLogisticsCostStatus.CONFIRMED
                                         : existing.logisticsCost.status,
                             },
@@ -1579,8 +1588,8 @@ export class ShipCharterService {
                         documentNo: source.documentNo,
                         documentDate: new Date(),
                         ...amounts,
-                        status: TermLogisticsCostStatus.CONFIRMED,
-                        note: `Từ lệnh thuê tàu ${order.charterOrderNo}`,
+                        status: confirm ? TermLogisticsCostStatus.CONFIRMED : TermLogisticsCostStatus.DRAFT,
+                        note: confirm ? `Từ lệnh thuê tàu ${order.charterOrderNo}` : `Dự kiến từ lệnh thuê tàu ${order.charterOrderNo}, chốt khi có số thực tế`,
                     },
                 })
                 const line = await tx.termLogisticsCostLine.create({

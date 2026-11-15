@@ -24,17 +24,23 @@ import { PrismaModule } from 'src/infra/prisma/prisma.module'
 import { VcbFxRatesModule } from 'src/modules/vcb-fx-rates/vcb-fx-rates.module'
 import { EnvironmentTaxesModule } from 'src/modules/environment-taxes/environment-taxes.module'
 import { UploadModule } from 'src/modules/uploads/uploads.module'
+import { GoogleDriveModule } from 'src/infra/google-drive/google-drive.module'
+import { PurchaseTermFilesService } from './purchase-term-files.service'
+import { PurchaseTermHaiLinhController } from './purchase-term-hai-linh.controller'
+import { PurchaseTermHaiLinhService } from './purchase-term-hai-linh.service'
 import { CommercialPaymentsModule } from 'src/modules/purchases/commercial-payments/commercial-payments.module'
 import { GoodsReceiptPostingService } from 'src/modules/inventory/goods-receipt-posting.service'
 import { InventoryCoreService } from 'src/modules/inventory/inventory-core.service'
+import { SalesWarehouseScopeService } from 'src/modules/sales/sales-warehouse-scope.service'
 
 @Module({
-    imports: [PrismaModule, VcbFxRatesModule, EnvironmentTaxesModule, UploadModule, CommercialPaymentsModule],
+    imports: [PrismaModule, VcbFxRatesModule, EnvironmentTaxesModule, UploadModule, GoogleDriveModule, CommercialPaymentsModule],
     controllers: [
         PurchaseTermOrdersController,
         PurchaseTermOrderDocumentsController,
         PurchaseTermFlowDocumentsController,
         PurchaseTermDossierController,
+        PurchaseTermHaiLinhController,
         PurchaseTermReceiptsController,
         PurchaseTermPricingController,
         PurchaseTermCostLayerController,
@@ -42,10 +48,13 @@ import { InventoryCoreService } from 'src/modules/inventory/inventory-core.servi
         PurchaseTermLogisticsCostsController,
     ],
     providers: [
+        SalesWarehouseScopeService,
         PurchaseTermOrdersService,
         PurchaseTermOrderDocumentsService,
         PurchaseTermFlowDocumentsService,
         PurchaseTermDossierService,
+        PurchaseTermFilesService,
+        PurchaseTermHaiLinhService,
         PurchaseTermReceiptsService,
         PurchaseTermPricingService,
         PurchaseTermCostLayerService,

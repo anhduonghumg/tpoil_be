@@ -18,6 +18,9 @@ import {
 import { NotificationOutboxService } from 'src/modules/notifications/notification-outbox.service';
 import { PURCHASE_NOTIFICATION_EVENTS } from 'src/modules/notifications/notification-events';
 import { GoodsReceiptPostingService } from 'src/modules/inventory/goods-receipt-posting.service';
+import { commercialPaymentTotals, OPEN_ITEM_WITH_PREPAY } from '../commercial-payments/order-payment-totals';
+import { COMMERCIAL_LOT_FLOW } from 'src/modules/workflow/flows/commercial-lot.flow';
+import { openWorkflowTasks } from 'src/modules/workflow/open-tasks';
 
 const detailInclude = Prisma.validator<Prisma.PurchaseOrderInclude>()({
   supplier: { select: { id: true, code: true, name: true, taxCode: true, bankAccountNo: true } },
@@ -35,7 +38,8 @@ const detailInclude = Prisma.validator<Prisma.PurchaseOrderInclude>()({
     where: { status: { not: SupplierInvoiceStatus.VOIDED } },
     orderBy: { invoiceDate: 'asc' },
     include: {
-      openItem: true,
+      // Bút trừ tiền trả trước theo đơn để biết phần tiền đã chi còn chờ hóa đơn.
+      openItem: OPEN_ITEM_WITH_PREPAY,
       lines: {
         select: {
           id: true,
@@ -61,6 +65,9 @@ const detailInclude = Prisma.validator<Prisma.PurchaseOrderInclude>()({
       },
     },
   },
+  // Bộ hồ sơ 4 mục (cùng bảng với hồ sơ TERM).
+  termDossierItems: true,
+  termDossierFiles: { orderBy: { createdAt: 'asc' } },
   commercialLotWithdrawals: {
     orderBy: [{ withdrawalDate: 'desc' }, { createdAt: 'desc' }],
     include: {
@@ -109,53 +116,56 @@ export class CommercialLotsService {
       orderedQty,
       invoicedQty,
       withdrawnQty,
-      remainingToWithdraw: Math.max(invoicedQty - withdrawnQty, 0),
+      /** Còn phải rút theo số đặt (kể cả phần chưa có hóa đơn). */
+      remainingToWithdraw: Math.max(orderedQty - withdrawnQty, 0),
+      /** Đã có hóa đơn nhưng chưa rút: phần rút được khi hóa đơn đã trả đủ. */
+      withdrawableQty: Math.max(invoicedQty - withdrawnQty, 0),
+      /** Chưa có hóa đơn. */
+      uninvoicedQty: Math.max(orderedQty - invoicedQty, 0),
       accountingValue,
     };
   }
 
-  private paymentTotals(order: any) {
-    const postedInvoices = (order.supplierInvoices ?? []).filter(
+  private postedInvoices(order: any) {
+    return (order.supplierInvoices ?? []).filter(
       (invoice: any) => invoice.status === SupplierInvoiceStatus.POSTED,
     );
-    const payableAmount = postedInvoices.reduce(
-      (sum: number, invoice: any) =>
-        sum + Number(invoice.openItem?.originalAmount ?? invoice.totalAmount ?? 0),
-      0,
-    );
-    const outstandingAmount = postedInvoices.reduce(
-      (sum: number, invoice: any) =>
-        sum + Number(invoice.openItem?.outstandingAmount ?? invoice.totalAmount ?? 0),
-      0,
-    );
-    return {
-      payableAmount,
-      paidAmount: Math.max(payableAmount - outstandingAmount, 0),
-      outstandingAmount,
-      isPaid:
-        postedInvoices.length > 0 &&
-        postedInvoices.every(
-          (invoice: any) => invoice.openItem?.status === PayableOpenItemStatus.SETTLED,
-        ),
-    };
   }
 
+  /** Số tiền của đơn: dùng chung với mua lẻ (xem order-payment-totals.ts). */
+  private paymentTotals(order: any) {
+    return commercialPaymentTotals(order);
+  }
+
+  /**
+   * Thứ tự bước: Duyệt → Thanh toán → Hóa đơn → Rút lô. Phần nào đã có hóa đơn và đã trả đủ thì
+   * rút được ngay, nên "Sẵn sàng rút / Đang rút" ưu tiên hơn các bước đang dở của phần còn lại.
+   */
   private lifecycle(order: any) {
     if (order.status === PurchaseOrderStatus.CANCELLED) return 'CANCELLED';
     if (order.status === PurchaseOrderStatus.DRAFT) return 'PENDING_APPROVAL';
 
-    const postedInvoices = (order.supplierInvoices ?? []).filter(
-      (invoice: any) => invoice.status === SupplierInvoiceStatus.POSTED,
-    );
-    if (!postedInvoices.length) return 'PENDING_INVOICE';
-    const payment = this.paymentTotals(order);
-    if (!payment.isPaid) return 'PENDING_PAYMENT';
-
+    const postedInvoices = this.postedInvoices(order);
     const totals = this.quantityTotals(order);
-    if (totals.remainingToWithdraw <= 0 && totals.invoicedQty >= totals.orderedQty)
+    const payment = this.paymentTotals(order);
+    // Cùng điều kiện với tạo phiếu rút: mọi hóa đơn đã ghi sổ đều đã trả đủ.
+    const invoicesSettled =
+      postedInvoices.length > 0 &&
+      postedInvoices.every(
+        (invoice: any) => invoice.openItem?.status === PayableOpenItemStatus.SETTLED,
+      );
+
+    if (
+      postedInvoices.length > 0 &&
+      totals.withdrawableQty <= 0 &&
+      totals.invoicedQty >= totals.orderedQty
+    )
       return 'COMPLETED';
-    if (totals.withdrawnQty > 0) return 'WITHDRAWING';
-    return 'READY_TO_WITHDRAW';
+    if (invoicesSettled && totals.withdrawableQty > 0)
+      return totals.withdrawnQty > 0 ? 'WITHDRAWING' : 'READY_TO_WITHDRAW';
+    if (!payment.isPaid) return 'PENDING_PAYMENT';
+    if (totals.invoicedQty < totals.orderedQty) return 'PENDING_INVOICE';
+    return 'PENDING_PAYMENT';
   }
 
   private mapOrder(order: any) {
@@ -167,9 +177,14 @@ export class CommercialLotsService {
     };
   }
 
-  async list(query: ListCommercialLotsQueryDto) {
+  /**
+   * Danh sách đơn lô kèm số đếm từng tab. Trạng thái đơn tính từ chứng từ nên lọc trong bộ nhớ
+   * (số đơn lô nhỏ). Tab "Cần xử lý" (MINE) = đơn có việc đang mở của phòng người đang xem.
+   */
+  async list(query: ListCommercialLotsQueryDto, departments: string[] = []) {
     const page = Math.max(query.page ?? 1, 1);
     const limit = Math.min(Math.max(query.limit ?? 20, 1), 100);
+    const keyword = query.keyword?.trim();
     const where: Prisma.PurchaseOrderWhereInput = {
       orderType: PurchaseOrderType.LOT,
       bizType: 'COMMERCIAL',
@@ -178,48 +193,47 @@ export class CommercialLotsService {
         gte: query.dateFrom ? new Date(query.dateFrom) : undefined,
         lte: query.dateTo ? new Date(`${query.dateTo}T23:59:59.999Z`) : undefined,
       },
-      ...(query.keyword?.trim()
+      ...(keyword
         ? {
             OR: [
-              { orderNo: { contains: query.keyword.trim(), mode: 'insensitive' } },
-              {
-                supplier: {
-                  name: { contains: query.keyword.trim(), mode: 'insensitive' },
-                },
-              },
+              { orderNo: { contains: keyword, mode: 'insensitive' } },
+              { supplier: { code: { contains: keyword, mode: 'insensitive' } } },
+              { supplier: { name: { contains: keyword, mode: 'insensitive' } } },
+              { lines: { some: { product: { code: { contains: keyword, mode: 'insensitive' } } } } },
             ],
           }
         : {}),
     };
-    if (query.lifecycle) {
-      const rows = await this.prisma.purchaseOrder.findMany({
-        where,
-        include: detailInclude,
-        orderBy: [{ orderDate: 'desc' }, { createdAt: 'desc' }],
-        take: 1000,
-      });
-      const matching = rows
-        .map((row) => this.mapOrder(row))
-        .filter((item) => item.lifecycle === query.lifecycle);
-      return {
-        items: matching.slice((page - 1) * limit, page * limit),
-        total: matching.length,
-        page,
-        limit,
-      };
-    }
+    const rows = await this.prisma.purchaseOrder.findMany({
+      where,
+      include: detailInclude,
+      orderBy: [{ orderDate: 'desc' }, { createdAt: 'desc' }],
+      take: 1000,
+    });
+    // Việc của phòng mình lên trước để cột "Việc tiếp theo" chỉ đúng việc cần làm.
+    const tasks = await openWorkflowTasks(this.prisma, COMMERCIAL_LOT_FLOW, rows.map((row) => row.id), departments);
+    const items = rows.map((row) => ({ ...this.mapOrder(row), openTasks: tasks.get(row.id) ?? [] }));
 
-    const [rows, total] = await this.prisma.$transaction([
-      this.prisma.purchaseOrder.findMany({
-        where,
-        include: detailInclude,
-        orderBy: [{ orderDate: 'desc' }, { createdAt: 'desc' }],
-        skip: (page - 1) * limit,
-        take: limit,
-      }),
-      this.prisma.purchaseOrder.count({ where }),
-    ]);
-    return { items: rows.map((row) => this.mapOrder(row)), total, page, limit };
+    const mine = (item: (typeof items)[number]) =>
+      item.openTasks.some((task) => departments.includes(task.departmentKey));
+    const isWithdraw = (item: (typeof items)[number]) =>
+      item.lifecycle === 'READY_TO_WITHDRAW' || item.lifecycle === 'WITHDRAWING';
+    const counts: Record<string, number> = { ALL: items.length, MINE: items.filter(mine).length, WITHDRAW: items.filter(isWithdraw).length };
+    for (const item of items) counts[item.lifecycle] = (counts[item.lifecycle] ?? 0) + 1;
+
+    const matching = items.filter((item) => {
+      if (!query.lifecycle || query.lifecycle === 'ALL') return true;
+      if (query.lifecycle === 'MINE') return mine(item);
+      if (query.lifecycle === 'WITHDRAW') return isWithdraw(item);
+      return item.lifecycle === query.lifecycle;
+    });
+    return {
+      items: matching.slice((page - 1) * limit, page * limit),
+      total: matching.length,
+      page,
+      limit,
+      counts,
+    };
   }
 
   async detail(id: string) {
@@ -228,7 +242,8 @@ export class CommercialLotsService {
       include: detailInclude,
     });
     if (!order) throw new NotFoundException('COMMERCIAL_LOT_PURCHASE_NOT_FOUND');
-    return this.mapOrder(order);
+    const tasks = await openWorkflowTasks(this.prisma, COMMERCIAL_LOT_FLOW, [order.id]);
+    return { ...this.mapOrder(order), openTasks: tasks.get(order.id) ?? [] };
   }
 
   async listWithdrawals(query: ListLotWithdrawalsQueryDto) {
@@ -432,6 +447,35 @@ export class CommercialLotsService {
         },
         select: { id: true },
       });
+
+      // Kho xác nhận rút hàng về kho: báo người làm kho, việc đóng khi kho xác nhận hoặc hủy phiếu.
+      const destWarehouses = await tx.warehouse.findMany({
+        where: { id: { in: destinationWarehouseIds as string[] } },
+        select: { code: true, name: true },
+      });
+      const totalQty = dto.lines.reduce((sum, line) => sum + Number(line.actualQty || 0), 0);
+      await this.notificationOutbox.emit(
+        {
+          eventType: PURCHASE_NOTIFICATION_EVENTS.WITHDRAWAL_CONFIRM_REQUESTED,
+          aggregateType: 'COMMERCIAL_PURCHASE_WITHDRAWAL',
+          aggregateId: withdrawal.id,
+          dedupeKey: `${PURCHASE_NOTIFICATION_EVENTS.WITHDRAWAL_CONFIRM_REQUESTED}:${withdrawal.id}`,
+          payload: {
+            entityType: 'COMMERCIAL_PURCHASE',
+            entityId: order.id,
+            workItemSourceType: 'COMMERCIAL_PURCHASE_WITHDRAWAL',
+            workItemSourceId: withdrawal.id,
+            orderNo: order.orderNo,
+            withdrawalNo,
+            qtyText: `${totalQty.toLocaleString('vi-VN')} lít`,
+            warehouseCode: destWarehouses.map((w) => w.code || w.name).join(', '),
+            actionRequired: true,
+            recipientPermissionCodes: ['operations.warehouse.manage'],
+            excludeUserIds: actorId ? [actorId] : [],
+          },
+        },
+        tx,
+      );
       return withdrawal.id;
     });
     return this.detailWithdrawal(id);
@@ -571,6 +615,10 @@ export class CommercialLotsService {
           payload: {
             entityType: 'COMMERCIAL_PURCHASE',
             entityId: purchaseOrderId,
+            // Đóng việc "xác nhận phiếu rút" của người làm kho.
+            workItemSourceType: 'COMMERCIAL_PURCHASE_WITHDRAWAL',
+            workItemSourceId: withdrawal.id,
+            resolvedActions: ['CONFIRM_LOT_WITHDRAWAL'],
             orderNo: withdrawal.purchaseOrder.orderNo,
             withdrawalNo: withdrawal.withdrawalNo,
             warehouseCode: Array.from(
@@ -621,6 +669,9 @@ export class CommercialLotsService {
             payload: {
               entityType: 'COMMERCIAL_PURCHASE',
               entityId: purchaseOrderId,
+              workItemSourceType: 'COMMERCIAL_PURCHASE_WITHDRAWAL',
+              workItemSourceId: withdrawal.id,
+              resolvedActions: ['CONFIRM_LOT_WITHDRAWAL'],
               orderNo: withdrawal.purchaseOrder.orderNo,
               withdrawalNo: withdrawal.withdrawalNo,
               recipientUserIds: withdrawal.purchaseOrder.createdById

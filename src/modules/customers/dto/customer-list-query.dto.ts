@@ -16,6 +16,22 @@ export class CustomerListQueryDto {
     keyword?: string
 
     @IsOptional()
+    @IsString()
+    code?: string
+
+    @IsOptional()
+    @IsString()
+    name?: string
+
+    @IsOptional()
+    @IsString()
+    taxCode?: string
+
+    @IsOptional()
+    @IsString()
+    billingAddress?: string
+
+    @IsOptional()
     @IsEnum(PartyType)
     partyType?: PartyType
 

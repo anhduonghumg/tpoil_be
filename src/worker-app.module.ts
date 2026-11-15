@@ -15,6 +15,7 @@ import { PriceBulletinsWorkerModule } from './modules/price-bulletins/price-bull
 import { SupplierInvoicesWorkerModule } from './modules/purchases/supplier-invoices/supplier-invoices.worker.module'
 import { PurchaseOrdersWorkerModule } from './modules/purchases/purchase-orders/purchase-orders.worker.module'
 import { NotificationsModule } from './modules/notifications/notifications.module'
+import { WorkflowWorkerModule } from './modules/workflow/workflow.worker.module'
 
 @Module({
     imports: [
@@ -34,6 +35,7 @@ import { NotificationsModule } from './modules/notifications/notifications.modul
         PriceBulletinsWorkerModule,
         PurchaseOrdersWorkerModule,
         NotificationsModule,
+        WorkflowWorkerModule,
     ],
 })
 export class WorkerModule {}

@@ -144,6 +144,12 @@ export class GoogleDriveService {
         }
     }
 
+    /** Đưa vào thùng rác (Drive giữ 30 ngày, khôi phục được), không xóa hẳn. */
+    async trashFile(fileId: string) {
+        if (!fileId) throw new BadRequestException('fileId is required')
+        await this.drive.files.update({ fileId, requestBody: { trashed: true }, supportsAllDrives: true })
+    }
+
     async deleteFile(fileId: string) {
         if (!fileId) throw new BadRequestException('fileId is required')
         await this.drive.files.delete({ fileId, supportsAllDrives: true })

@@ -8,6 +8,7 @@ import {
     PaymentPlanStatus,
     Prisma,
     PurchaseBizType,
+    PurchaseOrderStatus,
     PurchaseOrderType,
     SupplierInvoiceStatus,
     TermPaymentRequestStatus,
@@ -21,10 +22,13 @@ import {
     RecordCommercialPaymentDto,
 } from './dto/commercial-payment.dto'
 import { PaymentPlansService } from './payment-plans.service'
+import { applyOrderPrepayments, orderPayableAmount, reversePrepayment } from './order-prepayments'
 
 /**
- * Invoice-based payment requests shared by both commercial purchase types
- * (LOT and SINGLE). TERM orders use their own document-based flow.
+ * Payment requests shared by both commercial purchase types (LOT and SINGLE): order-based, they run
+ * before the supplier invoice and prepayments are applied to invoice payables later (see
+ * order-prepayments.ts). Legacy invoice-based requests keep working. TERM orders use their own flow.
+ * Commercial vs TERM requests are told apart by `purchaseOrder.bizType`, not by the invoice link.
  */
 @Injectable()
 export class CommercialPaymentsService {
@@ -44,7 +48,6 @@ export class CommercialPaymentsService {
     async listPaymentRequests() {
         const requests = await this.prisma.purchaseTermPaymentRequest.findMany({
             where: {
-                supplierInvoiceId: { not: null },
                 purchaseOrder: { bizType: PurchaseBizType.COMMERCIAL },
             },
             orderBy: [{ updatedAt: 'desc' }, { createdAt: 'desc' }],
@@ -55,6 +58,7 @@ export class CommercialPaymentsService {
                         orderNo: true,
                         orderType: true,
                         supplier: { select: { code: true, name: true } },
+                        lines: { select: { orderedQty: true } },
                     },
                 },
                 supplierInvoice: {
@@ -83,11 +87,16 @@ export class CommercialPaymentsService {
             )
             return {
                 ...request,
-                quantity:
-                    request.supplierInvoice?.lines.reduce(
-                        (sum, line) => sum.plus(line.actualQty ?? 0),
-                        new Prisma.Decimal(0),
-                    ) ?? new Prisma.Decimal(0),
+                // Đề nghị theo hóa đơn lấy SL hóa đơn; đề nghị theo đơn (đơn lô) lấy SL đặt của đơn.
+                quantity: request.supplierInvoice
+                    ? request.supplierInvoice.lines.reduce(
+                          (sum, line) => sum.plus(line.actualQty ?? 0),
+                          new Prisma.Decimal(0),
+                      )
+                    : request.purchaseOrder.lines.reduce(
+                          (sum, line) => sum.plus(line.orderedQty),
+                          new Prisma.Decimal(0),
+                      ),
                 paidAmount,
                 remainingAmount: request.amountVnd.minus(paidAmount),
             }
@@ -111,9 +120,33 @@ export class CommercialPaymentsService {
                 supplierInvoices: {
                     include: { openItem: true, paymentRequests: true },
                 },
+                lines: { select: { orderedQty: true, unitPrice: true, discountAmount: true, taxRate: true } },
             },
         })
         if (!order) throw new NotFoundException('COMMERCIAL_PURCHASE_NOT_FOUND')
+
+        const beneficiary = dto.beneficiaryBankAccountId
+            ? order.supplier.bankAccounts.find((item) => item.id === dto.beneficiaryBankAccountId)
+            : order.supplier.bankAccounts[0]
+        // A payment request is an approval document, not a bank transfer. Suppliers
+        // often provide their account later, so keep it optional here and require it
+        // only when the payment is returned/re-submitted for bank execution.
+        const beneficiaryAccountNo =
+            dto.beneficiaryAccountNo?.trim() ||
+            beneficiary?.accountNo ||
+            order.supplier.bankAccountNo?.trim()
+        const beneficiaryData = {
+            beneficiaryBankAccountId: beneficiary?.id ?? null,
+            beneficiaryAccountNo,
+            beneficiaryAccountName: beneficiary?.accountName ?? order.supplier.name,
+            beneficiaryBankName: beneficiary?.bankName ?? null,
+        }
+
+        // Đơn TM (lô và lẻ) đề nghị theo đơn, chạy trước hóa đơn. Chỉ còn đường theo hóa đơn khi
+        // màn cũ của đơn lẻ gửi kèm supplierInvoiceId.
+        if (order.orderType === PurchaseOrderType.LOT || !dto.supplierInvoiceId) {
+            return this.createOrderPaymentRequest(order, dto, beneficiaryData)
+        }
 
         const invoice = order.supplierInvoices.find((item) => item.id === dto.supplierInvoiceId)
         if (!invoice || invoice.status !== SupplierInvoiceStatus.POSTED || !invoice.openItem) {
@@ -129,28 +162,13 @@ export class CommercialPaymentsService {
         )
         if (existing) return existing
 
-        const beneficiary = dto.beneficiaryBankAccountId
-            ? order.supplier.bankAccounts.find((item) => item.id === dto.beneficiaryBankAccountId)
-            : order.supplier.bankAccounts[0]
-        const beneficiaryAccountNo =
-            dto.beneficiaryAccountNo?.trim() ||
-            beneficiary?.accountNo ||
-            order.supplier.bankAccountNo?.trim()
-        // A payment request is an approval document, not a bank transfer. Suppliers
-        // often provide their account after the invoice arrives, so keep it optional
-        // here and require it only when the payment is returned/re-submitted for bank
-        // execution.
-
         const data = {
             purchaseOrderId: order.id,
             supplierInvoiceId: invoice.id,
             requestNo: `${order.orderNo}-DNTT-${invoice.invoiceNo}`,
             requestDate: new Date(),
             supplierName: order.supplier.name,
-            beneficiaryBankAccountId: beneficiary?.id ?? null,
-            beneficiaryAccountNo,
-            beneficiaryAccountName: beneficiary?.accountName ?? order.supplier.name,
-            beneficiaryBankName: beneficiary?.bankName ?? null,
+            ...beneficiaryData,
             content: `Đề nghị thanh toán hóa đơn ${invoice.invoiceNo} của đơn ${order.orderNo}`,
             amountVnd: outstandingAmount,
             currency: invoice.currency,
@@ -185,6 +203,89 @@ export class CommercialPaymentsService {
         })
     }
 
+    /**
+     * Đơn TM (lô / lẻ): đề nghị thanh toán theo đơn, chạy riêng và đứng trước hóa đơn NCC. Lập được nhiều đợt;
+     * tổng các đợt chưa hủy không vượt số phải trả (tổng đơn, hoặc tổng hóa đơn nếu hóa đơn lớn hơn).
+     * Tiền chi xong tự trừ vào công nợ hóa đơn khi hóa đơn được ghi sổ.
+     */
+    private async createOrderPaymentRequest(
+        order: {
+            id: string
+            orderNo: string
+            status: PurchaseOrderStatus
+            supplier: { name: string }
+            lines: Parameters<typeof orderPayableAmount>[0]
+        },
+        dto: CreateCommercialPaymentRequestDto,
+        beneficiaryData: {
+            beneficiaryBankAccountId: string | null
+            beneficiaryAccountNo: string | undefined
+            beneficiaryAccountName: string
+            beneficiaryBankName: string | null
+        },
+    ) {
+        if (order.status === PurchaseOrderStatus.DRAFT || order.status === PurchaseOrderStatus.CANCELLED) {
+            throw new BadRequestException({
+                code: 'COMMERCIAL_PAYMENT_REQUEST_ORDER_NOT_APPROVED',
+                message: 'Đơn chưa duyệt hoặc đã hủy nên chưa lập đề nghị thanh toán được.',
+            })
+        }
+        return this.prisma.$transaction(async (tx) => {
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`ap-order:${order.id}`}))`
+            const [requests, invoices] = await Promise.all([
+                tx.purchaseTermPaymentRequest.findMany({
+                    where: { purchaseOrderId: order.id },
+                    select: { status: true, amountVnd: true, supplierInvoiceId: true },
+                }),
+                tx.supplierInvoice.findMany({
+                    where: { purchaseOrderId: order.id, status: SupplierInvoiceStatus.POSTED },
+                    select: { totalAmount: true },
+                }),
+            ])
+            const orderAmount = orderPayableAmount(order.lines)
+            const invoicedAmount = invoices.reduce((sum, item) => sum.plus(item.totalAmount), new Prisma.Decimal(0))
+            const payable = Prisma.Decimal.max(orderAmount, invoicedAmount)
+            const requested = requests
+                .filter((item) => item.status !== TermPaymentRequestStatus.CANCELLED)
+                .reduce((sum, item) => sum.plus(item.amountVnd), new Prisma.Decimal(0))
+            const available = payable.minus(requested)
+            if (available.lessThanOrEqualTo(0)) {
+                throw new BadRequestException({
+                    code: 'COMMERCIAL_PAYMENT_REQUEST_ORDER_FULLY_REQUESTED',
+                    message: 'Đơn đã đề nghị thanh toán đủ số tiền phải trả.',
+                })
+            }
+            const amount = dto.amountVnd == null ? available : new Prisma.Decimal(dto.amountVnd).toDecimalPlaces(0)
+            if (amount.greaterThan(available)) {
+                throw new BadRequestException({
+                    code: 'COMMERCIAL_PAYMENT_REQUEST_EXCEEDS_ORDER',
+                    message: `Số tiền đề nghị vượt phần còn chưa đề nghị của đơn (${available.toNumber().toLocaleString('vi-VN')} đ).`,
+                    availableAmount: available.toString(),
+                })
+            }
+            const sequence = requests.filter((item) => !item.supplierInvoiceId).length + 1
+            const request = await tx.purchaseTermPaymentRequest.create({
+                data: {
+                    purchaseOrderId: order.id,
+                    supplierInvoiceId: null,
+                    requestNo: `${order.orderNo}-DNTT-${String(sequence).padStart(2, '0')}`,
+                    requestDate: new Date(),
+                    supplierName: order.supplier.name,
+                    ...beneficiaryData,
+                    content: `Đề nghị thanh toán đơn ${order.orderNo}${sequence > 1 ? ` (đợt ${sequence})` : ''}`,
+                    amountVnd: amount,
+                    currency: 'VND',
+                    paymentDeadline: dto.paymentDeadline ? new Date(dto.paymentDeadline) : null,
+                    // Ngân hàng lập kế hoạch thanh toán trước, giám đốc duyệt đề nghị kèm kế hoạch.
+                    status: TermPaymentRequestStatus.PENDING_BANK_PLAN,
+                    note: dto.note?.trim() || null,
+                },
+            })
+            await this.paymentPlans.notifyRequestSent(tx, request.id, 'created')
+            return request
+        })
+    }
+
     async decidePaymentRequest(
         purchaseOrderId: string,
         requestId: string,
@@ -193,7 +294,7 @@ export class CommercialPaymentsService {
         actorId?: string | null,
     ) {
         const request = await this.prisma.purchaseTermPaymentRequest.findFirst({
-            where: { id: requestId, purchaseOrderId, supplierInvoiceId: { not: null } },
+            where: { id: requestId, purchaseOrderId, purchaseOrder: { bizType: PurchaseBizType.COMMERCIAL } },
         })
         if (!request) throw new NotFoundException('COMMERCIAL_PAYMENT_REQUEST_NOT_FOUND')
         // Giám đốc duyệt đề nghị kèm kế hoạch thanh toán của ngân hàng trong một lần.
@@ -206,7 +307,7 @@ export class CommercialPaymentsService {
         dto: PaymentRequestDecisionDto,
     ) {
         const request = await this.prisma.purchaseTermPaymentRequest.findFirst({
-            where: { id: requestId, purchaseOrderId, supplierInvoiceId: { not: null } },
+            where: { id: requestId, purchaseOrderId, purchaseOrder: { bizType: PurchaseBizType.COMMERCIAL } },
         })
         if (!request) throw new NotFoundException('COMMERCIAL_PAYMENT_REQUEST_NOT_FOUND')
         if (
@@ -242,7 +343,7 @@ export class CommercialPaymentsService {
         actorId?: string | null,
     ) {
         const request = await this.prisma.purchaseTermPaymentRequest.findFirst({
-            where: { id: requestId, supplierInvoiceId: { not: null } },
+            where: { id: requestId, purchaseOrder: { bizType: PurchaseBizType.COMMERCIAL } },
         })
         if (!request) throw new NotFoundException('COMMERCIAL_PAYMENT_REQUEST_NOT_FOUND')
         if (request.status !== TermPaymentRequestStatus.SUBMITTED)
@@ -309,29 +410,35 @@ export class CommercialPaymentsService {
     ) {
         return this.prisma.$transaction(async (tx) => {
             const initialRequest = await tx.purchaseTermPaymentRequest.findFirst({
-                where: { id: requestId, supplierInvoiceId: { not: null } },
+                where: { id: requestId, purchaseOrder: { bizType: PurchaseBizType.COMMERCIAL } },
                 include: { supplierInvoice: { include: { openItem: true } } },
             })
-            if (!initialRequest?.supplierInvoice?.openItem) {
+            // Đề nghị theo đơn (đơn lô) không gắn hóa đơn: tiền chi nằm ở đơn, trừ vào công nợ hóa đơn sau.
+            const orderLevel = !!initialRequest && !initialRequest.supplierInvoiceId
+            if (!initialRequest || (!orderLevel && !initialRequest.supplierInvoice?.openItem)) {
                 throw new NotFoundException('COMMERCIAL_PAYMENT_REQUEST_NOT_FOUND')
             }
 
-            // Payments for the same invoice must be serialized so the payable balance cannot
-            // be settled twice by simultaneous payment requests.
-            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`ap:${initialRequest.supplierInvoice.openItem.id}`}))`
+            // Payments for the same invoice (or the same order, for order-based requests) must be
+            // serialized so the payable balance cannot be settled twice by simultaneous payments.
+            if (orderLevel) {
+                await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`ap-order:${initialRequest.purchaseOrderId}`}))`
+            } else {
+                await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`ap:${initialRequest.supplierInvoice!.openItem!.id}`}))`
+            }
 
             // Cùng khóa với lập / điều chỉnh kế hoạch: không chi khi kế hoạch đang được sửa.
             await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`payreq:${requestId}`}))`
 
             const request = await tx.purchaseTermPaymentRequest.findFirst({
-                where: { id: requestId, supplierInvoiceId: { not: null } },
+                where: { id: requestId, purchaseOrder: { bizType: PurchaseBizType.COMMERCIAL } },
                 include: {
                     payments: true,
                     supplierInvoice: { include: { openItem: true } },
                     plan: { include: { lines: true } },
                 },
             })
-            if (!request?.supplierInvoice?.openItem)
+            if (!request || (!orderLevel && !request.supplierInvoice?.openItem))
                 throw new NotFoundException('COMMERCIAL_PAYMENT_REQUEST_NOT_FOUND')
             if (
                 request.status !== TermPaymentRequestStatus.APPROVED &&
@@ -404,8 +511,8 @@ export class CommercialPaymentsService {
             const amount = new Prisma.Decimal(dto.amountVnd)
             if (amount.greaterThan(remaining))
                 throw new BadRequestException('PAYMENT_AMOUNT_EXCEEDS_REMAINING')
-            const openItem = request.supplierInvoice.openItem
-            if (amount.greaterThan(openItem.outstandingAmount)) {
+            const openItem = orderLevel ? null : request.supplierInvoice!.openItem!
+            if (openItem && amount.greaterThan(openItem.outstandingAmount)) {
                 throw new BadRequestException('PAYMENT_AMOUNT_EXCEEDS_INVOICE_OUTSTANDING')
             }
             const paidAt = new Date(dto.paidAt)
@@ -447,26 +554,31 @@ export class CommercialPaymentsService {
                     },
                 })
             }
-            const outstandingAmount = new Prisma.Decimal(openItem.outstandingAmount).minus(amount)
-            await tx.payableLedgerEntry.create({
-                data: {
-                    openItemId: openItem.id,
-                    type: PayableEntryType.PAYMENT,
-                    amountDelta: amount.negated(),
-                    idempotencyKey: `commercial-payment:${payment.id}`,
-                    effectiveAt: paidAt,
-                },
-            })
-            await tx.payableOpenItem.update({
-                where: { id: openItem.id },
-                data: {
-                    outstandingAmount,
-                    status: outstandingAmount.isZero()
-                        ? PayableOpenItemStatus.SETTLED
-                        : PayableOpenItemStatus.PARTIALLY_SETTLED,
-                    version: { increment: 1 },
-                },
-            })
+            if (openItem) {
+                const outstandingAmount = new Prisma.Decimal(openItem.outstandingAmount).minus(amount)
+                await tx.payableLedgerEntry.create({
+                    data: {
+                        openItemId: openItem.id,
+                        type: PayableEntryType.PAYMENT,
+                        amountDelta: amount.negated(),
+                        idempotencyKey: `commercial-payment:${payment.id}`,
+                        effectiveAt: paidAt,
+                    },
+                })
+                await tx.payableOpenItem.update({
+                    where: { id: openItem.id },
+                    data: {
+                        outstandingAmount,
+                        status: outstandingAmount.isZero()
+                            ? PayableOpenItemStatus.SETTLED
+                            : PayableOpenItemStatus.PARTIALLY_SETTLED,
+                        version: { increment: 1 },
+                    },
+                })
+            } else {
+                // Chi trước theo đơn: trừ ngay vào hóa đơn đã ghi sổ còn nợ, phần dư chờ hóa đơn sau.
+                await applyOrderPrepayments(tx, request.purchaseOrderId)
+            }
             const nextPaid = paid.plus(amount)
             const updated = await tx.purchaseTermPaymentRequest.update({
                 where: { id: request.id },
@@ -519,25 +631,31 @@ export class CommercialPaymentsService {
     async removePayment(requestId: string, paymentId: string, reason: string, actorId?: string | null) {
         return this.prisma.$transaction(async (tx) => {
             const initial = await tx.purchaseTermPaymentRequest.findFirst({
-                where: { id: requestId, supplierInvoiceId: { not: null } },
+                where: { id: requestId, purchaseOrder: { bizType: PurchaseBizType.COMMERCIAL } },
                 include: { supplierInvoice: { include: { openItem: true } } },
             })
-            if (!initial?.supplierInvoice?.openItem) throw new NotFoundException('COMMERCIAL_PAYMENT_REQUEST_NOT_FOUND')
+            const orderLevel = !!initial && !initial.supplierInvoiceId
+            if (!initial || (!orderLevel && !initial.supplierInvoice?.openItem))
+                throw new NotFoundException('COMMERCIAL_PAYMENT_REQUEST_NOT_FOUND')
             // Cùng thứ tự khóa với recordPayment.
-            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`ap:${initial.supplierInvoice.openItem.id}`}))`
+            if (orderLevel) {
+                await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`ap-order:${initial.purchaseOrderId}`}))`
+            } else {
+                await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`ap:${initial.supplierInvoice!.openItem!.id}`}))`
+            }
             await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`payreq:${requestId}`}))`
 
             const request = await tx.purchaseTermPaymentRequest.findFirst({
-                where: { id: requestId, supplierInvoiceId: { not: null } },
+                where: { id: requestId, purchaseOrder: { bizType: PurchaseBizType.COMMERCIAL } },
                 include: {
                     payments: { include: { reconciliations: { where: { reversedAt: null }, select: { id: true } } } },
                     supplierInvoice: { include: { openItem: true } },
                     plan: { include: { lines: true } },
                 },
             })
-            const openItem = request?.supplierInvoice?.openItem
+            const openItem = request?.supplierInvoice?.openItem ?? null
             const payment = request?.payments.find((item) => item.id === paymentId)
-            if (!request || !openItem || !payment) throw new NotFoundException('COMMERCIAL_PAYMENT_NOT_FOUND')
+            if (!request || (!orderLevel && !openItem) || !payment) throw new NotFoundException('COMMERCIAL_PAYMENT_NOT_FOUND')
             if (payment.reconciliations.length) {
                 throw new BadRequestException({
                     code: 'COMMERCIAL_PAYMENT_RECONCILED',
@@ -546,34 +664,41 @@ export class CommercialPaymentsService {
             }
 
             const amount = new Prisma.Decimal(payment.amountVnd)
-            const ledgerEntry = await tx.payableLedgerEntry.findUnique({
-                where: { idempotencyKey: `commercial-payment:${payment.id}` },
-            })
-            await tx.payableLedgerEntry.create({
-                data: {
-                    openItemId: openItem.id,
-                    type: PayableEntryType.REVERSAL,
-                    amountDelta: amount,
-                    reversalOfId: ledgerEntry?.id ?? null,
-                    idempotencyKey: `commercial-payment:${payment.id}:reversal`,
-                    effectiveAt: new Date(),
-                },
-            })
-            const outstandingAmount = new Prisma.Decimal(openItem.outstandingAmount).plus(amount)
-            await tx.payableOpenItem.update({
-                where: { id: openItem.id },
-                data: {
-                    outstandingAmount,
-                    status: outstandingAmount.greaterThanOrEqualTo(openItem.originalAmount)
-                        ? PayableOpenItemStatus.OPEN
-                        : PayableOpenItemStatus.PARTIALLY_SETTLED,
-                    version: { increment: 1 },
-                },
-            })
+            if (openItem) {
+                const ledgerEntry = await tx.payableLedgerEntry.findUnique({
+                    where: { idempotencyKey: `commercial-payment:${payment.id}` },
+                })
+                await tx.payableLedgerEntry.create({
+                    data: {
+                        openItemId: openItem.id,
+                        type: PayableEntryType.REVERSAL,
+                        amountDelta: amount,
+                        reversalOfId: ledgerEntry?.id ?? null,
+                        idempotencyKey: `commercial-payment:${payment.id}:reversal`,
+                        effectiveAt: new Date(),
+                    },
+                })
+                const outstandingAmount = new Prisma.Decimal(openItem.outstandingAmount).plus(amount)
+                await tx.payableOpenItem.update({
+                    where: { id: openItem.id },
+                    data: {
+                        outstandingAmount,
+                        status: outstandingAmount.greaterThanOrEqualTo(openItem.originalAmount)
+                            ? PayableOpenItemStatus.OPEN
+                            : PayableOpenItemStatus.PARTIALLY_SETTLED,
+                        version: { increment: 1 },
+                    },
+                })
+            } else {
+                // Chi theo đơn: trả lại công nợ các hóa đơn đã trừ bằng lần chi này.
+                await reversePrepayment(tx, request.purchaseOrderId, payment.id)
+            }
 
             // Bản ghi ghép đã hủy trước đó vẫn trỏ tới lần chi; nội dung của chúng đã nằm trong nhật ký.
             await tx.commercialPaymentReconciliation.deleteMany({ where: { paymentId: payment.id } })
             await tx.paymentRequestPayment.delete({ where: { id: payment.id } })
+            // Tiền trả trước còn dư của các lần chi khác của đơn bù vào chỗ vừa trả lại.
+            if (orderLevel) await applyOrderPrepayments(tx, request.purchaseOrderId)
 
             const remaining = request.payments.filter((item) => item.id !== payment.id)
             const planLine = request.plan?.lines.find((line) => line.id === payment.planLineId)

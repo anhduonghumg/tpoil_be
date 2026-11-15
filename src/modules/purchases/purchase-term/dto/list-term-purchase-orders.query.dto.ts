@@ -1,4 +1,4 @@
-import { IsEnum, IsOptional, IsString, IsUUID } from 'class-validator'
+import { IsEnum, IsOptional, IsString, IsUUID, IsIn } from 'class-validator'
 import { PaymentMode, PurchaseOrderStatus, PurchaseOrderType, TermPaymentRequestStatus } from '@prisma/client'
 
 export class ListTermPurchaseOrdersQueryDto {
@@ -33,6 +33,11 @@ export class ListTermPurchaseOrdersQueryDto {
     @IsOptional()
     @IsString()
     toDate?: string
+
+    /** Tab danh sách: OPEN = đang chạy (chưa hoàn tất, chưa hủy). */
+    @IsOptional()
+    @IsIn(['OPEN', 'COMPLETED', 'CANCELLED', 'ALL'])
+    scope?: 'OPEN' | 'COMPLETED' | 'CANCELLED' | 'ALL'
 
     @IsOptional()
     @IsString()

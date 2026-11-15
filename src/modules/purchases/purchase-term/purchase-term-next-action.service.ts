@@ -12,7 +12,6 @@ import {
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 
 export type TermPurchaseNextAction =
-    | 'APPROVE_ORDER'
     | 'CREATE_ORDER_DOCUMENT'
     | 'CREATE_PAYMENT_REQUEST'
     | 'CREATE_BANK_INSTRUCTION'

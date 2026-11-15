@@ -21,11 +21,12 @@ describe('Unissued invoice line details', () => {
         expect(result.itemCodes).toEqual(['DO', 'E10'])
     })
 
-    it('preserves decimal precision, transport fee and empty documents', () => {
+    it('preserves decimal precision, keeps transport fee out of the price and handles empty documents', () => {
+        // CPVC chỉ ghi nhận chuyến xe: giá hóa đơn = đơn giá − CK chốt, không cộng cước.
         const result = summarize([{ productCode: 'DO', qty: decimal('1.234'), unitPrice: decimal('20.15'), discountAmount: decimal('0.12'), transportFeeUnitPrice: decimal('0.25'), taxRate: null }])
-        expect(result.estimatedLines[0].netUnitPrice).toBe('20.28')
-        expect(result.estimatedLines[0].lineTotal).toBe('25.02552')
-        expect(result.estimatedGrandTotal).toBe('25.02552')
+        expect(result.estimatedLines[0].netUnitPrice).toBe('20.03')
+        expect(result.estimatedLines[0].lineTotal).toBe('24.71702')
+        expect(result.estimatedGrandTotal).toBe('24.71702')
         expect(summarize([])).toMatchObject({ estimatedLines: [], estimatedGrandTotal: '0' })
     })
 })

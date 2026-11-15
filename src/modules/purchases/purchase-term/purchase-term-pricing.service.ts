@@ -52,6 +52,9 @@ type ImportedPricingFields = {
     note?: string
 }
 
+/** Giới hạn của PurchasePricingSheetRow.calculatedValue (Decimal(18,6)). */
+const SHEET_VALUE_LIMIT = new Prisma.Decimal('1e12')
+
 @Injectable()
 export class PurchaseTermPricingService {
     constructor(
@@ -452,8 +455,8 @@ export class PurchaseTermPricingService {
      * =========================
      */
 
-    private async getOrderForPricing(orderId: string) {
-        const order = await this.prisma.purchaseOrder.findUnique({
+    private async getOrderForPricing(orderId: string, db: Prisma.TransactionClient = this.prisma) {
+        const order = await db.purchaseOrder.findUnique({
             where: {
                 id: orderId,
             },
@@ -617,6 +620,18 @@ export class PurchaseTermPricingService {
     private orderVatRate(order: any) {
         const rate = order?.lines?.find((line: any) => line.taxRate !== null && line.taxRate !== undefined)?.taxRate
         return rate === undefined || rate === null ? 8 : this.toNumber(rate)
+    }
+
+    /**
+     * Sửa thuế suất VAT trên bảng giá thì dòng đơn mua đi theo, để đơn đặt hàng, hóa đơn và lần mở
+     * bảng sau cùng một thuế suất.
+     */
+    private async syncOrderVatRate(tx: Prisma.TransactionClient, order: any, dto: CalculateTermPricingDto) {
+        if (dto.vatRate === undefined || dto.vatRate === null) return
+        const rate = Number(dto.vatRate)
+        if (!Number.isFinite(rate) || Math.abs(rate - this.orderVatRate(order)) < 0.0001) return
+        await tx.purchaseOrderLine.updateMany({ where: { purchaseOrderId: order.id }, data: { taxRate: new Prisma.Decimal(rate) } })
+        for (const line of order.lines ?? []) line.taxRate = new Prisma.Decimal(rate)
     }
 
     private async createStageBase(tx: Prisma.TransactionClient, runId: string, order: any, dto: CalculateTermPricingDto, stageType: PricingStageType) {
@@ -1042,7 +1057,7 @@ export class PurchaseTermPricingService {
             })
             const chargedValue = issue.valueDelta.plus(prior._sum.valueDelta ?? 0).negated()
             const chargedUnit = chargedValue.div(qty)
-            const delta = qty.mul(args.finalUnitCost.minus(chargedUnit))
+            const delta = qty.mul(args.finalUnitCost.minus(chargedUnit)).toDecimalPlaces(4)
             if (delta.isZero()) continue
 
             const idempotencyKey = `pricing:${args.runId}:issue:${issue.id}:revalue`
@@ -1106,7 +1121,7 @@ export class PurchaseTermPricingService {
                     const currentUnit = existing.remainingActualQty.isZero()
                         ? new Prisma.Decimal(0)
                         : existing.remainingValue.div(existing.remainingActualQty)
-                    const valueDelta = existing.remainingActualQty.mul(unitCost.minus(currentUnit))
+                    const valueDelta = existing.remainingActualQty.mul(unitCost.minus(currentUnit)).toDecimalPlaces(4)
                     // Điều chỉnh không đổi đơn giá (hoặc lô đã xuất hết): không có chênh lệch để ghi.
                     if (!valueDelta.isZero()) {
                         await tx.costLayerEntry.create({
@@ -1172,6 +1187,26 @@ export class PurchaseTermPricingService {
      * =========================
      */
 
+    /**
+     * Kiểu giá Hải Linh: ghi giá vốn chính thức vào các lô đã nhập (cùng logic bảng chính thức chuẩn).
+     * `postingKey` khác nhau cho mỗi lần chốt để đánh giá lại giá vốn khi chốt lại.
+     */
+    async postFinalCostLayers(tx: Prisma.TransactionClient, orderId: string, postingKey: string, stageId: string) {
+        const order = await tx.purchaseOrder.findUnique({
+            where: { id: orderId },
+            include: { receipts: { where: { status: 'CONFIRMED' }, orderBy: { receiptDate: 'asc' }, include: { lines: { include: { lot: true } } } } },
+        })
+        if (!order) throw new NotFoundException('TERM_PURCHASE_ORDER_NOT_FOUND')
+        const notStocked = order.receipts.filter((receipt) => !receipt.stockPostedAt)
+        if (notStocked.length) {
+            throw new BadRequestException({
+                code: 'TERM_RECEIPTS_NOT_STOCKED',
+                message: `Còn ${notStocked.length} phiếu giao nhận kho chưa nhập (${notStocked.map((r) => r.receiptNo).join(', ')}). Yêu cầu nhập kho và chờ kho xác nhận trước khi chốt giá chính thức.`,
+            })
+        }
+        await this.createCostLayers(tx, order, postingKey, stageId)
+    }
+
     async createEstimate(orderId: string, dto: CalculateTermPricingDto) {
         return this.createStage(orderId, dto, PricingStageType.ESTIMATE)
     }
@@ -1224,6 +1259,8 @@ export class PurchaseTermPricingService {
 
             await this.buildSheetRows(tx, stage.id)
 
+            await this.syncOrderVatRate(tx, order, dto)
+
             if (stageType === PricingStageType.FINAL) {
                 await this.createCostLayers(tx, order, run.id, stage.id)
 
@@ -1262,8 +1299,8 @@ export class PurchaseTermPricingService {
         })
     }
 
-    async getStageDetail(stageId: string) {
-        return this.prisma.purchasePricingStage.findUnique({
+    async getStageDetail(stageId: string, db: Prisma.TransactionClient = this.prisma) {
+        return db.purchasePricingStage.findUnique({
             where: {
                 id: stageId,
             },
@@ -1631,9 +1668,55 @@ export class PurchaseTermPricingService {
             isBold: true,
         })
 
+        // Cột giá trị của bảng tính là numeric(18,6): chỉ chứa được số dưới 10^12 (1.000 tỷ). Số lớn hơn gần như
+        // chắc là nhập nhầm (tỷ lệ %, số tiền thừa số 0…): báo rõ dòng nào thay vì để Postgres báo "numeric field overflow".
+        const tooLarge = rows.filter((row) => row.calculatedValue != null && new Prisma.Decimal(row.calculatedValue as Prisma.Decimal.Value).abs().greaterThanOrEqualTo(SHEET_VALUE_LIMIT))
+        if (tooLarge.length) {
+            const fmt = (value: unknown) => Number(value).toLocaleString('vi-VN', { maximumFractionDigits: 2 })
+            throw new BadRequestException({
+                code: 'PRICING_SHEET_VALUE_TOO_LARGE',
+                message: `Bảng giá có số quá lớn (từ 1.000 tỷ trở lên), kiểm tra lại số đã nhập:\n${tooLarge
+                    .map((row) => `- ${row.label}: ${fmt(row.calculatedValue)}${row.unit ? ` ${row.unit}` : ''}`)
+                    .join('\n')}`,
+            })
+        }
+
         await tx.purchasePricingSheetRow.createMany({
             data: rows,
         })
+    }
+
+    /** Sửa phiếu kiểu chuẩn: tính lại bảng giá trên bill và giá vốn trên lượng tồn thực nhận. */
+    async refreshStandardReceiptPricing(tx: Prisma.TransactionClient, orderId: string, receiptId: string, revision: number) {
+        const order = await this.getOrderForPricing(orderId, tx)
+        if (order.termProfile?.pricingMethod === 'HAI_LINH') return
+        const receipts = order.receipts.flatMap((receipt) => receipt.lines)
+        const sum = (pick: (line: (typeof receipts)[number]) => Prisma.Decimal | null) => receipts.reduce((total, line) => total.plus(pick(line) ?? 0), new Prisma.Decimal(0))
+        // Kiểu chuẩn: giá mua tính trên bill, lượng tồn tính trên thực tế lên bồn.
+        const billQty = sum((line) => line.billQty ?? line.actualQty)
+        const barrels = sum((line) => line.factoryBarrelQty)
+        for (const stageType of [PricingStageType.BILL_NORMALIZE, PricingStageType.FINAL]) {
+            const stage = order.pricingRuns.flatMap((run) => run.stages).find((stage) => stage.stageType === stageType)
+            if (!stage) continue
+            const snapshot = (stage.inputSnapshot ?? {}) as Record<string, any>
+            await tx.purchasePricingStage.update({ where: { id: stage.id }, data: {
+                tankQtyLiter: billQty,
+                billBarrelQty: barrels.greaterThan(0) ? barrels : undefined,
+                inputSnapshot: { ...snapshot, receiptRevision: { receiptId, revision, updatedAt: new Date().toISOString() } },
+            } })
+            for (const stageLine of stage.lines) {
+                const lines = receipts.filter((line) => line.purchaseOrderLineId === stageLine.purchaseOrderLineId)
+                if (!lines.length) continue
+                await tx.purchasePricingStageLine.update({ where: { id: stageLine.id }, data: {
+                    qtyActual: lines.reduce((total, line) => total.plus(line.billQty ?? line.actualQty), new Prisma.Decimal(0)),
+                    qtyV15: lines.reduce((total, line) => total.plus(line.v15Qty ?? 0), new Prisma.Decimal(0)),
+                } })
+            }
+            await this.recalculateStage(tx, stage.id)
+            await this.buildSheetRows(tx, stage.id)
+            await tx.purchasePricingRun.update({ where: { id: stage.runId }, data: { qtyActualTotal: sum((line) => line.actualQty), qtyV15Total: sum((line) => line.v15Qty) } })
+            if (stageType === PricingStageType.FINAL) await this.createCostLayers(tx, order, `${stage.runId}:receipt:${receiptId}:${revision}`, stage.id)
+        }
     }
 
     /** Số lượng Bảng sếp: cộng từ các phiếu giao nhận đã xác nhận, cả bill là phần mua của mình. */
@@ -1661,6 +1744,8 @@ export class PurchaseTermPricingService {
             billQtyV15: sumIfAll((line) => line.billQtyV15),
             tankQty: sum(tankOf),
             tankQtyV15: sumIfAll((line) => line.tankQtyV15),
+            // Hải Linh: quỹ bình ổn và chi phí khác tính theo số lượng được rút tạm tính của phiếu giao nhận.
+            feeQty: order.termProfile?.pricingMethod === 'HAI_LINH' ? sum((line) => line.temporaryWithdrawQty) : null,
             perOrderLine,
         }
     }
@@ -1674,11 +1759,11 @@ export class PurchaseTermPricingService {
     }
 
     /** Tỷ lệ hao hụt rút hàng mặc định: theo kho nhận của phiếu giao nhận và nhóm dầu/xăng của sản phẩm. */
-    private async defaultWithdrawLossRate(order: any) {
+    private async defaultWithdrawLossRate(order: any, db: Prisma.TransactionClient = this.prisma) {
         const warehouseId = order.receipts[0]?.warehouseId ?? order.lines[0]?.receivingWarehouseId
         const productGroup = this.fuelProductGroup(order.lines[0]?.product?.name)
         if (!warehouseId || !productGroup) return 0
-        const rate = await this.prisma.warehouseLossRate.findUnique({
+        const rate = await db.warehouseLossRate.findUnique({
             where: { warehouseId_productGroup: { warehouseId, productGroup } },
         })
         return rate ? Number(rate.withdrawLossRatePercent) : 0
@@ -1689,8 +1774,9 @@ export class PurchaseTermPricingService {
      * Phiếu đổi ngày bill (hoặc mới xác nhận / hủy) thì bảng sếp đã lưu tự lấy lại 11 ngày Platts T±5
      * quanh ngày mới, các ô nhập khác giữ nguyên. Trả về ngày mốc mới nếu có cập nhật.
      */
-    async refreshBossSheetPlatts(orderId: string): Promise<string | null> {
-        const order = await this.getOrderForPricing(orderId)
+    async refreshBossSheetPlatts(orderId: string, options: { tx?: Prisma.TransactionClient; refreshQuantities?: boolean } = {}): Promise<string | null> {
+        const db = options.tx ?? this.prisma
+        const order = await this.getOrderForPricing(orderId, db)
         // Bảng sếp đang dùng = bảng của lần tính giá mới nhất có bảng sếp.
         const run = [...(order.pricingRuns ?? [])]
             .sort((a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
@@ -1703,13 +1789,15 @@ export class PurchaseTermPricingService {
             .map((line: any) => (line.billDate ? (line.billDate as Date).toISOString().slice(0, 10) : null))
             .filter((day: string | null): day is string => !!day)
             .sort()
-        const anchor = billDates[0]
         const snapshot = (stage.inputSnapshot ?? {}) as Record<string, any>
-        if (!anchor || String(snapshot.billDate ?? '').slice(0, 10) === anchor) return null
+        const anchor = billDates[0] ?? (String(snapshot.billDate ?? '').slice(0, 10) || undefined)
+        const dateChanged = !!anchor && String(snapshot.billDate ?? '').slice(0, 10) !== anchor
+        if (!dateChanged && !options.refreshQuantities) return null
 
         const productId = order.lines?.[0]?.productId
         if (!productId) return null
-        const days = await findPlattsWindow(this.prisma, productId, anchor, 11, 5)
+        // Chỉ đổi lượng thì giữ nguyên giá/ngày đã nhập; đổi ngày bill mới lấy lại Platts.
+        const days = dateChanged ? await findPlattsWindow(db, productId, anchor!, 11, 5) : []
 
         const keep = (key: string) => (snapshot[key] === undefined || snapshot[key] === null ? undefined : Number(snapshot[key]))
         await this.createBossSheet(orderId, {
@@ -1734,16 +1822,16 @@ export class PurchaseTermPricingService {
             retailPriceV15VndPerLiter: keep('retailPriceV15VndPerLiter'),
             retailPriceDate: snapshot.retailPriceDate ?? undefined,
             note: stage.note ?? undefined,
-        } as TermBossSheetDto, run.id)
-        return anchor
+        } as TermBossSheetDto, run.id, options.tx)
+        return anchor ?? null
     }
 
     /**
      * Bảng sếp: chỉ cần phiếu giao nhận có bill nhà máy (số thùng, số lượng bill). Không phụ thuộc
      * bảng chính thức và không đổi trạng thái lần tính giá.
      */
-    async createBossSheet(orderId: string, dto: TermBossSheetDto, inRunId?: string) {
-        const order = await this.getOrderForPricing(orderId)
+    async createBossSheet(orderId: string, dto: TermBossSheetDto, inRunId?: string, tx?: Prisma.TransactionClient) {
+        const order = await this.getOrderForPricing(orderId, tx ?? this.prisma)
 
         if (order.status === PurchaseOrderStatus.CANCELLED) {
             throw new BadRequestException('PURCHASE_ORDER_CANCELLED')
@@ -1768,7 +1856,7 @@ export class PurchaseTermPricingService {
             vatRate: Number(dto.vatRate ?? 0),
             transportFeeVndPerLiter: Number(dto.transportFeeVndPerLiter ?? 0),
             storageFeeVndPerLiter: Number(dto.storageFeeVndPerLiter ?? 0),
-            withdrawLossRatePercent: Number(dto.withdrawLossRatePercent ?? (await this.defaultWithdrawLossRate(order))),
+            withdrawLossRatePercent: Number(dto.withdrawLossRatePercent ?? (await this.defaultWithdrawLossRate(order, tx ?? this.prisma))),
             retailPriceVndPerLiter: optional(dto.retailPriceVndPerLiter),
             retailPrice2VndPerLiter: optional(dto.retailPrice2VndPerLiter),
             retailPriceV15VndPerLiter: optional(dto.retailPriceV15VndPerLiter),
@@ -1777,7 +1865,7 @@ export class PurchaseTermPricingService {
         const rows = buildBossSheetRows(qty, input, result)
         const decimal = (value: number | null) => (value === null ? null : new Prisma.Decimal(value))
 
-        const stageId = await this.prisma.$transaction(async (tx) => {
+        const save = async (tx: Prisma.TransactionClient) => {
             // Tự cập nhật theo phiếu giao nhận: ghi đè đúng bảng sếp đang dùng, không mở lần tính giá mới.
             const runId =
                 inRunId ??
@@ -1889,8 +1977,9 @@ export class PurchaseTermPricingService {
             })
 
             return stage.id
-        })
+        }
 
-        return this.getStageDetail(stageId)
+        const stageId = tx ? await save(tx) : await this.prisma.$transaction(save)
+        return this.getStageDetail(stageId, tx ?? this.prisma)
     }
 }

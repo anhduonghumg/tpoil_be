@@ -29,6 +29,31 @@ describe('NotificationRecipientResolver', () => {
         expect(result.userIds).toEqual(['approver'])
     })
 
+    it('sends warehouse work to warehouse staff, not to the operations head who also holds warehouse rights', async () => {
+        const result = await resolver([
+            userWith('opsHead', ['operations.warehouse.manage', 'operations.charter.manage']),
+            userWith('warehouse', ['operations.warehouse.manage']),
+        ]).resolve({ recipientPermissionCodes: ['operations.warehouse.manage'] })
+        expect(result.userIds).toEqual(['warehouse'])
+    })
+
+    it('keeps notifying the operations head about ship work', async () => {
+        const result = await resolver([
+            userWith('opsHead', ['operations.warehouse.manage', 'operations.charter.manage']),
+            userWith('warehouse', ['operations.warehouse.manage']),
+        ]).resolve({ recipientPermissionCodes: ['operations.charter.manage'] })
+        expect(result.userIds).toEqual(['opsHead'])
+    })
+
+    it('gives the work item only to holders of actionPermissionCodes; other recipients are informed only', async () => {
+        const result = await resolver([
+            userWith('buyer', ['purchases.update']),
+            userWith('bank', ['banking.update']),
+        ]).resolve({ recipientUserIds: ['buyer'], recipientPermissionCodes: ['banking.update'], actionPermissionCodes: ['banking.update'] })
+        expect(result.userIds.sort()).toEqual(['bank', 'buyer'])
+        expect(result.actionUserIds).toEqual(['bank'])
+    })
+
     it('drops direct recipients who are no longer active users', async () => {
         const result = await resolver([userWith('sale', [])]).resolve({ recipientUserIds: ['sale', 'left-company'] })
         expect(result.userIds).toEqual(['sale'])

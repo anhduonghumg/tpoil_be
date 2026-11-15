@@ -1,6 +1,6 @@
 // src/modules/app/app-bootstrap.service.ts
 import { Injectable } from '@nestjs/common'
-import { PaymentPlanStatus, TermPaymentBatchItemStatus, TermPaymentRequestStatus } from '@prisma/client'
+import { PaymentPlanStatus, PurchaseBizType, TermPaymentBatchItemStatus, TermPaymentRequestStatus } from '@prisma/client'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { ContractsService } from '../contracts/contracts.service'
 import { AppBootstrapResponse } from './app-bootstrap.types'
@@ -54,7 +54,7 @@ export class AppBootstrapService {
                               plan: {
                                   status: PaymentPlanStatus.APPROVED,
                                   paymentRequest: {
-                                      supplierInvoiceId: null,
+                                      purchaseOrder: { bizType: PurchaseBizType.TERM },
                                       status: { in: [TermPaymentRequestStatus.APPROVED, TermPaymentRequestStatus.PARTIALLY_PAID] },
                                   },
                               },
@@ -63,7 +63,7 @@ export class AppBootstrapService {
                       }),
                       this.prisma.purchaseTermPaymentRequest.count({
                           where: {
-                              supplierInvoiceId: null,
+                              purchaseOrder: { bizType: PurchaseBizType.TERM },
                               plan: null,
                               status: { in: [TermPaymentRequestStatus.DRAFT, TermPaymentRequestStatus.SUBMITTED] },
                               batchItems: { none: { status: { in: ACTIVE_BATCH_ITEM_STATUSES } } },
@@ -74,7 +74,7 @@ export class AppBootstrapService {
             canSeePurchaseNotifications
                 ? this.prisma.purchaseTermPaymentRequest.count({
                     where: {
-                        supplierInvoiceId: null,
+                        purchaseOrder: { bizType: PurchaseBizType.TERM },
                         status: {
                               in: [TermPaymentRequestStatus.PAID, TermPaymentRequestStatus.PARTIALLY_PAID],
                           },
@@ -96,20 +96,20 @@ export class AppBootstrapService {
                       where: {
                           OR: [
                               { status: TermPaymentRequestStatus.PENDING_BANK_PLAN },
-                              { supplierInvoiceId: { not: null }, status: TermPaymentRequestStatus.APPROVED },
+                              { purchaseOrder: { bizType: PurchaseBizType.COMMERCIAL }, status: TermPaymentRequestStatus.APPROVED },
                           ],
                       },
                   })
                 : Promise.resolve(0),
             canSeePurchaseNotifications
                 ? this.prisma.purchaseTermPaymentRequest.count({
-                      where: { supplierInvoiceId: { not: null }, status: TermPaymentRequestStatus.APPROVED },
+                      where: { purchaseOrder: { bizType: PurchaseBizType.COMMERCIAL }, status: TermPaymentRequestStatus.APPROVED },
                   })
                 : Promise.resolve(0),
             canSeePurchaseNotifications
                 ? this.prisma.purchaseTermPaymentRequest.count({
                       where: {
-                          supplierInvoiceId: { not: null },
+                          purchaseOrder: { bizType: PurchaseBizType.COMMERCIAL },
                           status: { in: [TermPaymentRequestStatus.DIRECTOR_REJECTED, TermPaymentRequestStatus.BANK_RETURNED] },
                       },
                   })

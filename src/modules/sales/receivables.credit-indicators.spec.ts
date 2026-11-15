@@ -22,10 +22,12 @@ const customer = (overrides: Record<string, unknown> = {}) => ({
     ...overrides,
 })
 
-const entry = (type: ReceivableEntryType, amount: number, date: string) => ({
+const entry = (type: ReceivableEntryType, amount: number, date: string, reversalOfType?: ReceivableEntryType) => ({
     type,
     amountDelta: D(amount),
     effectiveAt: at(date),
+    reversalOf: reversalOfType ? { type: reversalOfType } : null,
+    allocationId: null as string | null,
 })
 
 function setup(options: {
@@ -89,7 +91,7 @@ describe('Chỉ số công nợ — phân loại bút toán', () => {
                 entry(ReceivableEntryType.OPEN, 500, '2026-09-02'),
                 entry(ReceivableEntryType.RECEIPT, -100, '2026-09-05'),
                 // Phân bổ nhầm khách rồi đảo lại: nợ quay về, không có lít hàng nào bán thêm.
-                entry(ReceivableEntryType.REVERSAL, 100, '2026-09-10'),
+                entry(ReceivableEntryType.REVERSAL, 100, '2026-09-10', ReceivableEntryType.RECEIPT),
             ],
         })
 
@@ -97,6 +99,60 @@ describe('Chỉ số công nợ — phân loại bút toán', () => {
 
         expect(r.debtIncrease).toBe('500')
         expect(r.collectedAmount).toBe('0')
+        expect(r.closingDebt).toBe('500')
+    })
+
+    it('hoàn tác giảm nợ hóa đơn không làm âm đã thu (THUYDUONG)', async () => {
+        const { service } = setup({
+            entries: [
+                entry(ReceivableEntryType.OPEN, 1_453_049_300, '2026-09-02'),
+                entry(ReceivableEntryType.CREDIT_NOTE, -919_282_900, '2026-09-05'),
+                entry(ReceivableEntryType.REVERSAL, 315_754_300, '2026-09-10', ReceivableEntryType.CREDIT_NOTE),
+            ],
+        })
+
+        const r = await row(service, '2026-09-01', '2026-09-15')
+
+        expect(r.collectedAmount).toBe('0')
+        expect(r.otherDecrease).toBe('603528600')
+        expect(r.debtIncrease).toBe('1453049300')
+        expect(r.closingDebt).toBe('849520700')
+        expect(D(r.openingDebt).plus(r.debtIncrease).minus(r.collectedAmount).minus(r.otherDecrease).toString())
+            .toBe(r.closingDebt)
+    })
+
+    it('đảo giảm nợ của kỳ trước vẫn thuộc giảm khác trong kỳ hiện tại', async () => {
+        const { service } = setup({
+            entries: [
+                entry(ReceivableEntryType.OPEN, 500, '2026-08-02'),
+                entry(ReceivableEntryType.CREDIT_NOTE, -100, '2026-08-05'),
+                entry(ReceivableEntryType.REVERSAL, 100, '2026-09-10', ReceivableEntryType.CREDIT_NOTE),
+            ],
+        })
+
+        const r = await row(service, '2026-09-01', '2026-09-15')
+
+        expect(r.openingDebt).toBe('400')
+        expect(r.collectedAmount).toBe('0')
+        expect(r.otherDecrease).toBe('-100')
+        expect(r.debtIncrease).toBe('0')
+        expect(r.closingDebt).toBe('500')
+    })
+
+    it('bút đảo thu thiếu liên kết bút gốc vẫn được nhận diện qua phân bổ', async () => {
+        const { service } = setup({
+            entries: [
+                entry(ReceivableEntryType.OPEN, 500, '2026-08-02'),
+                entry(ReceivableEntryType.RECEIPT, -100, '2026-08-05'),
+                { ...entry(ReceivableEntryType.REVERSAL, 100, '2026-09-10'), allocationId: 'reversed-allocation' },
+            ],
+        })
+
+        const r = await row(service, '2026-09-01', '2026-09-15')
+
+        expect(r.openingDebt).toBe('400')
+        expect(r.collectedAmount).toBe('-100')
+        expect(r.otherDecrease).toBe('0')
         expect(r.closingDebt).toBe('500')
     })
 
@@ -122,7 +178,7 @@ describe('Chỉ số công nợ — phân loại bút toán', () => {
                 entry(ReceivableEntryType.OPEN, 800, '2026-08-25'),
                 entry(ReceivableEntryType.OPEN, 400, '2026-09-04'),
                 entry(ReceivableEntryType.RECEIPT, -250, '2026-09-06'),
-                entry(ReceivableEntryType.REVERSAL, 50, '2026-09-08'),
+                entry(ReceivableEntryType.REVERSAL, 50, '2026-09-08', ReceivableEntryType.RECEIPT),
                 entry(ReceivableEntryType.CREDIT_NOTE, -30, '2026-09-09'),
             ],
         })

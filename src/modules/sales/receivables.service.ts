@@ -1579,7 +1579,16 @@ export class ReceivablesService {
                 },
                 include: {
                     customer: { select: { id: true, code: true, name: true, creditLimit: true, tempLimit: true, tempFrom: true, tempTo: true } },
-                    entries: { where: { effectiveAt: { lte: to } }, select: { effectiveAt: true, amountDelta: true, type: true } },
+                    entries: {
+                        where: { effectiveAt: { lte: to } },
+                        select: {
+                            effectiveAt: true,
+                            amountDelta: true,
+                            type: true,
+                            allocationId: true,
+                            reversalOf: { select: { type: true } },
+                        },
+                    },
                 },
             }),
             this.prisma.customerCollectionPlan.findMany({
@@ -1640,17 +1649,19 @@ export class ReceivablesService {
                  * Mỗi bút toán rơi vào đúng một cột, nên dòng luôn cộng khớp:
                  *   Đầu kỳ + Phát sinh − Đã thu − Giảm khác = Cuối kỳ.
                  *
-                 * Trước đây mọi bút toán dương đều bị tính là "Phát sinh nợ": đảo một khoản tiền
-                 * đã phân bổ (REVERSAL dương — nợ quay lại) thành ra doanh số mới, và "Đã thu"
-                 * vẫn giữ nguyên khoản đã bị đảo. REVERSAL mang hai nghĩa ngược dấu — dương là
-                 * hoàn tác tiền đã thu (ReceivablesService.reverseAllocation), âm là hủy khoản nợ
-                 * (hủy số dư đầu kỳ) — nên phải tách theo dấu chứ không theo loại.
+                 * REVERSAL dương có thể đảo tiền thu hoặc đảo giảm công nợ của hóa đơn.
+                 * Chỉ đảo RECEIPT mới trừ "Đã thu"; đảo CREDIT_NOTE thuộc "Giảm khác".
+                 * Bút đảo thu cũ thiếu liên kết bút gốc vẫn nhận diện được qua allocationId.
                  */
                 if (entry.type === ReceivableEntryType.OPEN) {
                     row.debtIncrease = row.debtIncrease.plus(amount)
                 } else if (entry.type === ReceivableEntryType.RECEIPT) {
                     row.collectedAmount = row.collectedAmount.minus(amount)
-                } else if (entry.type === ReceivableEntryType.REVERSAL && amount.greaterThan(0)) {
+                } else if (
+                    entry.type === ReceivableEntryType.REVERSAL &&
+                    (entry.reversalOf?.type === ReceivableEntryType.RECEIPT ||
+                        (!entry.reversalOf && entry.allocationId != null && amount.greaterThan(0)))
+                ) {
                     row.collectedAmount = row.collectedAmount.minus(amount)
                 } else {
                     row.otherDecrease = row.otherDecrease.minus(amount)

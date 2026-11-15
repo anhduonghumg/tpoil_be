@@ -1,5 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
-import { Prisma, PurchaseBizType, PurchaseShipmentStatus, TermTransportMode } from '@prisma/client'
+import { Prisma, PurchaseBizType, PurchaseShipmentStatus, ShipCharterOrderStatus, TermTransportMode } from '@prisma/client'
 import { randomUUID } from 'crypto'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { CreateTermShipmentDto, UpdateTermShipmentDto } from './dto/term-shipment.dto'
@@ -47,7 +47,7 @@ export class PurchaseTermShipmentsService {
         const order = await this.ensureTermOrder(purchaseOrderId)
         const transportMode = dto.transportMode ?? order.termProfile?.transportMode ?? TermTransportMode.SEA
 
-        return this.prisma.purchaseShipment.create({
+        const created = await this.prisma.purchaseShipment.create({
             data: {
                 purchaseOrderId,
                 shipmentNo: `SHP-${randomUUID().slice(0, 8).toUpperCase()}`,
@@ -71,13 +71,15 @@ export class PurchaseTermShipmentsService {
             },
             include: { lines: true },
         })
+        await this.syncDraftCharter(purchaseOrderId, created)
+        return created
     }
 
     async update(purchaseOrderId: string, shipmentId: string, dto: UpdateTermShipmentDto) {
         await this.ensureTermOrder(purchaseOrderId)
         await this.ensureShipment(purchaseOrderId, shipmentId)
 
-        return this.prisma.purchaseShipment.update({
+        const updated = await this.prisma.purchaseShipment.update({
             where: { id: shipmentId },
             data: {
                 transportMode: dto.transportMode,
@@ -92,6 +94,40 @@ export class PurchaseTermShipmentsService {
                 note: dto.note !== undefined ? dto.note?.trim() || null : undefined,
                 status: dto.status,
                 version: { increment: 1 },
+            },
+        })
+        await this.syncDraftCharter(purchaseOrderId, updated)
+        return updated
+    }
+
+    /**
+     * Mua hàng tự nhập chuyến tàu (tàu, cảng, ETD/ETA) thì đưa sang lệnh thuê tàu chưa xác nhận của đơn,
+     * để vận hành không phải nhập lại. Lệnh đã xác nhận giữ nguyên số của vận hành.
+     */
+    private async syncDraftCharter(
+        purchaseOrderId: string,
+        shipment: { id: string; vesselId: string | null; loadingPort: string | null; dischargePort: string | null; etd: Date | null; eta: Date | null; status: PurchaseShipmentStatus },
+    ) {
+        if (shipment.status === PurchaseShipmentStatus.VOID) return
+        const charter = await this.prisma.shipCharterOrder.findFirst({
+            where: {
+                purchaseOrderId,
+                status: { in: [ShipCharterOrderStatus.DRAFT, ShipCharterOrderStatus.WAITING_CONFIRMATION] },
+                OR: [{ shipmentId: null }, { shipmentId: shipment.id }],
+            },
+            orderBy: { createdAt: 'asc' },
+            select: { id: true },
+        })
+        if (!charter) return
+        await this.prisma.shipCharterOrder.update({
+            where: { id: charter.id },
+            data: {
+                shipmentId: shipment.id,
+                vesselId: shipment.vesselId ?? undefined,
+                loadingPort: shipment.loadingPort ?? undefined,
+                dischargePort: shipment.dischargePort ?? undefined,
+                laycanFrom: shipment.etd ?? undefined,
+                laycanTo: shipment.eta ?? undefined,
             },
         })
     }

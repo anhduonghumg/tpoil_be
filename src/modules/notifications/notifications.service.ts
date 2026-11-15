@@ -106,18 +106,22 @@ export class NotificationsService {
             FIX_SALES_ORDER: '/sales/orders',
             APPROVE_SALES_WITHDRAWAL: '/sales/withdrawals',
             FIX_SALES_WITHDRAWAL: '/sales/withdrawals',
-            REVIEW_PURCHASE_PAYMENT: '/banking/payment-approvals',
+            REVIEW_PURCHASE_PAYMENT: '/banking/approvals',
+            // Khóa phải trùng đường dẫn mục menu để hiện số việc trên menu.
             PLAN_PURCHASE_PAYMENT: '/banking/payments',
             PROCESS_PURCHASE_PAYMENT: '/banking/payments',
             REVIEW_PURCHASE_ORDER: '/commercial-purchases/lots',
             CREATE_PURCHASE_FOR_SALES_ORDER: '/commercial-purchases/retail',
             CONFIRM_PURCHASE_RECEIPT: '/operations/inventory-receipts',
+            CONFIRM_LOT_WITHDRAWAL: '/operations/warehouse-dashboard',
+            RECORD_SUPPLIER_REFUND: '/banking/reconcile',
             CONFIRM_SALES_DELIVERY: '/sales/deliveries',
             FIX_SALES_DELIVERY: '/sales/deliveries',
             CONFIRM_SALES_RETURN: '/sales/deliveries',
             RETRY_SALES_INVOICE: '/sales/invoices',
             VIEW_SALES_TRANSPORT_REQUEST: '/operations/sales-transport-requests',
             REGISTER_CHARTER_COSTS: '/operations/charter-orders',
+            COMPLETE_TERM_CHARTER: '/operations/charter-orders',
         }
         const menuCounts: Record<string, number> = {}
         let openWorkItems = 0

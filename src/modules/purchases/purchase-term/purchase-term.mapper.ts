@@ -65,7 +65,6 @@ export class PurchaseTermMapper {
 
     private static nextActionLabel(nextAction: string): string {
         const map: Record<string, string> = {
-            APPROVE_ORDER: 'Sinh đơn đặt hàng',
             CREATE_ORDER_DOCUMENT: 'Lập đơn đặt hàng',
             CREATE_PAYMENT_REQUEST: 'Lập đề nghị thanh toán',
             CREATE_BANK_INSTRUCTION: 'Lập ủy nhiệm chi',
@@ -295,6 +294,7 @@ export class PurchaseTermMapper {
             orderType: order.orderType,
             status: order.status,
             termFlowType: order.termProfile?.flowType,
+            pricingMethod: order.termProfile?.pricingMethod ?? 'STANDARD',
 
             paymentMode: order.paymentMode,
             transportMode: order.termProfile?.transportMode,
@@ -343,6 +343,7 @@ export class PurchaseTermMapper {
             orderType: order.orderType,
             status: order.status,
             termFlowType: order.termProfile?.flowType,
+            pricingMethod: order.termProfile?.pricingMethod ?? 'STANDARD',
 
             paymentMode: order.paymentMode,
             paymentTermType: order.paymentTermType,
@@ -354,6 +355,9 @@ export class PurchaseTermMapper {
             supplierCustomerId: order.supplierCustomerId,
             supplierName: order.supplier?.name || null,
             supplierCode: order.supplier?.code || null,
+            priceOption: order.termProfile?.priceOption ?? null,
+            supplierTaxCode: order.supplier?.taxCode || null,
+            supplierAddress: order.supplier?.billingAddress || null,
 
             supplierLocationId: defaultWarehouse?.id ?? null,
             supplierLocationName: defaultWarehouse?.name || null,
@@ -410,6 +414,12 @@ export class PurchaseTermMapper {
                     receiptNo: x.receiptNo,
                     status: x.status,
                     receiptDate: x.receiptDate,
+                    // Màn chi tiết dùng các mốc này để biết phiếu đã gửi kho / kho đã nhập / còn giữ chưa cho xuất.
+                    stockInRequestedAt: x.stockInRequestedAt ?? null,
+                    stockPostedAt: x.stockPostedAt ?? null,
+                    adjustmentRequests: x.adjustmentRequests ?? [],
+                    issueHeld: !!x.issueHeld,
+                    issueReleasedAt: x.issueReleasedAt ?? null,
 
                     purchaseOrderLineId: receiptLine?.purchaseOrderLineId ?? null,
 
@@ -529,6 +539,18 @@ export class PurchaseTermMapper {
                 note: bank.note,
                 createdAt: bank.createdAt,
                 updatedAt: bank.updatedAt,
+            })),
+            // Hóa đơn NCC (kiểu Hải Linh): cho bộ hồ sơ mục 8, 13, 14.
+            supplierInvoices: (order.termSupplierInvoices ?? []).map((inv: any) => ({
+                id: inv.id,
+                invoiceSymbol: inv.invoiceSymbol,
+                invoiceNo: inv.invoiceNo,
+                invoiceDate: inv.invoiceDate,
+                qtyActual: this.n(inv.qtyActual),
+                officialAmountBeforeVat: this.n(inv.officialAmountBeforeVat),
+                diffBeforeVat: this.n(inv.diffBeforeVat),
+                adjustmentInvoiceNo: inv.adjustmentInvoiceNo,
+                adjustmentInvoiceDate: inv.adjustmentInvoiceDate,
             })),
             dossierItems: (order.termDossierItems ?? []).map((item: any) => ({
                 itemNo: item.itemNo,

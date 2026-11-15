@@ -230,6 +230,76 @@ export class GoodsReceiptPostingService {
         }
     }
 
+    /** Sửa số thực nhận đã ghi kho bằng bút chênh lệch, giữ lịch sử nhập/xuất gốc. */
+    async correctReceiptActualQty(tx: Prisma.TransactionClient, args: { goodsReceiptId: string; actualQty: number; revision: number }) {
+        const receipt = await tx.goodsReceipt.findUniqueOrThrow({
+            where: { id: args.goodsReceiptId }, include: { lines: { include: { lot: true } } },
+        })
+        const line = receipt.lines[0]
+        if (!line?.lot || receipt.lines.length !== 1) throw new BadRequestException('TERM_RECEIPT_STOCK_LOT_REQUIRED')
+        const delta = new Prisma.Decimal(args.actualQty).minus(line.actualQty)
+        if (delta.isZero()) return
+        const occurredAt = new Date()
+        const key = `goods-receipt:${receipt.id}:correction:${args.revision}`
+        const pending = await tx.inventoryPendingRelease.findMany({ where: { goodsReceiptLineId: line.id, activeActualQty: { gt: 0 }, status: { in: ['ACTIVE', 'PARTIALLY_RELEASED'] } } })
+        // Giảm lượng đang chờ mở xuất trước khi giảm tồn; phần đã giữ/xuất vẫn được core kiểm tra.
+        let release = delta.isNegative() ? delta.negated() : new Prisma.Decimal(0)
+        for (const hold of pending) {
+            const qty = Prisma.Decimal.min(release, hold.activeActualQty)
+            if (!qty.greaterThan(0)) continue
+            await this.inventory.changeRestriction(tx, { kind: 'PENDING_RELEASE', restrictionId: hold.id, type: RestrictionEventType.RELEASE, actualQty: qty, v15Qty: 0, idempotencyKey: `${key}:release:${hold.id}`, occurredAt, reason: 'Điều chỉnh số thực nhận lên bồn' })
+            await tx.inventoryPendingRelease.update({ where: { id: hold.id }, data: { originalActualQty: { decrement: qty } } })
+            release = release.minus(qty)
+        }
+        const adjustment = await tx.stockAdjustment.create({
+            data: {
+                adjustmentNo: `DC-${receipt.receiptNo}-${args.revision}`, warehouseId: receipt.warehouseId, status: 'POSTED',
+                reasonCode: `TERM_RECEIPT_CORRECTION:${receipt.id}`, effectiveAt: occurredAt,
+                lines: { create: { lineNo: 1, productId: line.productId, ownerPartyId: line.ownerPartyId, inventoryLotId: line.lot.id, actualQtyDelta: delta, v15QtyDelta: 0, explanation: `Sửa thực tế lên bồn ${receipt.receiptNo}: ${line.actualQty} → ${args.actualQty} L` } },
+            },
+        })
+        await this.inventory.post(tx, {
+            postingNo: adjustment.adjustmentNo, kind: InventoryPostingKind.ADJUSTMENT, idempotencyKey: key, effectiveAt: occurredAt,
+            source: { stockAdjustmentId: adjustment.id },
+            lines: [{ warehouseId: receipt.warehouseId, productId: line.productId, ownerPartyId: line.ownerPartyId, inventoryLotId: line.lot.id, actualQtyDelta: delta, v15QtyDelta: 0 }],
+        })
+        if (delta.greaterThan(0) && pending.length) {
+            const hold = pending[0]
+            await tx.inventoryPendingRelease.update({ where: { id: hold.id }, data: { originalActualQty: { increment: delta } } })
+            await this.inventory.changeRestriction(tx, { kind: 'PENDING_RELEASE', restrictionId: hold.id, type: RestrictionEventType.ACTIVATE, actualQty: delta, v15Qty: 0, idempotencyKey: `${key}:hold`, occurredAt, reason: 'Điều chỉnh tăng số thực nhận lên bồn' })
+        }
+        const layer = await tx.inventoryCostLayer.findUnique({ where: { inventoryLotId_ownerPartyId: { inventoryLotId: line.lot.id, ownerPartyId: line.ownerPartyId } } })
+        if (layer) {
+            const remaining = layer.remainingActualQty.plus(delta)
+            if (remaining.isNegative()) throw new ConflictException({ code: 'RECEIPT_CORRECTION_EXCEEDS_REMAINING_STOCK', message: 'Số giảm vượt lượng còn tồn của lô. Kiểm tra các phiếu đã xuất trước khi sửa.' })
+            const unit = layer.remainingActualQty.isZero() ? new Prisma.Decimal(0) : layer.remainingValue.div(layer.remainingActualQty)
+            const value = delta.mul(unit)
+            await tx.costLayerEntry.create({ data: { costLayerId: layer.id, type: 'REVALUATION', actualQtyDelta: delta, valueDelta: value, idempotencyKey: `${key}:cost`, effectiveAt: occurredAt } })
+            await tx.inventoryCostLayer.update({ where: { id: layer.id }, data: { originalActualQty: { increment: delta }, remainingActualQty: remaining, remainingValue: { increment: value }, status: remaining.isZero() ? 'CLOSED' : 'OPEN', version: { increment: 1 } } })
+        }
+        await tx.inventoryLot.update({ where: { id: line.lot.id }, data: { receivedActualQty: new Prisma.Decimal(args.actualQty) } })
+        await tx.goodsReceiptLine.update({ where: { id: line.id }, data: { actualQty: new Prisma.Decimal(args.actualQty) } })
+        // Phân bổ dự kiến là lịch sử chỉ ghi thêm. Chỉ cập nhật phần đã đáp ứng còn hiệu lực,
+        // không xóa/sửa bản phân bổ gốc khi điều chỉnh số đo thực nhận.
+        const allocations = await tx.expectedSupplyAllocation.findMany({ where: { receiptLineId: line.id }, orderBy: { createdAt: 'asc' } })
+        let previousRemaining = new Prisma.Decimal(line.actualQty)
+        let nextRemaining = new Prisma.Decimal(args.actualQty)
+        for (const allocation of allocations) {
+            const previous = Prisma.Decimal.min(previousRemaining, allocation.actualQty)
+            const next = Prisma.Decimal.min(nextRemaining, allocation.actualQty)
+            const change = next.minus(previous)
+            previousRemaining = previousRemaining.minus(previous)
+            nextRemaining = nextRemaining.minus(next)
+            if (change.isZero()) continue
+            const supply = await tx.expectedSupply.findUniqueOrThrow({ where: { id: allocation.expectedSupplyId } })
+            const fulfilled = supply.fulfilledActualQty.plus(change)
+            await tx.expectedSupply.update({ where: { id: supply.id }, data: { fulfilledActualQty: fulfilled,
+                status: supply.status === ExpectedSupplyStatus.CANCELLED ? supply.status : fulfilled.greaterThanOrEqualTo(supply.expectedActualQty) ? ExpectedSupplyStatus.FULFILLED : fulfilled.greaterThan(0) ? ExpectedSupplyStatus.PARTIALLY_FULFILLED : ExpectedSupplyStatus.OPEN,
+                version: { increment: 1 },
+            } })
+        }
+    }
+
     /**
      * Hàng chờ hóa đơn của một phiếu nhập chỉ được mở bán đúng bằng lượng mà các hóa đơn NCC
      * CÒN HIỆU LỰC đã phủ, tính theo từng dòng nhận. Nhận 100, hóa đơn 60 thì mở 60.
@@ -358,15 +428,21 @@ export class GoodsReceiptPostingService {
     private async releaseExpectedSupplyAllocations(tx: Prisma.TransactionClient, goodsReceiptId: string) {
         const allocations = await tx.expectedSupplyAllocation.findMany({
             where: { receiptLine: { goodsReceiptId } },
-            select: { id: true, expectedSupplyId: true, actualQty: true },
+            select: { id: true, expectedSupplyId: true, receiptLineId: true, actualQty: true, receiptLine: { select: { actualQty: true } } },
+            orderBy: { createdAt: 'asc' },
         })
+        const remainingByLine = new Map<string, Prisma.Decimal>()
         for (const allocation of allocations) {
+            const lineId = allocation.receiptLineId ?? allocation.id
+            const remaining = remainingByLine.get(lineId) ?? new Prisma.Decimal(allocation.receiptLine?.actualQty ?? allocation.actualQty)
+            const contribution = Prisma.Decimal.min(remaining, allocation.actualQty)
+            remainingByLine.set(lineId, remaining.minus(contribution))
             // Đọc lại từng lần: nhiều phân bổ có thể cùng trỏ về một nguồn dự kiến.
             const supply = await tx.expectedSupply.findUniqueOrThrow({
                 where: { id: allocation.expectedSupplyId },
             })
             const fulfilledActualQty = Prisma.Decimal.max(
-                new Prisma.Decimal(supply.fulfilledActualQty).minus(allocation.actualQty),
+                new Prisma.Decimal(supply.fulfilledActualQty).minus(contribution),
                 0,
             )
             await tx.expectedSupply.update({
@@ -382,7 +458,6 @@ export class GoodsReceiptPostingService {
                     version: { increment: 1 },
                 },
             })
-            await tx.expectedSupplyAllocation.delete({ where: { id: allocation.id } })
         }
     }
 
@@ -390,12 +465,13 @@ export class GoodsReceiptPostingService {
         tx: Prisma.TransactionClient,
         args: { goodsReceiptId: string; effectiveAt: Date; actorId?: string | null },
     ) {
-        await this.releaseExpectedSupplyAllocations(tx, args.goodsReceiptId)
         const original = await tx.inventoryPosting.findUnique({
             where: { goodsReceiptId: args.goodsReceiptId },
-            select: { id: true, postingNo: true },
+            select: { id: true, postingNo: true, status: true },
         })
         if (!original) return null
+        if (original.status === 'REVERSED') return Object.assign(original, { affectedSalesOrderIds: [] as string[] })
+        await this.releaseExpectedSupplyAllocations(tx, args.goodsReceiptId)
 
         // Hủy phiếu khi đã có đơn bán giữ trên hàng của phiếu: nhả phần giữ đó (đơn quay về chờ
         // hàng) thay vì chặn hủy. Phần đã xuất thì vẫn chặn ở bước đảo tồn bên dưới.
@@ -453,6 +529,14 @@ export class GoodsReceiptPostingService {
                 actorId: args.actorId,
                 reason: 'Đảo phiếu nhập kho',
             })
+        }
+        const corrections = await tx.inventoryPosting.findMany({
+            where: { stockAdjustment: { reasonCode: `TERM_RECEIPT_CORRECTION:${args.goodsReceiptId}` }, status: 'POSTED' },
+            orderBy: { postedAt: 'desc' },
+            select: { id: true, postingNo: true },
+        })
+        for (const correction of corrections) {
+            await this.inventory.reverse(tx, { postingId: correction.id, postingNo: `${correction.postingNo}-REV`, idempotencyKey: `goods-receipt:${args.goodsReceiptId}:reverse-correction:${correction.id}`, effectiveAt: args.effectiveAt, postedById: args.actorId })
         }
         const reversal = await this.inventory.reverse(tx, {
             postingId: original.id,

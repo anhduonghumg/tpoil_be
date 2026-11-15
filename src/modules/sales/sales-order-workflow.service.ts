@@ -379,8 +379,8 @@ export class SalesOrderWorkflowService {
                 const discount = new Prisma.Decimal(
                     line.discountBaseAmount ?? line.discountAmount ?? 0,
                 ).plus(line.discountAdjustmentAmount ?? 0)
-                const transportFee = new Prisma.Decimal(line.transportFeeUnitPrice ?? 0)
-                return sum.plus(qty.mul(price.minus(discount).plus(transportFee)))
+                // CPVC không vào giá trị đơn (CK chốt là cuối cùng) — xem sales-order-amount.ts.
+                return sum.plus(qty.mul(price.minus(discount)))
             }, new Prisma.Decimal(0))
             if (!amountTotal.equals(orderTotal)) {
                 throw new BadRequestException({
@@ -478,7 +478,15 @@ export class SalesOrderWorkflowService {
         return legalEntityIds[0]
     }
 
-    async createInternal(dto: CreateSalesOrderDto, actor: SalesActor) {
+    /**
+     * `autoMerge`: đơn lẻ không cước nối thẳng vào nháp cùng khách, cùng ngày (xem
+     * appendToDayDraft) thay vì thành nháp riêng chờ Sale gộp tay. Ô nhập nhanh bật cờ này.
+     */
+    async createInternal(
+        dto: CreateSalesOrderDto,
+        actor: SalesActor,
+        options: { autoMerge?: boolean } = {},
+    ) {
         const kind = dto.kind as SalesOrderKind
         this.assertInternalKind(kind)
         const legalEntityId = await this.resolveLegalEntityId(dto)
@@ -512,7 +520,35 @@ export class SalesOrderWorkflowService {
             ? null
             : await this.orders.generateOrderNo(dto.customerPartyId, orderDate)
 
+        const regroupable = kind === SalesOrderKind.SINGLE || kind === SalesOrderKind.DAY_TRADE
+        let autoMerge: { mergedIntoOrderNo?: string; separateReason?: string } | undefined
+        if (options.autoMerge && regroupable && transport.hasTransportFee) {
+            autoMerge = { separateReason: 'Đơn có cước vận chuyển — để thành đơn riêng.' }
+        }
+
         const created = await this.prisma.$transaction(async (tx) => {
+            if (options.autoMerge && regroupable && !transport.hasTransportFee) {
+                const appended = await this.appendToDayDraft(
+                    tx,
+                    {
+                        customerPartyId: dto.customerPartyId,
+                        orderDate,
+                        kind,
+                        legalEntityId: legalEntity.id,
+                        contractId,
+                        currency: legalEntity.baseCurrency || 'VND',
+                        paymentTermType: (dto.paymentTermType as PaymentTermType) ?? PaymentTermType.SAME_DAY,
+                        paymentTermDays: paymentSchedule.paymentTermDays,
+                        plans: paymentSchedule.plans,
+                        note: dto.note?.trim() || null,
+                        lines: this.linesCreateInput(dto, kind, transport),
+                    },
+                    actor,
+                )
+                autoMerge = { mergedIntoOrderNo: appended.target?.orderNo, separateReason: appended.reason }
+                if (appended.target) return { id: appended.target.id, status: SalesOrderStatus.DRAFT }
+            }
+
             // Nháp chỉ có số tạm N<stt>; số BH chính thức cấp lúc gửi duyệt (xem submit).
             const draftNo = staysDraft ? await this.orders.generateDraftNo(tx) : null
             const order = await tx.salesOrder.create({
@@ -559,7 +595,129 @@ export class SalesOrderWorkflowService {
         })
 
         if (!staysDraft) await this.submitQuietly(created.id, actor)
-        return this.orders.detail(created.id)
+        const detail = await this.orders.detail(created.id)
+        return autoMerge ? { ...detail, autoMerge } : detail
+    }
+
+    /**
+     * Khách gửi "Đơn 1, 2, 3…" theo từng xe, rải rác trong ngày. Đơn lẻ không cước nối
+     * dòng vào nháp sẵn có của cùng khách, cùng ngày, cùng loại đơn và điều khoản — đúng
+     * những điều kiện mà gộp tay (mergeDrafts) đòi hỏi — nên Sale chỉ còn phải tách khi cần.
+     *
+     * Không nhận vào: nháp có cước (mỗi đơn có cước là một đơn riêng), nháp Sale đã tách
+     * riêng, nháp đã phát sinh chứng từ. Không có nháp hợp lệ thì trả lý do (nếu đáng báo)
+     * để người gọi tạo nháp mới.
+     */
+    private async appendToDayDraft(
+        tx: Prisma.TransactionClient,
+        input: {
+            customerPartyId: string
+            orderDate: Date
+            kind: SalesOrderKind
+            legalEntityId: string
+            contractId: string
+            currency: string
+            paymentTermType: PaymentTermType
+            paymentTermDays: number | null
+            plans: Array<{ dueDate: Date; percent: Prisma.Decimal | null; amount: Prisma.Decimal | null }>
+            note: string | null
+            lines: ReturnType<SalesOrderWorkflowService['linesCreateInput']>
+        },
+        actor: SalesActor,
+    ): Promise<{ target?: { id: string; orderNo: string }; reason?: string }> {
+        const day = input.orderDate.toISOString().slice(0, 10)
+        // Hai Sale cùng lưu đơn cho một khách cùng lúc thì phải vào cùng một nháp.
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`sales-day-draft:${input.customerPartyId}:${day}`}))`
+
+        const sameDay = await tx.salesOrder.findMany({
+            where: {
+                customerPartyId: input.customerPartyId,
+                orderDate: new Date(`${day}T00:00:00.000Z`),
+                kind: input.kind,
+                status: { not: SalesOrderStatus.CANCELLED },
+                mergedIntoOrderId: null,
+            },
+            include: {
+                lines: { select: { lineNo: true } },
+                paymentPlans: { orderBy: [{ dueDate: 'asc' }, { sortOrder: 'asc' }] },
+                _count: { select: this.draftHistoryCount() },
+            },
+            orderBy: { createdAt: 'asc' },
+        })
+
+        const openDrafts = sameDay
+            .filter(
+                (order) =>
+                    order.status === SalesOrderStatus.DRAFT &&
+                    !order.keepSeparate &&
+                    !order.hasTransportFee &&
+                    !Object.values(order._count).some((count) => count > 0),
+            )
+            // Giống gộp tay: ưu tiên đơn đã có số BH (kéo về nháp), rồi đến nháp cũ nhất.
+            .sort((a, b) => Number(a.orderNo === a.draftNo) - Number(b.orderNo === b.draftNo))
+
+        const signature = this.paymentPlanSignature(input.plans)
+        const mismatchOf = (order: (typeof openDrafts)[number]) => {
+            if (order.legalEntityId !== input.legalEntityId) return 'pháp nhân bán (kho thuộc công ty khác)'
+            if (order.contractId !== input.contractId) return 'hợp đồng'
+            if (order.currency !== input.currency) return 'loại tiền'
+            if (
+                input.plans.some((plan) => plan.amount != null) ||
+                order.paymentPlans.some((plan) => plan.amount != null) ||
+                order.paymentTermType !== input.paymentTermType ||
+                order.paymentTermDays !== input.paymentTermDays ||
+                this.paymentPlanSignature(order.paymentPlans) !== signature
+            ) {
+                return 'điều khoản thanh toán'
+            }
+            return null
+        }
+
+        const target = openDrafts.find((order) => !mismatchOf(order))
+        if (!target) {
+            if (openDrafts.length) {
+                return {
+                    reason: `Khác ${mismatchOf(openDrafts[0])} với nháp ${openDrafts[0].orderNo} — để nháp riêng.`,
+                }
+            }
+            const submitted = sameDay.find(
+                (order) => order.status !== SalesOrderStatus.DRAFT && !order.hasTransportFee,
+            )
+            return submitted
+                ? { reason: `Khách đã có đơn ${submitted.orderNo} gửi duyệt trong ngày — đơn này để nháp riêng.` }
+                : {}
+        }
+
+        // Ai vừa sửa/gửi duyệt nháp đó thì thôi nối, tạo nháp riêng cho chắc.
+        const claimed = await tx.salesOrder.updateMany({
+            where: { id: target.id, status: SalesOrderStatus.DRAFT, version: target.version },
+            data: { version: { increment: 1 } },
+        })
+        if (!claimed.count) return { reason: `Nháp ${target.orderNo} vừa được sửa — đơn này để nháp riêng.` }
+
+        const firstLineNo = Math.max(0, ...target.lines.map((line) => line.lineNo)) + 1
+        await tx.salesOrderLine.createMany({
+            data: input.lines.map((line, index) => ({
+                ...line,
+                lineNo: firstLineNo + index,
+                salesOrderId: target.id,
+            })),
+        })
+        const notes = [...new Set([target.note?.trim(), input.note].filter(Boolean))]
+        if (input.note && input.note !== target.note?.trim()) {
+            await tx.salesOrder.update({ where: { id: target.id }, data: { note: notes.join(' | ') } })
+        }
+        await this.events.record(tx, {
+            entityType: 'SALES_ORDER',
+            entityId: target.id,
+            eventType: 'MERGE',
+            fromStatus: SalesOrderStatus.DRAFT,
+            toStatus: SalesOrderStatus.DRAFT,
+            actorId: actor.userId,
+            reason: 'Tự nối đơn lẻ cùng khách, cùng ngày',
+            metadata: { autoMerged: true, addedLineNos: input.lines.map((_, index) => firstLineNo + index) },
+        })
+        return { target: { id: target.id, orderNo: target.orderNo } }
     }
 
     /**
@@ -999,6 +1157,8 @@ export class SalesOrderWorkflowService {
                         : undefined,
                     createdById: actor.userId,
                     salesOwnerEmpId: order.salesOwnerEmpId,
+                    // Sale cố ý tách riêng: đơn nhập sau trong ngày không tự nối vào đây.
+                    keepSeparate: true,
                 },
                 select: { id: true, orderNo: true },
             })
@@ -1047,6 +1207,195 @@ export class SalesOrderWorkflowService {
             return created.id
         })
         return this.orders.detail(newId)
+    }
+
+    /**
+     * Người duyệt nhập cước cho một dòng của đơn chờ duyệt đang chở bằng nhiều xe. Đơn có
+     * cước là một chuyến xe riêng, nên các dòng của xe đó (cùng BKS) tách sang đơn mới mang
+     * cước, đơn gốc giữ các xe còn lại. Nội dung cả hai đơn đã đổi nên cả hai gửi duyệt lại:
+     * đơn gốc giữ số BH, đơn mới được cấp số BH mới.
+     *
+     * Trả null khi không cần tách (bỏ cước, hoặc cả đơn chỉ một xe) để người gọi sửa cước
+     * tại chỗ như thường.
+     */
+    async splitPendingVehicleForTransport(lineId: string, transportFeeUnitPrice: number, actor: SalesActor) {
+        const fee = new Prisma.Decimal(transportFeeUnitPrice)
+        if (!fee.greaterThan(0)) return null
+
+        const split = await this.prisma.$transaction(async (tx) => {
+            const edited = await tx.salesOrderLine.findUnique({
+                where: { id: lineId },
+                select: { salesOrderId: true },
+            })
+            if (!edited) throw new NotFoundException('SALES_ORDER_LINE_NOT_FOUND')
+            const order = await tx.salesOrder.findUnique({
+                where: { id: edited.salesOrderId },
+                include: {
+                    lines: { orderBy: { lineNo: 'asc' } },
+                    paymentPlans: { orderBy: [{ dueDate: 'asc' }, { sortOrder: 'asc' }] },
+                },
+            })
+            if (!order) throw new NotFoundException('SALES_ORDER_NOT_FOUND')
+            if (order.status !== SalesOrderStatus.PENDING_REVIEW) return null
+            if (order.kind !== SalesOrderKind.SINGLE && order.kind !== SalesOrderKind.DAY_TRADE) return null
+
+            const vehicleOf = (line: { vehiclePlate: string | null }) =>
+                (line.vehiclePlate ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '')
+            const line = order.lines.find((row) => row.id === lineId)!
+            const vehicle = vehicleOf(line)
+            const moved = order.lines.filter((row) => vehicleOf(row) === vehicle)
+            const kept = order.lines.filter((row) => vehicleOf(row) !== vehicle)
+            if (!kept.length) return null
+
+            if (!line.vehiclePlate?.trim() || !line.driverName?.trim()) {
+                throw new BadRequestException({
+                    code: 'TRANSPORT_VEHICLE_DRIVER_REQUIRED',
+                    message: `Dòng ${line.lineNo} chưa có BKS/lái xe — không tách được thành chuyến có cước.`,
+                })
+            }
+            if (order.paymentPlans.some((plan) => plan.amount != null)) {
+                throw new BadRequestException({
+                    code: 'SALES_ORDER_SPLIT_AMOUNT_PLAN',
+                    message: 'Đơn có lịch thanh toán theo số tiền — đổi lịch sang tỷ lệ % rồi mới thêm cước cho từng xe.',
+                })
+            }
+
+            const claimed = await tx.salesOrder.updateMany({
+                where: { id: order.id, status: SalesOrderStatus.PENDING_REVIEW, version: order.version },
+                data: { version: { increment: 1 } },
+            })
+            if (!claimed.count) {
+                throw new BadRequestException({
+                    code: 'SALES_ORDER_CHANGED',
+                    message: `Đơn ${order.orderNo} vừa được thay đổi — tải lại rồi nhập cước lại.`,
+                })
+            }
+
+            // Vòng duyệt cũ hết giá trị: đơn gốc mất bớt dòng, đơn mới cần duyệt riêng.
+            await tx.salesApprovalRequest.updateMany({
+                where: { salesOrderId: order.id, status: SalesApprovalStatus.PENDING },
+                data: { status: SalesApprovalStatus.STALE },
+            })
+
+            const draftNo = await this.orders.generateDraftNo(tx)
+            const created = await tx.salesOrder.create({
+                data: {
+                    legalEntityId: order.legalEntityId,
+                    orderNo: draftNo,
+                    draftNo,
+                    customerPartyId: order.customerPartyId,
+                    kind: order.kind,
+                    status: SalesOrderStatus.DRAFT,
+                    orderDate: order.orderDate,
+                    currency: order.currency,
+                    note: order.note,
+                    hasTransportFee: true,
+                    transportVehiclePlate: line.vehiclePlate!.trim(),
+                    transportDriverName: line.driverName!.trim(),
+                    contractId: order.contractId,
+                    paymentTermType: order.paymentTermType,
+                    paymentTermDays: order.paymentTermDays,
+                    paymentPlans: order.paymentPlans.length
+                        ? {
+                              create: order.paymentPlans.map((plan) => ({
+                                  dueDate: plan.dueDate,
+                                  percent: plan.percent,
+                                  amount: plan.amount,
+                                  note: plan.note,
+                                  sortOrder: plan.sortOrder,
+                              })),
+                          }
+                        : undefined,
+                    // Đơn vẫn của Sale đã nhập, không phải của người duyệt.
+                    createdById: order.createdById,
+                    salesOwnerEmpId: order.salesOwnerEmpId,
+                    keepSeparate: true,
+                },
+                select: { id: true },
+            })
+
+            for (const [index, row] of moved.entries()) {
+                await tx.salesOrderLine.update({
+                    where: { id: row.id },
+                    data: {
+                        salesOrderId: created.id,
+                        lineNo: index + 1,
+                        ...(row.id === lineId
+                            ? { transportFeeUnitPrice: fee, isTransportFeeApplicable: true }
+                            : {}),
+                    },
+                })
+            }
+            // Hàng mượn đã lên kế hoạch cho các dòng này đi theo dòng sang đơn mới.
+            await tx.salesHoldReallocation.updateMany({
+                where: { recipientSalesOrderLineId: { in: moved.map((row) => row.id) }, status: 'PLANNED' },
+                data: { recipientSalesOrderId: created.id },
+            })
+            for (const row of kept) {
+                await tx.salesOrderLine.update({ where: { id: row.id }, data: { lineNo: row.lineNo + 100_000 } })
+            }
+            for (const [index, row] of kept.entries()) {
+                await tx.salesOrderLine.update({ where: { id: row.id }, data: { lineNo: index + 1 } })
+            }
+
+            const keptFee = kept.some((row) => row.transportFeeUnitPrice.greaterThan(0))
+            await tx.salesOrder.update({
+                where: { id: order.id },
+                data: {
+                    status: SalesOrderStatus.DRAFT,
+                    hasTransportFee: keptFee,
+                    transportVehiclePlate: keptFee ? order.transportVehiclePlate : null,
+                    transportDriverName: keptFee ? order.transportDriverName : null,
+                },
+            })
+
+            await this.events.record(tx, {
+                entityType: 'SALES_ORDER',
+                entityId: order.id,
+                eventType: 'SPLIT',
+                fromStatus: SalesOrderStatus.PENDING_REVIEW,
+                toStatus: SalesOrderStatus.DRAFT,
+                actorId: actor.userId,
+                reason: `Thêm cước cho xe ${line.vehiclePlate} — tách thành đơn riêng`,
+                metadata: { newOrderId: created.id, lineIds: moved.map((row) => row.id), transport: true },
+            })
+            await this.events.record(tx, {
+                entityType: 'SALES_ORDER',
+                entityId: created.id,
+                eventType: 'CREATE',
+                toStatus: SalesOrderStatus.DRAFT,
+                actorId: actor.userId,
+                reason: `Tách xe ${line.vehiclePlate} có cước từ đơn ${order.orderNo}`,
+                metadata: { kind: order.kind, splitFromOrderId: order.id },
+            })
+            return { originalId: order.id, originalOrderNo: order.orderNo, newId: created.id, plate: line.vehiclePlate! }
+        })
+        if (!split) return null
+
+        // Mỗi đơn gửi duyệt trong giao dịch riêng; đơn nào chưa gửi được thì nằm ở nháp.
+        const resubmit = async (id: string) => {
+            try {
+                return (await this.submit(id, actor)).orderNo
+            } catch (error) {
+                this.logger.warn(
+                    `Đơn ${id} tách xe có cước chưa gửi duyệt lại được: ${
+                        error instanceof Error ? error.message : String(error)
+                    }`,
+                )
+                return null
+            }
+        }
+        const originalOrderNo = await resubmit(split.originalId)
+        const newOrderNo = await resubmit(split.newId)
+        return {
+            plate: split.plate,
+            originalOrderId: split.originalId,
+            originalOrderNo: originalOrderNo ?? split.originalOrderNo,
+            newOrderId: split.newId,
+            newOrderNo,
+            /** Đơn nào chưa gửi lại được thì đang nằm ở Nháp của Sale. */
+            resubmitted: Boolean(originalOrderNo && newOrderNo),
+        }
     }
 
     /**

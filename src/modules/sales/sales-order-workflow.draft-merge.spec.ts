@@ -211,10 +211,194 @@ describe('SalesOrderWorkflowService.splitDraft', () => {
         expect(workflow.orders.detail).toHaveBeenCalledWith('so-new')
     })
 
+    it('nháp tách ra được giữ riêng, đơn sau trong ngày không tự nối vào', async () => {
+        const order = draft('so1', 1, { lines: [line('l1', 1), line('l2', 2)] })
+        const tx = splitTx(order)
+        await workflowWith(tx).splitDraft('so1', ['l2'], actor)
+        expect(tx.salesOrder.create.mock.calls[0][0].data.keepSeparate).toBe(true)
+    })
+
     it('không cho tách hết dòng', async () => {
         const order = draft('so1', 1, { lines: [line('l1', 1), line('l2', 2)] })
         await expect(workflowWith(splitTx(order)).splitDraft('so1', ['l1', 'l2'], actor)).rejects.toMatchObject({
             response: { code: 'SALES_ORDER_SPLIT_NEEDS_BOTH_SIDES' },
+        })
+    })
+})
+
+describe('SalesOrderWorkflowService.appendToDayDraft — tự nối đơn lẻ trong ngày', () => {
+    function appendTx(sameDay: any[]) {
+        return {
+            $executeRaw: jest.fn(),
+            salesOrder: {
+                findMany: jest.fn().mockResolvedValue(sameDay),
+                updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+                update: jest.fn(),
+            },
+            salesOrderLine: { createMany: jest.fn() },
+        }
+    }
+
+    const input = (extra: Record<string, unknown> = {}) => ({
+        customerPartyId: 'kh-thuy-duong',
+        orderDate: day,
+        kind: SalesOrderKind.SINGLE,
+        legalEntityId: 'le',
+        contractId: 'hd',
+        currency: 'VND',
+        paymentTermType: 'SAME_DAY',
+        paymentTermDays: null,
+        plans: [],
+        note: null,
+        lines: [{ lineNo: 1, productId: 'do', customerOrderRef: 'Đơn 2' }],
+        ...extra,
+    })
+
+    const withLines = (order: any, lineNos: number[]) => ({
+        ...order,
+        lines: lineNos.map((lineNo) => ({ lineNo })),
+    })
+
+    it('nối dòng vào nháp cùng khách cùng ngày, đánh số dòng tiếp theo', async () => {
+        const tx = appendTx([withLines(draft('so1', 1), [1, 2])])
+        const result = await workflowWith(tx).appendToDayDraft(tx, input(), actor)
+
+        expect(result).toEqual({ target: { id: 'so1', orderNo: 'N1' } })
+        expect(tx.$executeRaw).toHaveBeenCalled()
+        expect(tx.salesOrderLine.createMany).toHaveBeenCalledWith({
+            data: [{ lineNo: 3, productId: 'do', customerOrderRef: 'Đơn 2', salesOrderId: 'so1' }],
+        })
+    })
+
+    it('ưu tiên đơn đã có số BH (kéo về nháp), bỏ qua nháp có cước và nháp giữ riêng', async () => {
+        const tx = appendTx([
+            withLines(draft('so1', 1, { hasTransportFee: true }), [1]),
+            withLines(draft('so2', 2, { keepSeparate: true }), [1]),
+            withLines(draft('so3', 3), [1]),
+            withLines(draft('so4', 4, { orderNo: 'BH25100007TDUONG' }), [1]),
+        ])
+        const result = await workflowWith(tx).appendToDayDraft(tx, input(), actor)
+        expect(result.target).toEqual({ id: 'so4', orderNo: 'BH25100007TDUONG' })
+    })
+
+    it('khác điều khoản thanh toán thì để nháp riêng và nói lý do', async () => {
+        const tx = appendTx([withLines(draft('so1', 1, { paymentTermType: 'NET_DAYS', paymentTermDays: 7 }), [1])])
+        const result = await workflowWith(tx).appendToDayDraft(tx, input(), actor)
+
+        expect(result).toEqual({ reason: 'Khác điều khoản thanh toán với nháp N1 — để nháp riêng.' })
+        expect(tx.salesOrderLine.createMany).not.toHaveBeenCalled()
+    })
+
+    it('khách đã gửi duyệt đơn trong ngày thì để nháp riêng', async () => {
+        const tx = appendTx([
+            withLines(draft('so1', 1, { status: SalesOrderStatus.PENDING_REVIEW, orderNo: 'BH25100001TDUONG' }), [1]),
+        ])
+        const result = await workflowWith(tx).appendToDayDraft(tx, input(), actor)
+        expect(result).toEqual({
+            reason: 'Khách đã có đơn BH25100001TDUONG gửi duyệt trong ngày — đơn này để nháp riêng.',
+        })
+    })
+
+    it('đơn đầu tiên trong ngày thì tạo nháp mới, không báo gì', async () => {
+        const tx = appendTx([])
+        expect(await workflowWith(tx).appendToDayDraft(tx, input(), actor)).toEqual({})
+    })
+
+    it('nháp vừa bị người khác sửa thì thôi nối', async () => {
+        const tx = appendTx([withLines(draft('so1', 1), [1])])
+        tx.salesOrder.updateMany.mockResolvedValueOnce({ count: 0 })
+        const result = await workflowWith(tx).appendToDayDraft(tx, input(), actor)
+        expect(result.target).toBeUndefined()
+        expect(tx.salesOrderLine.createMany).not.toHaveBeenCalled()
+    })
+})
+
+describe('SalesOrderWorkflowService.splitPendingVehicleForTransport — thêm cước lúc duyệt', () => {
+    const truck = (id: string, lineNo: number, plate: string | null) =>
+        line(id, lineNo, { vehiclePlate: plate, driverName: plate ? 'Tài xế' : null })
+
+    function pendingTx(order: any) {
+        return {
+            salesOrderLine: { findUnique: jest.fn().mockResolvedValue({ salesOrderId: order.id }), update: jest.fn() },
+            salesOrder: {
+                findUnique: jest.fn().mockResolvedValue(order),
+                updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+                update: jest.fn(),
+                create: jest.fn().mockResolvedValue({ id: 'so-new' }),
+            },
+            salesApprovalRequest: { updateMany: jest.fn() },
+            salesHoldReallocation: { updateMany: jest.fn() },
+        }
+    }
+
+    function pendingWorkflow(tx: any) {
+        const workflow = workflowWith(tx)
+        workflow.submit = jest
+            .fn()
+            .mockResolvedValueOnce({ orderNo: 'BH26110003TDUONG' })
+            .mockResolvedValueOnce({ orderNo: 'BH26110004TDUONG' })
+        return workflow
+    }
+
+    const pendingOrder = (lines: any[]) =>
+        draft('so1', 1, {
+            orderNo: 'BH26110003TDUONG',
+            status: SalesOrderStatus.PENDING_REVIEW,
+            createdById: 'sale-linh',
+            lines,
+        })
+
+    it('tách các dòng cùng xe sang đơn mới có cước, cả hai đơn gửi duyệt lại', async () => {
+        const order = pendingOrder([
+            truck('l1', 1, '29C-111.11'),
+            truck('l2', 2, '29C-222.22'),
+            truck('l3', 3, '29c 22222'),
+        ])
+        const tx = pendingTx(order)
+        const workflow = pendingWorkflow(tx)
+
+        const result = await workflow.splitPendingVehicleForTransport('l2', 200, actor)
+
+        expect(tx.salesOrder.create.mock.calls[0][0].data).toEqual(
+            expect.objectContaining({
+                hasTransportFee: true,
+                transportVehiclePlate: '29C-222.22',
+                keepSeparate: true,
+                createdById: 'sale-linh',
+            }),
+        )
+        // Cả hai dòng của xe 29C-222.22 đi sang, chỉ dòng vừa nhập mang cước.
+        expect(tx.salesOrderLine.update).toHaveBeenCalledWith({
+            where: { id: 'l2' },
+            data: expect.objectContaining({ salesOrderId: 'so-new', lineNo: 1, transportFeeUnitPrice: new Prisma.Decimal(200) }),
+        })
+        expect(tx.salesOrderLine.update).toHaveBeenCalledWith({
+            where: { id: 'l3' },
+            data: { salesOrderId: 'so-new', lineNo: 2 },
+        })
+        expect(tx.salesApprovalRequest.updateMany).toHaveBeenCalled()
+        expect(workflow.submit.mock.calls.map(([id]: any) => id)).toEqual(['so1', 'so-new'])
+        expect(result).toEqual(
+            expect.objectContaining({ newOrderNo: 'BH26110004TDUONG', originalOrderNo: 'BH26110003TDUONG', resubmitted: true }),
+        )
+    })
+
+    it('đơn chỉ một xe thì không tách, để sửa cước tại chỗ', async () => {
+        const tx = pendingTx(pendingOrder([truck('l1', 1, '29C-111.11'), truck('l2', 2, '29C-111.11')]))
+        expect(await pendingWorkflow(tx).splitPendingVehicleForTransport('l2', 200, actor)).toBeNull()
+        expect(tx.salesOrder.create).not.toHaveBeenCalled()
+    })
+
+    it('bỏ cước (về 0) thì không tách', async () => {
+        const tx = pendingTx(pendingOrder([truck('l1', 1, 'A'), truck('l2', 2, 'B')]))
+        expect(await pendingWorkflow(tx).splitPendingVehicleForTransport('l2', 0, actor)).toBeNull()
+        expect(tx.salesOrderLine.findUnique).not.toHaveBeenCalled()
+    })
+
+    it('dòng chưa có BKS/lái xe thì báo, không tách', async () => {
+        const tx = pendingTx(pendingOrder([truck('l1', 1, '29C-111.11'), truck('l2', 2, null)]))
+        await expect(pendingWorkflow(tx).splitPendingVehicleForTransport('l2', 200, actor)).rejects.toMatchObject({
+            response: { code: 'TRANSPORT_VEHICLE_DRIVER_REQUIRED' },
         })
     })
 })

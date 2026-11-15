@@ -17,7 +17,7 @@ function notificationTab(eventType: string): string {
     if (eventType.startsWith('operations.')) return 'OPERATIONS'
     // Đơn bán đối ứng cần đi mua: việc của bộ phận mua hàng.
     if (eventType === 'sales.order.requested') return 'PURCHASES'
-    if (eventType.startsWith('purchase.payment.')) return 'FINANCE'
+    if (eventType.startsWith('purchase.payment.') || eventType.startsWith('purchase.settlement.')) return 'FINANCE'
     if (eventType.startsWith('purchase.')) return 'PURCHASES'
     if (
         eventType.startsWith('sales.transport.') ||
@@ -134,6 +134,30 @@ const TEMPLATES: Record<string, TemplateDefinition> = {
         body: 'Đơn mua đã đủ điều kiện chuyển sang bước rút lô.',
         action: 'VIEW_PURCHASE_ORDER',
     },
+    'purchase.withdrawal.confirm_requested': {
+        moduleCode: 'purchases',
+        category: 'PURCHASE_WITHDRAWAL',
+        severity: 'WARNING',
+        title: 'Phiếu rút lô {{withdrawalNo}} chờ kho xác nhận',
+        body: 'Đơn {{orderNo}} rút {{qtyText}} về kho {{warehouseCode}}.',
+        action: 'CONFIRM_LOT_WITHDRAWAL',
+    },
+    'purchase.settlement.refund_expected': {
+        moduleCode: 'purchases',
+        category: 'PURCHASE_PAYMENT',
+        severity: 'WARNING',
+        title: 'Đơn {{orderNo}}: NCC hoàn {{amountText}}',
+        body: 'Quyết toán theo giá chính thức, nhà cung cấp phải hoàn tiền chênh lệch. Ngân hàng theo dõi tiền về và ghi nhận hoàn tiền.',
+        action: 'RECORD_SUPPLIER_REFUND',
+    },
+    'purchase.settlement.refund_received': {
+        moduleCode: 'purchases',
+        category: 'PURCHASE_PAYMENT',
+        severity: 'SUCCESS',
+        title: 'Đơn {{orderNo}}: đã nhận NCC hoàn {{amountText}}',
+        body: 'Ngân hàng đã ghi nhận tiền nhà cung cấp hoàn theo quyết toán.',
+        action: 'VIEW_PURCHASE_ORDER',
+    },
     'purchase.withdrawal.confirmed': {
         moduleCode: 'purchases',
         category: 'PURCHASE_WITHDRAWAL',
@@ -165,6 +189,20 @@ const TEMPLATES: Record<string, TemplateDefinition> = {
         title: 'Kho đã xác nhận nhập hàng {{receiptNo}}',
         body: 'Đơn {{orderNo}} đã nhập kho {{warehouseCode}} và cộng tồn.',
         action: 'VIEW_PURCHASE_ORDER',
+    },
+    'operations.receipt.adjustment_requested': {
+        moduleCode: 'operations', category: 'PURCHASE_RECEIPT', severity: 'WARNING',
+        title: 'Kho duyệt điều chỉnh {{receiptNo}}',
+        body: 'Kho {{warehouseCode}}: tồn hiện tại {{previousQty}} L → đề nghị {{proposedQty}} L. Lý do: {{reason}}. Mua hàng vẫn tiếp tục xử lý hồ sơ.',
+        action: 'CONFIRM_PURCHASE_RECEIPT',
+    },
+    'purchase.receipt.adjustment_approved': {
+        moduleCode: 'purchases', category: 'PURCHASE_RECEIPT', severity: 'SUCCESS',
+        title: 'Kho đã duyệt điều chỉnh {{receiptNo}}', body: 'Phần tồn kho đã được cập nhật theo yêu cầu. {{reviewNote}}', action: 'VIEW_PURCHASE_ORDER',
+    },
+    'purchase.receipt.adjustment_rejected': {
+        moduleCode: 'purchases', category: 'PURCHASE_RECEIPT', severity: 'WARNING',
+        title: 'Kho từ chối điều chỉnh {{receiptNo}}', body: 'Tồn kho giữ số đang ghi nhận. Lý do: {{reviewNote}}. Mua hàng kiểm tra và gửi lại yêu cầu.', action: 'VIEW_PURCHASE_ORDER',
     },
     'sales.order.requested': {
         moduleCode: 'purchases',
@@ -213,6 +251,14 @@ const TEMPLATES: Record<string, TemplateDefinition> = {
         title: 'Đơn TERM {{orderNo}}: mua hàng đã dự tính bảo hiểm, giám định',
         body: 'Bảo hiểm {{insuranceText}}, giám định {{inspectionText}}. Cần đăng ký bảo hiểm/giám định trên lệnh thuê tàu {{charterOrderNo}}.',
         action: 'REGISTER_CHARTER_COSTS',
+    },
+    'operations.charter.term_ship_required': {
+        moduleCode: 'operations',
+        category: 'SHIP_CHARTER',
+        severity: 'WARNING',
+        title: 'Đơn TERM {{orderNo}} có thuê tàu',
+        body: '{{detailText}}. Cần hoàn thiện lệnh thuê tàu {{charterOrderNo}}: chọn tàu, xác nhận tàu, bảo hiểm, giám định.',
+        action: 'COMPLETE_TERM_CHARTER',
     },
     'sales.transport.requested': {
         moduleCode: 'operations',

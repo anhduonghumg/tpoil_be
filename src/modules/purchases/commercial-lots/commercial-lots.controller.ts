@@ -4,6 +4,7 @@ import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
 import { PermissionsGuard } from 'src/common/auth/permissions.guard'
 import { RequirePermissions } from 'src/common/auth/permissions.decorator'
 import { PERMISSIONS } from 'src/common/auth/permissions.constant'
+import { WorkflowAccessService } from 'src/modules/workflow/workflow-access.service'
 import { CommercialLotsService } from './commercial-lots.service'
 import {
     CreateCommercialLotWithdrawalDto,
@@ -14,11 +15,18 @@ import {
 @UseGuards(LoggedInGuard, PermissionsGuard)
 @Controller('commercial-lot-purchases')
 export class CommercialLotsController {
-    constructor(private readonly service: CommercialLotsService) {}
+    constructor(
+        private readonly service: CommercialLotsService,
+        private readonly workflowAccess: WorkflowAccessService,
+    ) {}
 
+    /** Tab "Cần xử lý" lọc theo phòng của người đang xem (cùng cách tính với Việc của tôi). */
     @Get()
-    list(@Query() query: ListCommercialLotsQueryDto) {
-        return this.service.list(query)
+    async list(@Query() query: ListCommercialLotsQueryDto, @Req() req: Request) {
+        const session = (req as any).session?.auth as { userId?: string; permissions?: string[] } | undefined
+        const userId = ((req as any).user?.id as string | undefined) ?? session?.userId
+        const departments = userId ? await this.workflowAccess.departmentsOf(userId, session?.permissions ?? []) : []
+        return this.service.list(query, departments)
     }
 
     @Get('withdrawals')

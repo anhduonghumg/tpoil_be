@@ -33,7 +33,7 @@ describe('notification summary menu work counts', () => {
             '/banking/payments': 7,
             '/operations/inventory-receipts': 5,
             '/sales/deliveries': 8,
-            '/banking/payment-approvals': 1,
+            '/banking/approvals': 1,
         })
         expect(summary.openWorkItems).toBe(110)
         expect(summary.unread).toBe(2)

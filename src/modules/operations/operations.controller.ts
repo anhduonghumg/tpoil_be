@@ -59,6 +59,12 @@ import { WarehouseOperationsService } from './warehouse-operations.service'
 import { DailyStockReportService } from './daily-stock-report.service'
 import { renderDailyStockReportWorkbook } from './daily-stock-report.workbook'
 
+/**
+ * Việc tàu của đơn (lệnh thuê tàu, tàu, bảo hiểm, giám định, đại lý): Vận hành làm, Mua hàng cũng được
+ * tự nhập thông tin tàu. Hợp đồng/phụ lục với chủ tàu và bảng cước vẫn chỉ Vận hành.
+ */
+const SHIP_WORK_PERMISSIONS = [PERMISSIONS.operations.charterManage, PERMISSIONS.purchases.update]
+
 function actorFrom(req: Request): ScopedActor {
     const auth = (req.session as any)?.auth
     return {
@@ -174,19 +180,19 @@ export class OperationsController {
     }
 
     @Post('vessels')
-    @RequirePermissions(PERMISSIONS.operations.charterManage)
+    @RequirePermissions(...SHIP_WORK_PERMISSIONS)
     createVessel(@Body() dto: UpsertVesselDto) {
         return this.charter.createVessel(dto)
     }
 
     @Put('vessels/:id')
-    @RequirePermissions(PERMISSIONS.operations.charterManage)
+    @RequirePermissions(...SHIP_WORK_PERMISSIONS)
     updateVessel(@Param('id') id: string, @Body() dto: UpsertVesselDto) {
         return this.charter.updateVessel(id, dto)
     }
 
     @Patch('vessels/:id')
-    @RequirePermissions(PERMISSIONS.operations.charterManage)
+    @RequirePermissions(...SHIP_WORK_PERMISSIONS)
     patchVessel(@Param('id') id: string, @Body() dto: UpdateVesselDto) {
         return this.charter.updateVessel(id, dto)
     }
@@ -197,13 +203,13 @@ export class OperationsController {
     }
 
     @Post('vessels/:id/documents')
-    @RequirePermissions(PERMISSIONS.operations.charterManage)
+    @RequirePermissions(...SHIP_WORK_PERMISSIONS)
     createVesselDocument(@Param('id') id: string, @Body() dto: CreateVesselDocumentDto) {
         return this.charter.createVesselDocument(id, dto)
     }
 
     @Patch('vessel-documents/:id')
-    @RequirePermissions(PERMISSIONS.operations.charterManage)
+    @RequirePermissions(...SHIP_WORK_PERMISSIONS)
     updateVesselDocument(@Param('id') id: string, @Body() dto: UpdateVesselDocumentDto) {
         return this.charter.updateVesselDocument(id, dto)
     }
@@ -285,13 +291,13 @@ export class OperationsController {
     }
 
     @Post('charter-orders')
-    @RequirePermissions(PERMISSIONS.operations.charterManage)
+    @RequirePermissions(...SHIP_WORK_PERMISSIONS)
     createCharterOrder(@Body() dto: UpsertShipCharterOrderDto) {
         return this.charter.saveOrder(dto)
     }
 
     @Post('charter-orders/from-term/:purchaseOrderId')
-    @RequirePermissions(PERMISSIONS.operations.charterManage)
+    @RequirePermissions(...SHIP_WORK_PERMISSIONS)
     createCharterOrderFromTerm(
         @Param('purchaseOrderId') purchaseOrderId: string,
         @Body() dto: CreateCharterOrderFromTermDto,
@@ -300,19 +306,19 @@ export class OperationsController {
     }
 
     @Put('charter-orders/:id')
-    @RequirePermissions(PERMISSIONS.operations.charterManage)
+    @RequirePermissions(...SHIP_WORK_PERMISSIONS)
     updateCharterOrder(@Param('id') id: string, @Body() dto: UpsertShipCharterOrderDto) {
         return this.charter.saveOrder(dto, id)
     }
 
     @Patch('charter-orders/:id')
-    @RequirePermissions(PERMISSIONS.operations.charterManage)
+    @RequirePermissions(...SHIP_WORK_PERMISSIONS)
     patchCharterOrder(@Param('id') id: string, @Body() dto: UpsertShipCharterOrderDto) {
         return this.charter.saveOrder(dto, id)
     }
 
     @Post('charter-orders/:id/confirm')
-    @RequirePermissions(PERMISSIONS.operations.charterManage)
+    @RequirePermissions(...SHIP_WORK_PERMISSIONS)
     confirmCharterOrder(@Param('id') id: string, @Body() dto: ConfirmCharterOrderDto) {
         return this.charter.changeOrderStatus(id, ShipCharterOrderStatus.CONFIRMED, false)
     }
@@ -330,19 +336,19 @@ export class OperationsController {
     }
 
     @Post('charter-orders/:id/cancel')
-    @RequirePermissions(PERMISSIONS.operations.charterManage)
+    @RequirePermissions(...SHIP_WORK_PERMISSIONS)
     cancelCharterOrder(@Param('id') id: string) {
         return this.charter.changeOrderStatus(id, ShipCharterOrderStatus.CANCELLED)
     }
 
     @Patch('charter-orders/:id/status/:status')
-    @RequirePermissions(PERMISSIONS.operations.charterManage)
+    @RequirePermissions(...SHIP_WORK_PERMISSIONS)
     changeCharterStatus(@Param('id') id: string, @Param('status') status: any) {
         return this.charter.changeOrderStatus(id, status)
     }
 
     @Post('charter-orders/:id/insurances')
-    @RequirePermissions(PERMISSIONS.operations.charterManage)
+    @RequirePermissions(...SHIP_WORK_PERMISSIONS)
     createInsurance(@Param('id') id: string, @Body() dto: UpsertCharterInsuranceDto) {
         return this.charter.saveInsurance(id, dto)
     }
@@ -353,19 +359,19 @@ export class OperationsController {
     }
 
     @Put('charter-orders/:orderId/insurances/:id')
-    @RequirePermissions(PERMISSIONS.operations.charterManage)
+    @RequirePermissions(...SHIP_WORK_PERMISSIONS)
     updateInsurance(@Param('orderId') orderId: string, @Param('id') id: string, @Body() dto: UpsertCharterInsuranceDto) {
         return this.charter.saveInsurance(orderId, dto, id)
     }
 
     @Patch('charter-insurances/:id')
-    @RequirePermissions(PERMISSIONS.operations.charterManage)
+    @RequirePermissions(...SHIP_WORK_PERMISSIONS)
     patchInsurance(@Param('id') id: string, @Body() dto: UpsertCharterInsuranceDto) {
         return this.charter.saveInsuranceForExisting(id, dto)
     }
 
     @Post('charter-orders/:id/inspections')
-    @RequirePermissions(PERMISSIONS.operations.charterManage)
+    @RequirePermissions(...SHIP_WORK_PERMISSIONS)
     createInspection(@Param('id') id: string, @Body() dto: UpsertCharterInspectionDto) {
         return this.charter.saveInspection(id, dto)
     }
@@ -376,19 +382,19 @@ export class OperationsController {
     }
 
     @Put('charter-orders/:orderId/inspections/:id')
-    @RequirePermissions(PERMISSIONS.operations.charterManage)
+    @RequirePermissions(...SHIP_WORK_PERMISSIONS)
     updateInspection(@Param('orderId') orderId: string, @Param('id') id: string, @Body() dto: UpsertCharterInspectionDto) {
         return this.charter.saveInspection(orderId, dto, id)
     }
 
     @Patch('charter-inspections/:id')
-    @RequirePermissions(PERMISSIONS.operations.charterManage)
+    @RequirePermissions(...SHIP_WORK_PERMISSIONS)
     patchInspection(@Param('id') id: string, @Body() dto: UpsertCharterInspectionDto) {
         return this.charter.saveInspectionForExisting(id, dto)
     }
 
     @Post('charter-orders/:id/agents')
-    @RequirePermissions(PERMISSIONS.operations.charterManage)
+    @RequirePermissions(...SHIP_WORK_PERMISSIONS)
     createAgent(@Param('id') id: string, @Body() dto: UpsertShippingAgentDto) {
         return this.charter.saveAgent(id, dto)
     }
@@ -399,13 +405,13 @@ export class OperationsController {
     }
 
     @Put('charter-orders/:orderId/agents/:id')
-    @RequirePermissions(PERMISSIONS.operations.charterManage)
+    @RequirePermissions(...SHIP_WORK_PERMISSIONS)
     updateAgent(@Param('orderId') orderId: string, @Param('id') id: string, @Body() dto: UpsertShippingAgentDto) {
         return this.charter.saveAgent(orderId, dto, id)
     }
 
     @Patch('shipping-agent-registrations/:id')
-    @RequirePermissions(PERMISSIONS.operations.charterManage)
+    @RequirePermissions(...SHIP_WORK_PERMISSIONS)
     patchAgent(@Param('id') id: string, @Body() dto: UpsertShippingAgentDto) {
         return this.charter.saveAgentForExisting(id, dto)
     }

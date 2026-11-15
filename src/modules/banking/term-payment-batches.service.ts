@@ -11,11 +11,14 @@ import {
     TermPaymentBatchStatus,
     TermBankInstructionStatus,
     TermPaymentRequestStatus,
+    PurchaseBizType,
 } from '@prisma/client'
 import * as crypto from 'crypto'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { UploadService } from 'src/modules/uploads/uploads.service'
 import { CommercialPaymentReconciliationService } from './commercial-payment-reconciliation.service'
+import { NotificationOutboxService } from 'src/modules/notifications/notification-outbox.service'
+import { PURCHASE_NOTIFICATION_EVENTS } from 'src/modules/notifications/notification-events'
 import { CreateTermPaymentBatchDto, MatchTermPaymentBatchItemDto, QueryTermPaymentBatchesDto, UploadTermPaymentBatchFileDto } from './dto/term-payment-batch.dto'
 
 /** Dòng bảng kê còn hiệu lực: đề nghị / đợt đang nằm trong một bảng kê chưa hủy. */
@@ -32,6 +35,7 @@ export class TermPaymentBatchesService {
         private readonly prisma: PrismaService,
         private readonly uploadService: UploadService,
         private readonly commercialReconciliation: CommercialPaymentReconciliationService,
+        private readonly notificationOutbox: NotificationOutboxService,
     ) {}
 
     private toDateOnly(value?: string | null): Date {
@@ -119,7 +123,7 @@ export class TermPaymentBatchesService {
         const [requests, lines] = await Promise.all([
             this.prisma.purchaseTermPaymentRequest.findMany({
                 where: {
-                    supplierInvoiceId: null,
+                    purchaseOrder: { bizType: PurchaseBizType.TERM },
                     plan: null,
                     status: { in: [TermPaymentRequestStatus.DRAFT, TermPaymentRequestStatus.SUBMITTED] },
                     batchItems: { none: { status: { in: ACTIVE_ITEM_STATUSES } } },
@@ -132,7 +136,7 @@ export class TermPaymentBatchesService {
                     plan: {
                         status: PaymentPlanStatus.APPROVED,
                         paymentRequest: {
-                            supplierInvoiceId: null,
+                            purchaseOrder: { bizType: PurchaseBizType.TERM },
                             status: { in: [TermPaymentRequestStatus.APPROVED, TermPaymentRequestStatus.PARTIALLY_PAID] },
                         },
                     },
@@ -219,7 +223,7 @@ export class TermPaymentBatchesService {
                 ? await tx.purchaseTermPaymentRequest.findMany({
                       where: {
                           id: { in: requestIds },
-                          supplierInvoiceId: null,
+                          purchaseOrder: { bizType: PurchaseBizType.TERM },
                           plan: null,
                           status: { in: [TermPaymentRequestStatus.DRAFT, TermPaymentRequestStatus.SUBMITTED] },
                       },
@@ -255,7 +259,7 @@ export class TermPaymentBatchesService {
                           plan: {
                               status: PaymentPlanStatus.APPROVED,
                               paymentRequest: {
-                                  supplierInvoiceId: null,
+                                  purchaseOrder: { bizType: PurchaseBizType.TERM },
                                   status: { in: [TermPaymentRequestStatus.APPROVED, TermPaymentRequestStatus.PARTIALLY_PAID] },
                               },
                           },
@@ -464,6 +468,8 @@ export class TermPaymentBatchesService {
                 },
             })
 
+            await this.resolveProcessWork(tx, [...new Set(batch.items.map((item) => item.paymentRequestId))])
+
             return tx.termPaymentBatch.findUniqueOrThrow({
                 where: { id },
                 include: {
@@ -473,6 +479,43 @@ export class TermPaymentBatchesService {
                 },
             })
         })
+    }
+
+    /**
+     * Việc "Chi tiền" của ngân hàng (giao khi giám đốc duyệt) xong khi mọi đợt của đề nghị đã nằm trong
+     * bảng kê đã gửi ngân hàng; đề nghị kiểu cũ không có kế hoạch thì xong khi dòng của nó đã gửi.
+     */
+    private async resolveProcessWork(tx: Prisma.TransactionClient, paymentRequestIds: string[]) {
+        for (const paymentRequestId of paymentRequestIds) {
+            const [lines, items] = await Promise.all([
+                tx.paymentRequestPlanLine.findMany({ where: { plan: { paymentRequestId } }, select: { id: true } }),
+                tx.termPaymentBatchItem.findMany({
+                    where: {
+                        paymentRequestId,
+                        status: { in: [TermPaymentBatchItemStatus.SENT, TermPaymentBatchItemStatus.PARTIALLY_PAID, TermPaymentBatchItemStatus.PAID] },
+                    },
+                    select: { planLineId: true },
+                }),
+            ])
+            const sentLines = new Set(items.map((item) => item.planLineId))
+            const done = lines.length ? lines.every((line) => sentLines.has(line.id)) : items.length > 0
+            if (!done) continue
+            await this.notificationOutbox.emit(
+                {
+                    eventType: PURCHASE_NOTIFICATION_EVENTS.PAYMENT_SENT_TO_BANK,
+                    aggregateType: 'COMMERCIAL_PURCHASE_PAYMENT',
+                    aggregateId: paymentRequestId,
+                    dedupeKey: `${PURCHASE_NOTIFICATION_EVENTS.PAYMENT_SENT_TO_BANK}:${paymentRequestId}:${items.length}`,
+                    payload: {
+                        silent: true,
+                        workItemSourceType: 'COMMERCIAL_PURCHASE_PAYMENT',
+                        workItemSourceId: paymentRequestId,
+                        resolvedActions: ['PROCESS_PURCHASE_PAYMENT'],
+                    },
+                },
+                tx,
+            )
+        }
     }
 
     async uploadFile(id: string, file: Express.Multer.File, dto: UploadTermPaymentBatchFileDto) {
@@ -548,27 +591,20 @@ export class TermPaymentBatchesService {
         if (!item) throw new NotFoundException('TERM_PAYMENT_BATCH_ITEM_NOT_FOUND')
         if (item.status === TermPaymentBatchItemStatus.PAID) throw new BadRequestException('TERM_PAYMENT_BATCH_ITEM_ALREADY_PAID')
 
-        const uncFile = await this.prisma.termPaymentBatchFile.findFirst({
-            where: {
-                batchId,
-                fileType: TermPaymentBatchFileType.UNC,
-            },
-            select: { id: true },
-        })
-        if (!uncFile) throw new BadRequestException('TERM_PAYMENT_UNC_FILE_REQUIRED')
+        // Sao kê đã có tiền ra là bằng chứng chi; UNC chỉ còn là chứng từ nhắc bổ sung, không chặn khớp.
 
         const txn = await this.prisma.bankTransaction.findUnique({
             where: { id: dto.bankTransactionId },
         })
         if (!txn) throw new BadRequestException('BANK_TRANSACTION_NOT_FOUND')
         if (txn.direction !== BankTxnDirection.OUT) throw new BadRequestException('ONLY_OUT_TRANSACTION_SUPPORTED')
-        if (txn.isConfirmed || txn.matchStatus !== BankTxnMatchStatus.UNMATCHED) {
-            throw new BadRequestException('BANK_TRANSACTION_ALREADY_MATCHED')
-        }
+        if (txn.reconciliationStatus === BankTxnReconciliationStatus.IGNORED) throw new BadRequestException('BANK_TRANSACTION_IGNORED')
 
+        // Một dòng sao kê chỉ ghép một lần cho cùng một dòng bảng kê; ghép cho dòng khác (lệnh gộp) thì được.
         const usedTxn = await this.prisma.purchaseTermBankInstruction.findFirst({
             where: {
                 bankTransactionId: dto.bankTransactionId,
+                batchItemId: itemId,
                 status: {
                     not: TermBankInstructionStatus.CANCELLED,
                 },
@@ -589,13 +625,8 @@ export class TermPaymentBatchesService {
         return this.prisma.$transaction(async (tx) => {
             // Cùng khóa với ghép Mua TM / chi khác; kiểm tra lại trong khóa để hai người không ghép cùng một dòng.
             await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'bank:' + dto.bankTransactionId}))`
-            const fresh = await tx.bankTransaction.findUnique({
-                where: { id: dto.bankTransactionId },
-                select: { isConfirmed: true, matchStatus: true },
-            })
-            if (!fresh || fresh.isConfirmed || fresh.matchStatus !== BankTxnMatchStatus.UNMATCHED) {
-                throw new BadRequestException('BANK_TRANSACTION_ALREADY_MATCHED')
-            }
+            const txnRemaining = Number(txn.amount || 0) - Number(await this.commercialReconciliation.matchedAmountOf(tx, dto.bankTransactionId))
+            if (txnRemaining <= 0.0001) throw new BadRequestException('BANK_TRANSACTION_ALREADY_MATCHED')
 
             const matchedAggregate = await tx.purchaseTermBankInstruction.aggregate({
                 where: {
@@ -619,17 +650,17 @@ export class TermPaymentBatchesService {
                 throw new BadRequestException('TERM_PAYMENT_REQUEST_ALREADY_MATCHED')
             }
 
-            const matchedAmount = dto.paidAmountVnd ?? Math.min(Number(txn.amount || 0), remainingAmount)
+            const matchedAmount = dto.paidAmountVnd ?? Math.min(txnRemaining, remainingAmount)
             if (matchedAmount <= 0) {
                 throw new BadRequestException('TERM_PAYMENT_AMOUNT_INVALID')
             }
-            if (matchedAmount > Number(txn.amount || 0) + 0.0001 || matchedAmount > remainingAmount + 0.0001) {
+            if (matchedAmount > txnRemaining + 0.0001 || matchedAmount > remainingAmount + 0.0001) {
                 throw new BadRequestException({
                     code: 'TERM_PAYMENT_AMOUNT_INVALID',
                     message: 'Số tiền ghép vượt số tiền của dòng sao kê hoặc phần còn phải trả của dòng bảng kê.',
                 })
             }
-            const coversTransaction = matchedAmount + 0.0001 >= Number(txn.amount || 0)
+            const coversTransaction = matchedAmount + 0.0001 >= txnRemaining
 
             await tx.purchaseTermBankInstruction.create({
                 data: {
@@ -784,6 +815,8 @@ export class TermPaymentBatchesService {
             }
 
             await this.refreshBatchStatus(tx, batchId)
+            // Khớp sao kê thẳng cho đợt chưa kịp gửi bảng kê: tiền đã đi thì việc "Chi tiền" cũng xong.
+            await this.resolveProcessWork(tx, [item.paymentRequestId])
 
             return updated
         })

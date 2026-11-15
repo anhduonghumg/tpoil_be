@@ -1507,10 +1507,17 @@ export class PurchaseOrdersService {
                 paymentPlans: {
                     orderBy: [{ sortOrder: 'asc' }, { dueDate: 'asc' }],
                 },
+                // File mục 3 (Hóa đơn) của hồ sơ đơn thương mại: chọn làm file hóa đơn NCC.
+                termDossierFiles: {
+                    where: { itemNo: 3 },
+                    orderBy: { createdAt: 'asc' },
+                    select: { id: true, itemNo: true, fileName: true, fileUrl: true, fileChecksum: true, createdAt: true },
+                },
                 lines: {
                     include: {
                         product: { select: { id: true, code: true, name: true, uom: true } },
                         receivingWarehouse: { select: { id: true, code: true, name: true } },
+                        plannedReceivingArea: { select: { id: true, code: true, name: true } },
                         salesAllocations: { select: { salesOrderLineId: true }, take: 1 },
                     },
                 },

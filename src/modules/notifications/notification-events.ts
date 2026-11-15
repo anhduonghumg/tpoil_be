@@ -11,11 +11,23 @@ export const PURCHASE_NOTIFICATION_EVENTS = {
     PAYMENT_BANK_RETURNED: 'purchase.payment.bank_returned',
     PAYMENT_RECORDED: 'purchase.payment.recorded',
     PAYMENT_COMPLETED: 'purchase.payment.completed',
+    /** Bảng kê TERM đã gửi ngân hàng đủ các đợt của đề nghị: sự kiện lặng, chỉ đóng việc "Chi tiền". */
+    PAYMENT_SENT_TO_BANK: 'purchase.payment.sent_to_bank',
+    /** Kế hoạch đã duyệt được mở lại để điều chỉnh: sự kiện lặng, đóng việc "Chi tiền" cũ. */
+    PAYMENT_PLAN_REVISED: 'purchase.payment.plan_revised',
+    /** Quyết toán TERM: NCC phải hoàn tiền chênh lệch, ngân hàng theo dõi tiền về. */
+    SETTLEMENT_REFUND_EXPECTED: 'purchase.settlement.refund_expected',
+    SETTLEMENT_REFUND_RECEIVED: 'purchase.settlement.refund_received',
+    /** Mua hàng lập phiếu rút lô: kho xác nhận rút hàng về kho. */
+    WITHDRAWAL_CONFIRM_REQUESTED: 'purchase.withdrawal.confirm_requested',
     WITHDRAWAL_CONFIRMED: 'purchase.withdrawal.confirmed',
     WITHDRAWAL_CANCELLED: 'purchase.withdrawal.cancelled',
     RECEIPT_REQUESTED: 'purchase.receipt.requested',
     RECEIPT_CONFIRMED: 'purchase.receipt.confirmed',
     RECEIPT_REJECTED: 'purchase.receipt.rejected',
+    RECEIPT_ADJUSTMENT_REQUESTED: 'operations.receipt.adjustment_requested',
+    RECEIPT_ADJUSTMENT_APPROVED: 'purchase.receipt.adjustment_approved',
+    RECEIPT_ADJUSTMENT_REJECTED: 'purchase.receipt.adjustment_rejected',
     SALES_ORDER_REQUESTED: 'sales.order.requested',
 } as const
 
@@ -25,6 +37,8 @@ export type PurchaseNotificationEvent =
 export const OPERATIONS_NOTIFICATION_EVENTS = {
     /** Mua hàng đã dự tính bảo hiểm/giám định cho hồ sơ TERM thuê tàu: vận hành cần đăng ký thật. */
     CHARTER_TERM_COSTS_ESTIMATED: 'operations.charter.term_costs_estimated',
+    /** Đơn TERM có thuê tàu: vận hành hoàn thiện lệnh thuê tàu (chọn tàu, xác nhận, bảo hiểm, giám định). */
+    CHARTER_TERM_SHIP_REQUIRED: 'operations.charter.term_ship_required',
 } as const
 
 export type OperationsNotificationEvent =

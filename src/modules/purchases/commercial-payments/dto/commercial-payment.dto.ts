@@ -2,8 +2,17 @@ import { Type } from 'class-transformer'
 import { IsDateString, IsIn, IsNumber, IsOptional, IsString, IsUUID, Min } from 'class-validator'
 
 export class CreateCommercialPaymentRequestDto {
+    /** Bắt buộc với đơn mua lẻ (đề nghị theo hóa đơn). Đơn lô đề nghị theo đơn nên bỏ qua trường này. */
+    @IsOptional()
     @IsUUID()
-    supplierInvoiceId!: string
+    supplierInvoiceId?: string
+
+    /** Đơn lô: số tiền đề nghị đợt này; bỏ trống = toàn bộ phần còn chưa đề nghị của đơn. */
+    @IsOptional()
+    @Type(() => Number)
+    @IsNumber()
+    @Min(1)
+    amountVnd?: number
 
     @IsOptional()
     @IsDateString()

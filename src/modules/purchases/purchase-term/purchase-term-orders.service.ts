@@ -19,18 +19,88 @@ import { CreateTermPurchaseOrderDto } from './dto/create-term-purchase-order.dto
 import { ListTermPurchaseOrdersQueryDto } from './dto/list-term-purchase-orders.query.dto'
 import { UpdateTermPurchaseOrderDto } from './dto/update-term-purchase-order.dto'
 import { PurchaseTermMapper } from './purchase-term.mapper'
+import { termListSummary } from './purchase-term-list-summary'
+import { pricingMethodOfSupplier } from './pricing/pricing-method'
+import { TERM_PURCHASE_FLOW, TERM_PURCHASE_FLOW_CODE } from 'src/modules/workflow/flows/term-purchase.flow'
 import { PurchaseTermNextActionService } from './purchase-term-next-action.service'
 import { TRADING_CONTRACT_TYPE_WHERE } from 'src/modules/contracts/contract-type.constants'
 import dayjs from 'dayjs'
 import { findPlattsWindow } from './platts-window'
 import { vnDateKey } from 'src/common/utils/date.utils'
+import { NotificationOutboxService } from 'src/modules/notifications/notification-outbox.service'
+import { OPERATIONS_NOTIFICATION_EVENTS } from 'src/modules/notifications/notification-events'
 
 @Injectable()
 export class PurchaseTermOrdersService {
     constructor(
         private readonly prisma: PrismaService,
         private readonly nextActionService: PurchaseTermNextActionService,
+        private readonly notificationOutbox: NotificationOutboxService,
     ) {}
+
+    /**
+     * Đơn TERM có thuê tàu: sinh lệnh thuê tàu nháp (nếu chưa có) và giao việc cho vận hành hoàn thiện
+     * lệnh — chọn tàu, xác nhận tàu, bảo hiểm, giám định. Việc đóng khi lệnh được xác nhận hoặc hủy.
+     */
+    private async openCharterForTerm(tx: Prisma.TransactionClient, purchaseOrderId: string) {
+        const order = await tx.purchaseOrder.findUniqueOrThrow({
+            where: { id: purchaseOrderId },
+            include: {
+                supplier: { select: { code: true, name: true } },
+                lines: { include: { product: { select: { code: true, name: true } } }, orderBy: { lineNo: 'asc' } },
+                shipCharterOrders: { where: { status: { not: 'CANCELLED' } }, orderBy: { createdAt: 'asc' }, take: 1 },
+            },
+        })
+        const totalQty = order.lines.reduce((sum, line) => sum + Number(line.orderedQty || 0), 0)
+        const charter =
+            order.shipCharterOrders[0] ??
+            (await tx.shipCharterOrder.create({
+                data: {
+                    charterOrderNo: `CH-${order.orderNo}`,
+                    sourceType: 'FROM_TERM',
+                    purchaseOrderId: order.id,
+                    cargoName: order.lines.map((line) => line.product.name).join(', '),
+                    plannedQty: new Prisma.Decimal(totalQty),
+                    dischargePort: order.deliveryLocation,
+                    laycanTo: order.expectedDate,
+                    // Hàng TERM đi tàu luôn mua bảo hiểm hàng hóa theo chuyến.
+                    insuranceRequired: true,
+                    status: 'DRAFT',
+                    note: `Tự động sinh từ đơn TERM ${order.orderNo}`,
+                },
+            }))
+        if (charter.status !== 'DRAFT' && charter.status !== 'WAITING_CONFIRMATION') return
+
+        const products = [...new Set(order.lines.map((line) => line.product.code || line.product.name))].join(', ')
+        const detailText = [
+            order.supplier?.code || order.supplier?.name,
+            products,
+            totalQty ? `${Math.round(totalQty).toLocaleString('vi-VN')} lít` : '',
+            order.expectedDate ? `dự kiến ${dayjs(order.expectedDate).format('DD/MM/YYYY')}` : '',
+        ]
+            .filter(Boolean)
+            .join(' · ')
+        const event = OPERATIONS_NOTIFICATION_EVENTS.CHARTER_TERM_SHIP_REQUIRED
+        await this.notificationOutbox.emit(
+            {
+                eventType: event,
+                aggregateType: 'SHIP_CHARTER_ORDER',
+                aggregateId: charter.id,
+                dedupeKey: `${event}:${charter.id}`,
+                payload: {
+                    entityType: 'SHIP_CHARTER_ORDER',
+                    entityId: charter.id,
+                    purchaseOrderId: order.id,
+                    orderNo: order.orderNo,
+                    charterOrderNo: charter.charterOrderNo,
+                    detailText,
+                    actionRequired: true,
+                    recipientPermissionCodes: ['operations.charter.manage'],
+                },
+            },
+            tx,
+        )
+    }
 
     private toDateOnly(value?: string | Date | null): Date | undefined {
         if (!value) return undefined
@@ -93,6 +163,7 @@ export class PurchaseTermOrdersService {
         receipts: {
             include: {
                 warehouse: true,
+                adjustmentRequests: { orderBy: { createdAt: 'desc' }, take: 1 },
                 lines: {
                     orderBy: { lineNo: 'asc' },
                     include: { product: true },
@@ -191,6 +262,10 @@ export class PurchaseTermOrdersService {
             },
         },
 
+        termSupplierInvoices: {
+            select: { id: true, invoiceSymbol: true, invoiceNo: true, invoiceDate: true, qtyActual: true, officialAmountBeforeVat: true, diffBeforeVat: true, adjustmentInvoiceNo: true, adjustmentInvoiceDate: true },
+            orderBy: [{ invoiceDate: 'asc' as const }, { createdAt: 'asc' as const }],
+        },
         termDossierItems: true,
         termDossierFiles: { orderBy: { createdAt: 'asc' } },
         termSettlementAdjustments: {
@@ -262,7 +337,16 @@ export class PurchaseTermOrdersService {
         })
     }
 
+    /** Kiểm tra hợp đồng mua TERM còn hiệu lực + kiểu giá của NCC (màn tạo hồ sơ đổi mẫu nhập theo kiểu giá). */
     async validateContract(supplierCustomerId: string, orderDate?: string) {
+        const [result, supplier] = await Promise.all([
+            this.checkPurchaseContract(supplierCustomerId, orderDate),
+            supplierCustomerId ? this.prisma.party.findUnique({ where: { id: supplierCustomerId }, select: { taxCode: true, code: true } }) : null,
+        ])
+        return { ...result, pricingMethod: pricingMethodOfSupplier(supplier) }
+    }
+
+    private async checkPurchaseContract(supplierCustomerId: string, orderDate?: string) {
         if (!supplierCustomerId) {
             throw new BadRequestException('SUPPLIER_CUSTOMER_ID_REQUIRED')
         }
@@ -374,7 +458,7 @@ export class PurchaseTermOrdersService {
         }
     }
 
-    async create(dto: CreateTermPurchaseOrderDto) {
+    async create(dto: CreateTermPurchaseOrderDto, actorId?: string | null) {
         if (!dto.lines?.length) {
             throw new BadRequestException('TERM_PURCHASE_ORDER_LINES_REQUIRED')
         }
@@ -409,6 +493,17 @@ export class PurchaseTermOrdersService {
         await this.validateLines(dto.lines, dto.supplierCustomerId, dto.supplierLocationId)
         const legalEntityId = await this.resolveLegalEntityId(dto.lines, dto.supplierLocationId)
 
+        // Kiểu giá theo NCC (chỉ Hải Linh tính riêng); thông số phụ lục lấy theo lô trước của cùng NCC.
+        const previousProfile = await this.prisma.termPurchaseProfile.findFirst({
+            where: { purchaseOrder: { supplierCustomerId: dto.supplierCustomerId, bizType: PurchaseBizType.TERM } },
+            orderBy: { purchaseOrder: { createdAt: 'desc' } },
+            select: { pricingParams: true, provisionalDiscountVndPerLiter: true },
+        })
+
+        const pricingMethod = pricingMethodOfSupplier(supplier)
+        // Hải Linh không có bảng giá tạm tính: đơn đặt hàng lập thẳng theo giá bán lẻ − chiết khấu tạm tính.
+        const flowType = pricingMethod === 'HAI_LINH' ? TermPurchaseFlowType.DIRECT_ORDER : (dto.termFlowType ?? TermPurchaseFlowType.ESTIMATE_FIRST)
+
         const created = await this.prisma.$transaction(async (tx) => {
             const contract = await this.findValidPurchaseContract(tx, dto.supplierCustomerId, orderDate)
 
@@ -418,8 +513,6 @@ export class PurchaseTermOrdersService {
             }
 
             const orderNo = await this.generateOrderNo(tx, orderDate, supplier.code.trim())
-
-            const totalQty = dto.lines.reduce((sum, x) => sum + Number(x.orderedQty || 0), 0)
 
             const order = await tx.purchaseOrder.create({
                 data: {
@@ -442,15 +535,20 @@ export class PurchaseTermOrdersService {
 
                     paymentNote: dto.paymentNote?.trim() || null,
                     note: dto.note?.trim() || null,
+                    // Người lập đơn: nhận các thông báo gửi cho "người lập" (kho đã nhập, đã duyệt chi...).
+                    createdById: actorId ?? null,
                     termProfile: {
                         create: {
-                            flowType: dto.termFlowType ?? TermPurchaseFlowType.ESTIMATE_FIRST,
+                            flowType,
                             transportMode: dto.transportMode ?? TermTransportMode.SEA,
                             charterRequired: dto.transportMode === TermTransportMode.SEA && !!dto.charterVessel,
                             premiumUsdPerBbl:
                                 dto.billInfo?.premium !== undefined && dto.billInfo.premium !== null
                                     ? new Prisma.Decimal(dto.billInfo.premium)
                                     : null,
+                            pricingMethod,
+                            pricingParams: previousProfile?.pricingParams ?? undefined,
+                            provisionalDiscountVndPerLiter: previousProfile?.provisionalDiscountVndPerLiter ?? undefined,
                         },
                     },
 
@@ -470,21 +568,7 @@ export class PurchaseTermOrdersService {
             })
 
             if (dto.transportMode === TermTransportMode.SEA && dto.charterVessel) {
-                await tx.shipCharterOrder.create({
-                    data: {
-                        charterOrderNo: `CH-${order.orderNo}`,
-                        sourceType: 'FROM_TERM',
-                        purchaseOrderId: order.id,
-                        cargoName: order.lines.map((line) => line.product.name).join(', '),
-                        plannedQty: new Prisma.Decimal(totalQty),
-                        dischargePort: order.deliveryLocation,
-                        laycanTo: order.expectedDate,
-                        // Hàng TERM đi tàu luôn mua bảo hiểm hàng hóa theo chuyến.
-                        insuranceRequired: true,
-                        status: 'DRAFT',
-                        note: `Tự động sinh từ đơn TERM ${order.orderNo}`,
-                    },
-                })
+                await this.openCharterForTerm(tx, order.id)
             }
 
             // if (dto.billInfo) {
@@ -505,9 +589,15 @@ export class PurchaseTermOrdersService {
         const page = Math.max(Number(query.page || 1), 1)
         const pageSize = Math.min(Math.max(Number(query.pageSize || 20), 1), 100)
 
+        const scopeStatus: Prisma.PurchaseOrderWhereInput['status'] =
+            query.scope === 'OPEN'
+                ? { notIn: [PurchaseOrderStatus.COMPLETED, PurchaseOrderStatus.CANCELLED] }
+                : query.scope === 'COMPLETED' || query.scope === 'CANCELLED'
+                  ? query.scope
+                  : undefined
         const where: Prisma.PurchaseOrderWhereInput = {
             bizType: PurchaseBizType.TERM,
-            status: query.status ?? undefined,
+            status: query.status ?? scopeStatus,
             // DTO vốn đã nhận paymentMode nhưng where lại bỏ quên, nên bộ lọc trả trước /
             // trả sau bấm xong vẫn ra nguyên danh sách.
             paymentMode: query.paymentMode ?? undefined,
@@ -562,15 +652,43 @@ export class PurchaseTermOrdersService {
             this.prisma.purchaseOrder.count({ where }),
         ])
 
+        // Việc đang mở trong hộp việc: hồ sơ đang chờ phòng nào, bước nào.
+        const openTasks = items.length
+            ? await this.prisma.workflowTask.findMany({
+                  where: { flowCode: TERM_PURCHASE_FLOW_CODE, caseId: { in: items.map((i) => i.id) }, status: { in: ['OPEN', 'IN_PROGRESS'] } },
+                  select: { caseId: true, stepKey: true, departmentKey: true, title: true, expectedAt: true },
+                  orderBy: { expectedAt: 'asc' },
+              })
+            : []
+        const stepLabel = new Map(TERM_PURCHASE_FLOW.steps.map((st) => [st.key, st.label]))
+
+        // Số đơn mỗi tab (cùng bộ lọc, bỏ phần trạng thái).
+        const { status: _status, ...countWhere } = where
+        const statusCounts = await this.prisma.purchaseOrder.groupBy({ by: ['status'], where: countWhere, _count: { _all: true } })
+        const countOf = (pick: (s: string) => boolean) => statusCounts.filter((c) => pick(c.status)).reduce((t, c) => t + c._count._all, 0)
+
         const mapped = await Promise.all(
             items.map(async (item) => {
                 const nextAction = await this.nextActionService.getNextAction(item.id)
-                return PurchaseTermMapper.toOrderListItem(item, nextAction)
+                const summary = termListSummary(PurchaseTermMapper.toOrderDetail(item, nextAction))
+                return {
+                    ...PurchaseTermMapper.toOrderListItem(item, nextAction),
+                    ...summary,
+                    waiting: openTasks
+                        .filter((t) => t.caseId === item.id)
+                        .map((t) => ({ stepKey: t.stepKey, departmentKey: t.departmentKey, label: stepLabel.get(t.stepKey) ?? t.title, title: t.title, expectedAt: t.expectedAt })),
+                }
             }),
         )
 
         return {
             items: mapped,
+            counts: {
+                OPEN: countOf((st) => st !== 'COMPLETED' && st !== 'CANCELLED'),
+                COMPLETED: countOf((st) => st === 'COMPLETED'),
+                CANCELLED: countOf((st) => st === 'CANCELLED'),
+                ALL: countOf(() => true),
+            },
             total,
             page,
             pageSize,
@@ -652,17 +770,26 @@ export class PurchaseTermOrdersService {
                 })
             }
 
+            // Đổi NCC thì kiểu giá đổi theo NCC mới.
+            const nextSupplier = dto.supplierCustomerId
+                ? await tx.party.findUnique({ where: { id: dto.supplierCustomerId }, select: { taxCode: true, code: true } })
+                : null
+            const pricingMethod = nextSupplier ? pricingMethodOfSupplier(nextSupplier) : (current.termProfile?.pricingMethod ?? undefined)
+            const forceDirect = pricingMethod === 'HAI_LINH'
+
             await tx.termPurchaseProfile.upsert({
                 where: { purchaseOrderId: id },
                 create: {
                     purchaseOrderId: id,
-                    flowType: dto.termFlowType ?? TermPurchaseFlowType.ESTIMATE_FIRST,
+                    pricingMethod,
+                    flowType: forceDirect ? TermPurchaseFlowType.DIRECT_ORDER : (dto.termFlowType ?? TermPurchaseFlowType.ESTIMATE_FIRST),
                     transportMode: dto.transportMode ?? TermTransportMode.SEA,
                     charterRequired:
                         (dto.transportMode ?? TermTransportMode.SEA) === TermTransportMode.SEA && !!dto.charterVessel,
                 },
                 update: {
-                    flowType: dto.termFlowType ?? undefined,
+                    pricingMethod: nextSupplier ? pricingMethod : undefined,
+                    flowType: forceDirect ? TermPurchaseFlowType.DIRECT_ORDER : (dto.termFlowType ?? undefined),
                     transportMode: dto.transportMode ?? undefined,
                     charterRequired:
                         dto.charterVessel !== undefined || dto.transportMode !== undefined
@@ -712,6 +839,12 @@ export class PurchaseTermOrdersService {
             //     await this.syncEstimatePricing(tx, order, dto.billInfo)
             // }
 
+            // Sửa đơn sang "có thuê tàu": sinh lệnh thuê tàu nháp và báo vận hành như lúc tạo.
+            const charterNow = await tx.termPurchaseProfile.findUnique({ where: { purchaseOrderId: id }, select: { charterRequired: true, transportMode: true } })
+            if (charterNow?.charterRequired && charterNow.transportMode === TermTransportMode.SEA && !current.termProfile?.charterRequired) {
+                await this.openCharterForTerm(tx, order.id)
+            }
+
             return tx.purchaseOrder.findUniqueOrThrow({
                 where: { id },
                 include: this.orderInclude,
@@ -720,50 +853,6 @@ export class PurchaseTermOrdersService {
 
         const nextAction = await this.nextActionService.getNextAction(updated.id)
         return PurchaseTermMapper.toOrderDetail(updated, nextAction)
-    }
-
-    async approve(id: string) {
-        const order = await this.prisma.purchaseOrder.findFirst({
-            where: {
-                id,
-                bizType: PurchaseBizType.TERM,
-            },
-            include: {
-                lines: true,
-                pricingRuns: {
-                    include: {
-                        stages: true,
-                    },
-                },
-            },
-        })
-
-        if (!order) {
-            throw new NotFoundException('TERM_PURCHASE_ORDER_NOT_FOUND')
-        }
-
-        if (order.status !== PurchaseOrderStatus.DRAFT) {
-            throw new BadRequestException('TERM_PURCHASE_ORDER_NOT_IN_DRAFT')
-        }
-
-        if (!order.lines.length) {
-            throw new BadRequestException('TERM_PURCHASE_ORDER_LINES_REQUIRED')
-        }
-
-        const hasEstimate = order.pricingRuns.some((run) => run.stages.some((stage) => stage.stageType === PricingStageType.ESTIMATE))
-
-        if (!hasEstimate) {
-            throw new BadRequestException('TERM_PURCHASE_ORDER_ESTIMATE_REQUIRED')
-        }
-
-        await this.prisma.purchaseOrder.update({
-            where: { id },
-            data: {
-                status: PurchaseOrderStatus.APPROVED,
-            },
-        })
-
-        return this.findById(id)
     }
 
     async cancel(id: string) {
@@ -795,11 +884,24 @@ export class PurchaseTermOrdersService {
             throw new BadRequestException('TERM_PURCHASE_ORDER_HAS_CONFIRMED_RECEIPT_CANNOT_CANCEL')
         }
 
-        await this.prisma.purchaseOrder.update({
-            where: { id },
-            data: {
-                status: PurchaseOrderStatus.CANCELLED,
-            },
+        await this.prisma.$transaction(async (tx) => {
+            await tx.purchaseOrder.update({
+                where: { id },
+                data: {
+                    status: PurchaseOrderStatus.CANCELLED,
+                },
+            })
+            // Đơn hủy thì lệnh thuê tàu chưa xác nhận (tự sinh theo đơn) cũng hủy theo, và đóng việc vận hành
+            // đang chờ trên các lệnh của đơn. Lệnh đã xác nhận là tàu đã chốt thật: giữ lại để vận hành tự xử lý.
+            const charters = await tx.shipCharterOrder.findMany({ where: { purchaseOrderId: id }, select: { id: true, status: true } })
+            const pending = charters.filter((c) => c.status === 'DRAFT' || c.status === 'WAITING_CONFIRMATION').map((c) => c.id)
+            if (pending.length) {
+                await tx.shipCharterOrder.updateMany({ where: { id: { in: pending } }, data: { status: 'CANCELLED' } })
+            }
+            await this.notificationOutbox.resolveWorkItems(
+                charters.map((c) => ({ sourceType: 'SHIP_CHARTER_ORDER', sourceId: c.id, actions: ['COMPLETE_TERM_CHARTER', 'REGISTER_CHARTER_COSTS'] })),
+                tx,
+            )
         })
 
         return this.findById(id)

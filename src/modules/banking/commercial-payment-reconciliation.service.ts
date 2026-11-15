@@ -7,6 +7,7 @@ import {
     Prisma,
     TermBankInstructionStatus,
     TermPaymentRequestStatus,
+    PurchaseBizType,
 } from '@prisma/client'
 import { PrismaService } from '../../infra/prisma/prisma.service'
 import { CommercialPaymentsService } from '../purchases/commercial-payments/commercial-payments.service'
@@ -28,7 +29,7 @@ export class CommercialPaymentReconciliationService {
 
     /** Số tiền của dòng sao kê đã được ghép với bất kỳ hồ sơ chi nào. */
     async matchedAmountOf(tx: Tx | PrismaService, bankTransactionId: string) {
-        const [general, commercial, term, payable] = await Promise.all([
+        const [general, commercial, term, payable, adjustment] = await Promise.all([
             tx.generalPaymentReconciliation.findMany({
                 where: { bankTransactionId, reversedAt: null },
                 select: { payment: { select: { amountVnd: true } } },
@@ -39,12 +40,15 @@ export class CommercialPaymentReconciliationService {
                 _sum: { amountVnd: true },
             }),
             tx.payableAllocation.aggregate({ where: { bankTransactionId, status: 'ACTIVE' }, _sum: { amountInBankCurrency: true } }),
+            // Phần tách ra làm phí ngân hàng / chênh lệch cũng là phần đã xử lý của dòng sao kê.
+            tx.bankTransactionAdjustment.aggregate({ where: { bankTransactionId, reversedAt: null }, _sum: { amountVnd: true } }),
         ])
         return general
             .reduce((sum, row) => sum.plus(row.payment.amountVnd), new Prisma.Decimal(0))
             .plus(commercial._sum.amountVnd ?? 0)
             .plus(term._sum.amountVnd ?? 0)
             .plus(payable._sum.amountInBankCurrency ?? 0)
+            .plus(adjustment._sum.amountVnd ?? 0)
     }
 
     private async loadTransaction(tx: Tx, bankTransactionId: string) {
@@ -146,11 +150,11 @@ export class CommercialPaymentReconciliationService {
      * Chưa ai bấm "Ghi nhận đã chi" nhưng sao kê đã có tiền ra: lấy chính dòng sao kê làm căn cứ,
      * ghi nhận lần chi (trừ công nợ phải trả như bình thường) và ghép luôn — trong một giao dịch.
      */
-    async recordFromStatement(bankTransactionId: string, dto: { paymentRequestId: string; planLineId?: string; note?: string }, actorId?: string | null) {
+    async recordFromStatement(bankTransactionId: string, dto: { paymentRequestId: string; planLineId?: string; amountVnd?: number; note?: string }, actorId?: string | null) {
         const preview = await this.prisma.bankTransaction.findUnique({ where: { id: bankTransactionId } })
         if (!preview) throw new NotFoundException('BANK_TRANSACTION_NOT_FOUND')
         const request = await this.prisma.purchaseTermPaymentRequest.findFirst({
-            where: { id: dto.paymentRequestId, supplierInvoiceId: { not: null } },
+            where: { id: dto.paymentRequestId, purchaseOrder: { bizType: PurchaseBizType.COMMERCIAL } },
             include: {
                 payments: { select: { amountVnd: true, planLineId: true } },
                 plan: { include: { lines: { orderBy: [{ sortOrder: 'asc' }, { plannedDate: 'asc' }] } } },
@@ -198,7 +202,9 @@ export class CommercialPaymentReconciliationService {
             planLineId = line.id
             ceiling = Prisma.Decimal.min(requestRemaining, line.remaining)
         }
-        const amount = Prisma.Decimal.min(ceiling, txnRemaining)
+        // Khớp một dòng sao kê với nhiều đợt: người dùng chia số tiền cho từng đợt.
+        const wanted = dto.amountVnd ? new Prisma.Decimal(dto.amountVnd) : null
+        const amount = wanted ? Prisma.Decimal.min(ceiling, txnRemaining, wanted) : Prisma.Decimal.min(ceiling, txnRemaining)
         if (!amount.greaterThan(0)) {
             throw new BadRequestException({ code: 'NOTHING_TO_RECORD', message: 'Đề nghị đã trả đủ hoặc dòng sao kê đã ghép đủ.' })
         }

@@ -5,6 +5,7 @@ dist
 !.env.example
 uploads
 storage
+docs
 public/po
 term_pdf_pages
 tmp

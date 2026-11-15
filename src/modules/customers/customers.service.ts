@@ -248,7 +248,7 @@ export class CustomersService {
     }
 
     async list(query: CustomerListQueryDto) {
-        const { keyword, role, partyType, type, status, salesOwnerEmpId, accountingOwnerEmpId, documentOwnerEmpId, page = 1, pageSize = 20 } = query
+        const { keyword, code, name, taxCode, billingAddress, role, partyType, type, status, salesOwnerEmpId, accountingOwnerEmpId, documentOwnerEmpId, page = 1, pageSize = 20 } = query
 
         const requestedRole = role
             ? role === CustomerListRole.INTERNAL
@@ -276,6 +276,10 @@ export class CustomersService {
                   }
                 : {}),
             ...whereRole,
+            ...(code?.trim() ? { code: { contains: code.trim(), mode: 'insensitive' as const } } : {}),
+            ...(name?.trim() ? { name: { contains: name.trim(), mode: 'insensitive' as const } } : {}),
+            ...(taxCode?.trim() ? { taxCode: { contains: taxCode.trim(), mode: 'insensitive' as const } } : {}),
+            ...(billingAddress?.trim() ? { billingAddress: { contains: billingAddress.trim(), mode: 'insensitive' as const } } : {}),
             ...(type ? { type } : {}),
             ...(status ? { status } : {}),
             ...(salesOwnerEmpId ? { salesOwnerEmpId } : {}),
@@ -399,36 +403,47 @@ export class CustomersService {
         }
     }
 
-    async generateCode() {
+    async generateCode(db: Prisma.TransactionClient | PrismaService = this.prisma) {
         const now = dayjs()
         const prefix = `C${now.format('YYYYMM')}`
 
-        const last = await this.prisma.party.findFirst({
-            where: { code: { startsWith: prefix } },
-            orderBy: { code: 'desc' },
+        const existingCodes = await db.party.findMany({
+            where: { code: { startsWith: prefix, mode: 'insensitive' } },
             select: { code: true },
         })
 
-        let nextNumber = 1
-        if (last?.code) {
-            const tail = last.code.slice(prefix.length)
-            const parsed = parseInt(tail, 10)
-            if (!isNaN(parsed)) nextNumber = parsed + 1
+        let nextNumber = 1n
+        for (const item of existingCodes) {
+            const tail = item.code.slice(prefix.length)
+            if (/^\d+$/.test(tail)) {
+                const candidate = BigInt(tail) + 1n
+                if (candidate > nextNumber) nextNumber = candidate
+            }
         }
 
         const code = `${prefix}${String(nextNumber).padStart(4, '0')}`
+        if (code.length > 50) throw new BadRequestException('Không thể tự sinh mã trong giới hạn 50 ký tự. Vui lòng nhập mã đối tác thủ công.')
         return { code }
     }
 
     // Create
     async create(dto: CreateCustomerDto) {
+        return this.prisma.$transaction(tx => this.createInTransaction(dto, tx), { timeout: 15_000 })
+    }
+
+    /** Shared by manual entry and the atomic Excel import. */
+    async createInTransaction(dto: CreateCustomerDto, tx: Prisma.TransactionClient) {
+        await this.lockPartyWrites(tx)
+        dto = this.normalizeRequiredFields(dto)
         let code = dto.code
 
         // Náº¿u FE khÃ´ng gá»­i code hoáº·c gá»­i rá»—ng â†’ BE tá»± gen
         if (!code || !code.trim()) {
-            const gen = await this.generateCode()
+            const gen = await this.generateCode(tx)
             code = gen.code
         }
+        code = code.trim()
+        await this.assertUniqueParty(tx, code, dto.taxCode)
 
         const inferred = dto.partyType ?? 'CUSTOMER'
 
@@ -488,29 +503,53 @@ export class CustomersService {
             }),
         }
 
-        return this.prisma.$transaction(async (tx) => {
-            const created = await tx.party.create({ data })
-            // Trục thương nhân mở kỳ trước, syncPartyRoles để yên các vai trò nó vừa mở.
-            if (merchantRole) {
-                await this.merchants.setMerchantRole(
-                    created.id,
-                    merchantRole,
-                    this.merchantEffectiveFrom(dto.merchantEffectiveFrom),
-                    tx,
-                )
-            }
-            await this.syncPartyRoles(tx, created.id, assignedRoles, merchantManaged)
-            if (bankAccounts.length) {
-                await tx.partyBankAccount.createMany({
-                    data: bankAccounts.map(({ id: _id, ...row }) => ({ partyId: created.id, ...row })),
-                })
-            }
-            const roles = await tx.partyRole.findMany({
-                where: { partyId: created.id, validTo: null },
-                select: { role: true },
+        const created = await tx.party.create({ data })
+        // Trục thương nhân mở kỳ trước, syncPartyRoles để yên các vai trò nó vừa mở.
+        if (merchantRole) {
+            await this.merchants.setMerchantRole(
+                created.id,
+                merchantRole,
+                this.merchantEffectiveFrom(dto.merchantEffectiveFrom),
+                tx,
+            )
+        }
+        await this.syncPartyRoles(tx, created.id, assignedRoles, merchantManaged)
+        if (bankAccounts.length) {
+            await tx.partyBankAccount.createMany({
+                data: bankAccounts.map(({ id: _id, ...row }) => ({ partyId: created.id, ...row })),
             })
-            return this.apiParty({ ...created, roles })
+        }
+        const roles = await tx.partyRole.findMany({
+            where: { partyId: created.id, validTo: null },
+            select: { role: true },
         })
+        return this.apiParty({ ...created, roles })
+    }
+
+    async lockPartyWrites(tx: Prisma.TransactionClient) {
+        // All create/import/update paths use the same transaction-scoped lock.
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(684931207)`
+    }
+
+    private normalizeRequiredFields<T extends { name?: string; taxCode?: string; billingAddress?: string }>(dto: T): T {
+        const result = { ...dto }
+        for (const [key, label] of [['name', 'Tên đối tác'], ['taxCode', 'Mã số thuế'], ['billingAddress', 'Địa chỉ xuất hóa đơn']] as const) {
+            const value = result[key]
+            if (typeof value !== 'string' || !value.trim()) throw new BadRequestException(`${label} là bắt buộc.`)
+            result[key] = key === 'taxCode' ? value.replace(/[\s-]/g, '').toUpperCase() : value.trim()
+            if (!result[key]) throw new BadRequestException(`${label} là bắt buộc.`)
+        }
+        return result
+    }
+
+    private async assertUniqueParty(tx: Prisma.TransactionClient, code: string | undefined, taxCode: string, excludeId?: string) {
+        const matches = await tx.$queryRaw<Array<{ id: string; code: string; name: string }>>`
+            SELECT id, code, name FROM "Party"
+            WHERE (${code ?? null}::text IS NOT NULL AND lower(btrim(code)) = lower(${code ?? ''}))
+               OR upper(regexp_replace(coalesce("taxCode", ''), '[[:space:]-]', '', 'g')) = ${taxCode}
+        `
+        const duplicate = matches.find(item => item.id !== excludeId)
+        if (duplicate) throw new BadRequestException(`Mã đối tác hoặc mã số thuế đã tồn tại: ${duplicate.code} — ${duplicate.name}.`)
     }
 
     // Detail
@@ -531,11 +570,22 @@ export class CustomersService {
 
     // Update
     async update(id: string, dto: UpdateCustomerDto) {
-        const existing = await this.prisma.party.findFirst({
+        return this.prisma.$transaction(tx => this.updateInTransaction(id, dto, tx), { timeout: 15_000 })
+    }
+
+    private async updateInTransaction(id: string, dto: UpdateCustomerDto, tx: Prisma.TransactionClient) {
+        await this.lockPartyWrites(tx)
+        const existing = await tx.party.findFirst({
             where: { id, deletedAt: null },
             include: { roles: { where: { validTo: null }, select: { role: true } } },
         })
         if (!existing) throw new NotFoundException('KhÃ´ng tÃ¬m tháº¥y khÃ¡ch hÃ ng')
+
+        dto = { ...dto, ...this.normalizeRequiredFields({
+            name: dto.name === undefined ? existing.name : dto.name,
+            taxCode: dto.taxCode === undefined ? existing.taxCode ?? undefined : dto.taxCode,
+            billingAddress: dto.billingAddress === undefined ? existing.billingAddress ?? undefined : dto.billingAddress,
+        }) }
 
         const activeRoleSet = new Set(existing.roles.map((item) => item.role))
         const inferred =
@@ -625,28 +675,27 @@ export class CustomersService {
             }),
         }
 
-        return this.prisma.$transaction(async (tx) => {
-            const updated = await tx.party.update({ where: { id }, data })
-            // Trục thương nhân chạy TRƯỚC: đổi loại là mở một kỳ mới chứ không ghi đè, kỳ
-            // cũ được đóng ngay trước ngày hiệu lực để chứng từ cũ vẫn tra ra đúng loại
-            // của nó. Xong rồi syncPartyRoles mới xử lý phần vai trò còn lại, dựa trên
-            // trạng thái đã chốt.
-            if (merchantChanged) {
-                await this.merchants.setMerchantRole(
-                    id,
-                    merchantRole,
-                    this.merchantEffectiveFrom(dto.merchantEffectiveFrom),
-                    tx,
-                )
-            }
-            await this.syncPartyRoles(tx, id, assignedRoles, merchantManaged)
-            if (bankAccounts) await this.syncBankAccounts(tx, id, bankAccounts)
-            const roles = await tx.partyRole.findMany({
-                where: { partyId: id, validTo: null },
-                select: { role: true },
-            })
-            return this.apiParty({ ...updated, roles })
+        await this.assertUniqueParty(tx, undefined, dto.taxCode!, id)
+        const updated = await tx.party.update({ where: { id }, data })
+        // Trục thương nhân chạy TRƯỚC: đổi loại là mở một kỳ mới chứ không ghi đè, kỳ
+        // cũ được đóng ngay trước ngày hiệu lực để chứng từ cũ vẫn tra ra đúng loại
+        // của nó. Xong rồi syncPartyRoles mới xử lý phần vai trò còn lại, dựa trên
+        // trạng thái đã chốt.
+        if (merchantChanged) {
+            await this.merchants.setMerchantRole(
+                id,
+                merchantRole,
+                this.merchantEffectiveFrom(dto.merchantEffectiveFrom),
+                tx,
+            )
+        }
+        await this.syncPartyRoles(tx, id, assignedRoles, merchantManaged)
+        if (bankAccounts) await this.syncBankAccounts(tx, id, bankAccounts)
+        const roles = await tx.partyRole.findMany({
+            where: { partyId: id, validTo: null },
+            select: { role: true },
         })
+        return this.apiParty({ ...updated, roles })
     }
 
     // Soft delete

@@ -153,7 +153,16 @@ export class GeneralPaymentRequestsService {
         })
     }
 
-    async recordPayment(id: string, dto: RecordGeneralPaymentDto, actorId?: string | null) {
+    /**
+     * Ghi nhận một lần chi. Phòng ngân hàng chỉ một người nên kiểm tra hồ sơ và chi là một bước:
+     * hồ sơ vừa được duyệt (APPROVED) chi được luôn, lần chi đầu tiên ghi lại người kiểm tra.
+     */
+    async recordPayment(
+        id: string,
+        dto: RecordGeneralPaymentDto,
+        actorId?: string | null,
+        afterRecord?: (tx: Prisma.TransactionClient, payment: { id: string; amountVnd: Prisma.Decimal }) => Promise<void>,
+    ) {
         const fundingSource = dto.fundingSource === 'DIRECT_DISBURSEMENT'
             ? PaymentFundingSource.DIRECT_DISBURSEMENT
             : PaymentFundingSource.OWN_BANK
@@ -166,11 +175,16 @@ export class GeneralPaymentRequestsService {
             })
             if (!request) throw new NotFoundException('GENERAL_PAYMENT_REQUEST_NOT_FOUND')
             const payableStatuses: GeneralPaymentRequestStatus[] = [
+                GeneralPaymentRequestStatus.APPROVED,
                 GeneralPaymentRequestStatus.BANK_VERIFIED,
                 GeneralPaymentRequestStatus.PARTIALLY_PAID,
             ]
             if (!payableStatuses.includes(request.status)) {
-                throw new BadRequestException('GENERAL_PAYMENT_REQUEST_NOT_READY_FOR_PAYMENT')
+                throw new BadRequestException({ code: 'GENERAL_PAYMENT_REQUEST_NOT_READY_FOR_PAYMENT', message: 'Hồ sơ chưa được duyệt nên chưa chi được.' })
+            }
+            // Kiểm tra & chi một bước: chuyển khoản thì hồ sơ phải có tài khoản người nhận (trước đây kiểm ở bước kiểm tra).
+            if (request.status === GeneralPaymentRequestStatus.APPROVED && fundingSource === PaymentFundingSource.OWN_BANK && (!request.beneficiaryAccountNo || !request.beneficiaryBankName)) {
+                throw new BadRequestException({ code: 'BENEFICIARY_BANK_ACCOUNT_REQUIRED', message: 'Hồ sơ chưa có tài khoản người nhận. Trả lại để bổ sung trước khi chi.' })
             }
             const paidAmount = request.payments.reduce(
                 (sum, payment) => sum.plus(payment.amountVnd),
@@ -190,7 +204,7 @@ export class GeneralPaymentRequestsService {
             if (fundingSource === PaymentFundingSource.DIRECT_DISBURSEMENT && (!dto.lenderBankName?.trim() || !dto.disbursementNo?.trim() || !dto.proofFileUrl?.trim())) {
                 throw new BadRequestException('DIRECT_DISBURSEMENT_EVIDENCE_REQUIRED')
             }
-            await tx.generalPaymentRequestPayment.create({
+            const payment = await tx.generalPaymentRequestPayment.create({
                 data: {
                     paymentRequestId: id,
                     fundingSource,
@@ -207,11 +221,36 @@ export class GeneralPaymentRequestsService {
                 },
             })
             const newRemaining = remainingAmount.minus(amount)
-            return tx.generalPaymentRequest.update({
+            const updated = await tx.generalPaymentRequest.update({
                 where: { id },
-                data: { status: newRemaining.lessThanOrEqualTo(0) ? GeneralPaymentRequestStatus.PAID : GeneralPaymentRequestStatus.PARTIALLY_PAID },
+                data: {
+                    status: newRemaining.lessThanOrEqualTo(0) ? GeneralPaymentRequestStatus.PAID : GeneralPaymentRequestStatus.PARTIALLY_PAID,
+                    ...(request.status === GeneralPaymentRequestStatus.APPROVED ? { bankCheckedById: actorId ?? null, bankCheckedAt: new Date() } : {}),
+                },
             })
+            if (afterRecord) await afterRecord(tx, payment)
+            return updated
         })
+    }
+
+    /** Sao kê đã có tiền ra mà chưa ai ghi nhận chi: ghi nhận lần chi từ chính dòng sao kê rồi khớp luôn. */
+    async recordFromStatement(id: string, bankTransactionId: string, amountVnd: number, note: string | undefined, actorId?: string | null) {
+        const transaction = await this.prisma.bankTransaction.findUnique({ where: { id: bankTransactionId } })
+        if (!transaction) throw new NotFoundException('BANK_TRANSACTION_NOT_FOUND')
+        const d = transaction.txnDate
+        const paidAt = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+        return this.recordPayment(
+            id,
+            {
+                fundingSource: 'OWN_BANK',
+                sourceBankAccountId: transaction.bankAccountId,
+                amountVnd,
+                paidAt,
+                note: note?.trim() || `Ghi nhận từ sao kê${transaction.externalRef ? ` ${transaction.externalRef}` : ''}`,
+            } as RecordGeneralPaymentDto,
+            actorId,
+            (tx, payment) => this.linkInTx(tx, bankTransactionId, payment.id, note, actorId).then(() => undefined),
+        )
     }
 
     /** Hủy hồ sơ chi chưa có lần chi nào. */
@@ -359,35 +398,37 @@ export class GeneralPaymentRequestsService {
     }
 
     async reconcile(bankTransactionId: string, dto: MatchGeneralPaymentReconciliationDto, actorId?: string | null) {
-        return this.prisma.$transaction(async (tx) => {
-            // Cùng khóa với ghép Mua TM / bảng kê TERM: một dòng sao kê không bị hai người ghép cùng lúc.
-            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'bank:' + bankTransactionId}))`
-            const [transaction, payment] = await Promise.all([
-                tx.bankTransaction.findUnique({
-                    where: { id: bankTransactionId },
-                    include: { payableAllocations: { where: { status: 'ACTIVE' } }, generalPaymentReconciliations: { where: { reversedAt: null }, include: { payment: { select: { amountVnd: true } } } }, },
-                }),
-                tx.generalPaymentRequestPayment.findUnique({ where: { id: dto.paymentId }, include: { reconciliations: { where: { reversedAt: null } } } }),
-            ])
-            if (!transaction) throw new NotFoundException('BANK_TRANSACTION_NOT_FOUND')
-            if (!payment) throw new NotFoundException('GENERAL_PAYMENT_NOT_FOUND')
-            if (transaction.direction !== BankTxnDirection.OUT || transaction.payableAllocations.length) throw new BadRequestException('BANK_TRANSACTION_NOT_AVAILABLE_FOR_GENERAL_RECONCILIATION')
-            if (transaction.reconciliationStatus === BankTxnReconciliationStatus.IGNORED) {
-                throw new BadRequestException({ code: 'BANK_TRANSACTION_IGNORED', message: 'Giao dịch này đã được bỏ qua.' })
-            }
-            if (payment.fundingSource !== PaymentFundingSource.OWN_BANK || payment.reconciliations.length) throw new BadRequestException('GENERAL_PAYMENT_NOT_AVAILABLE_FOR_RECONCILIATION')
-            if (payment.sourceBankAccountId !== transaction.bankAccountId) throw new BadRequestException('GENERAL_PAYMENT_BANK_ACCOUNT_MISMATCH')
-            // Phần đã ghép tính cả Mua TM và bảng kê TERM, không chỉ riêng hồ sơ chi khác.
-            const allocatedAmount = await this.commercialReconciliation.matchedAmountOf(tx, bankTransactionId)
-            const remainingAmount = new Prisma.Decimal(transaction.amount).minus(allocatedAmount)
-            if (new Prisma.Decimal(payment.amountVnd).greaterThan(remainingAmount)) throw new BadRequestException('GENERAL_PAYMENT_AMOUNT_EXCEEDS_TRANSACTION_REMAINING')
-            const reconciliation = await tx.generalPaymentReconciliation.create({ data: { bankTransactionId, paymentId: payment.id, reconciledById: actorId ?? null, note: dto.note?.trim() || null } })
-            await tx.auditLog.create({ data: { moduleCode: 'BANKING', action: 'GENERAL_PAYMENT_RECONCILED', entityId: reconciliation.id, userId: actorId ?? null, method: 'POST', path: `/banking/general-payment-requests/reconciliation/${bankTransactionId}`, statusCode: 200, after: { bankTransactionId, paymentId: payment.id, amountVnd: payment.amountVnd.toString() } } })
-            const totalAllocated = allocatedAmount.plus(payment.amountVnd)
-            return tx.bankTransaction.update({
+        return this.prisma.$transaction((tx) => this.linkInTx(tx, bankTransactionId, dto.paymentId, dto.note, actorId))
+    }
+
+    private async linkInTx(tx: Prisma.TransactionClient, bankTransactionId: string, paymentId: string, note: string | undefined, actorId?: string | null) {
+        // Cùng khóa với ghép Mua TM / bảng kê TERM: một dòng sao kê không bị hai người ghép cùng lúc.
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'bank:' + bankTransactionId}))`
+        const [transaction, payment] = await Promise.all([
+            tx.bankTransaction.findUnique({
                 where: { id: bankTransactionId },
-                data: { matchStatus: totalAllocated.greaterThanOrEqualTo(transaction.amount) ? BankTxnMatchStatus.MANUAL_MATCHED : BankTxnMatchStatus.PARTIAL_MATCHED, reconciliationStatus: totalAllocated.greaterThanOrEqualTo(transaction.amount) ? BankTxnReconciliationStatus.ALLOCATED : BankTxnReconciliationStatus.PARTIALLY_ALLOCATED, isConfirmed: true, confirmedAt: new Date(), confirmedBy: actorId ?? null },
-            })
+                include: { payableAllocations: { where: { status: 'ACTIVE' } }, generalPaymentReconciliations: { where: { reversedAt: null }, include: { payment: { select: { amountVnd: true } } } }, },
+            }),
+            tx.generalPaymentRequestPayment.findUnique({ where: { id: paymentId }, include: { reconciliations: { where: { reversedAt: null } } } }),
+        ])
+        if (!transaction) throw new NotFoundException('BANK_TRANSACTION_NOT_FOUND')
+        if (!payment) throw new NotFoundException('GENERAL_PAYMENT_NOT_FOUND')
+        if (transaction.direction !== BankTxnDirection.OUT || transaction.payableAllocations.length) throw new BadRequestException('BANK_TRANSACTION_NOT_AVAILABLE_FOR_GENERAL_RECONCILIATION')
+        if (transaction.reconciliationStatus === BankTxnReconciliationStatus.IGNORED) {
+            throw new BadRequestException({ code: 'BANK_TRANSACTION_IGNORED', message: 'Giao dịch này đã được bỏ qua.' })
+        }
+        if (payment.fundingSource !== PaymentFundingSource.OWN_BANK || payment.reconciliations.length) throw new BadRequestException('GENERAL_PAYMENT_NOT_AVAILABLE_FOR_RECONCILIATION')
+        if (payment.sourceBankAccountId !== transaction.bankAccountId) throw new BadRequestException('GENERAL_PAYMENT_BANK_ACCOUNT_MISMATCH')
+        // Phần đã ghép tính cả Mua TM và bảng kê TERM, không chỉ riêng hồ sơ chi khác.
+        const allocatedAmount = await this.commercialReconciliation.matchedAmountOf(tx, bankTransactionId)
+        const remainingAmount = new Prisma.Decimal(transaction.amount).minus(allocatedAmount)
+        if (new Prisma.Decimal(payment.amountVnd).greaterThan(remainingAmount)) throw new BadRequestException('GENERAL_PAYMENT_AMOUNT_EXCEEDS_TRANSACTION_REMAINING')
+        const reconciliation = await tx.generalPaymentReconciliation.create({ data: { bankTransactionId, paymentId: payment.id, reconciledById: actorId ?? null, note: note?.trim() || null } })
+        await tx.auditLog.create({ data: { moduleCode: 'BANKING', action: 'GENERAL_PAYMENT_RECONCILED', entityId: reconciliation.id, userId: actorId ?? null, method: 'POST', path: `/banking/general-payment-requests/reconciliation/${bankTransactionId}`, statusCode: 200, after: { bankTransactionId, paymentId: payment.id, amountVnd: payment.amountVnd.toString() } } })
+        const totalAllocated = allocatedAmount.plus(payment.amountVnd)
+        return tx.bankTransaction.update({
+            where: { id: bankTransactionId },
+            data: { matchStatus: totalAllocated.greaterThanOrEqualTo(transaction.amount) ? BankTxnMatchStatus.MANUAL_MATCHED : BankTxnMatchStatus.PARTIAL_MATCHED, reconciliationStatus: totalAllocated.greaterThanOrEqualTo(transaction.amount) ? BankTxnReconciliationStatus.ALLOCATED : BankTxnReconciliationStatus.PARTIALLY_ALLOCATED, isConfirmed: true, confirmedAt: new Date(), confirmedBy: actorId ?? null },
         })
     }
 

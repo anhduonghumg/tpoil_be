@@ -391,6 +391,8 @@ export class SalesQuickEntryService {
                     transportDriverName: dto.driverName,
                 } as never,
                 actor,
+                // Đơn lẻ không cước tự nối vào nháp của khách trong ngày; Sale tách khi cần.
+                { autoMerge: true },
             )
         }
 

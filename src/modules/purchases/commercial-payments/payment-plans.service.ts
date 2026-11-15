@@ -405,7 +405,11 @@ export class PaymentPlansService {
                 `v${plan.version}:${now.toISOString()}`,
                 {
                     rejectReason: note?.trim() ?? '',
-                    actionRequired: !approve,
+                    // Duyệt: ngân hàng có việc "Chi tiền" (mua hàng liên quan chỉ nhận để biết); việc đóng khi
+                    // chi đủ (TM), bảng kê gửi đủ các đợt (TERM) hoặc đề nghị bị hủy/điều chỉnh.
+                    // Từ chối: người lập kế hoạch sửa kế hoạch.
+                    actionRequired: true,
+                    ...(approve ? { actionPermissionCodes: [PERMISSIONS.banking.update] } : {}),
                     resolvedActions: ['REVIEW_PURCHASE_PAYMENT'],
                     recipientUserIds: [...new Set(involved)],
                     // Người lập kế hoạch thanh toán chi tiền (đã duyệt) hoặc sửa kế hoạch (bị từ chối); mua hàng
@@ -465,6 +469,11 @@ export class PaymentPlansService {
             await tx.purchaseTermPaymentRequest.update({
                 where: { id: request.id },
                 data: { status: TermPaymentRequestStatus.PENDING_BANK_PLAN },
+            })
+            // Kế hoạch mở lại để sửa và phải duyệt lại: việc "Chi tiền" của bản đã duyệt không còn.
+            await this.notify(tx, PURCHASE_NOTIFICATION_EVENTS.PAYMENT_PLAN_REVISED, request, `v${plan.version}:${new Date().toISOString()}`, {
+                silent: true,
+                resolvedActions: ['PROCESS_PURCHASE_PAYMENT'],
             })
             return this.response(await this.lock(tx, requestId))
         })
@@ -572,10 +581,10 @@ export class PaymentPlansService {
             // ngân hàng phải chỉnh các đợt cho khớp trước khi gửi duyệt.
             const amount = amountVnd == null ? null : new Prisma.Decimal(amountVnd)
             if (amount && !amount.equals(request.amountVnd)) {
-                if (request.supplierInvoiceId) {
+                if (request.purchaseOrder.bizType === PurchaseBizType.COMMERCIAL) {
                     throw new BadRequestException({
                         code: 'PAYMENT_REQUEST_AMOUNT_FIXED',
-                        message: 'Đề nghị theo hóa đơn lấy số tiền còn nợ của hóa đơn, không sửa tay được.',
+                        message: 'Đề nghị đơn TM không sửa số tiền khi gửi lại. Muốn đổi số tiền thì hủy đề nghị và lập đề nghị mới.',
                     })
                 }
                 const committed = this.sum(

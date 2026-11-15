@@ -47,9 +47,19 @@ export class AccountingInventoryService {
         tx: Prisma.TransactionClient,
         args: { supplierInvoiceId: string; actorId?: string | null },
     ) {
-        const idempotencyKey = `accounting-inventory:purchase-invoice:${args.supplierInvoiceId}`
-        const existing = await tx.accountingInventoryPosting.findUnique({ where: { idempotencyKey } })
-        if (existing) return existing
+        // Hóa đơn bỏ ghi sổ rồi ghi lại: bút cũ đã đảo, bút mới mang số lần ghi (r2, r3...).
+        const postings = await tx.accountingInventoryPosting.findMany({
+            where: {
+                sourceType: 'SUPPLIER_INVOICE',
+                sourceId: args.supplierInvoiceId,
+                kind: AccountingInventoryPostingKind.PURCHASE_INVOICE,
+            },
+            include: { reversedBy: { select: { id: true } } },
+        })
+        const active = postings.find((posting) => !posting.reversedBy)
+        if (active) return active
+        const round = postings.length + 1
+        const idempotencyKey = `accounting-inventory:purchase-invoice:${args.supplierInvoiceId}${round > 1 ? `:r${round}` : ''}`
 
         const invoice = await tx.supplierInvoice.findUnique({
             where: { id: args.supplierInvoiceId },
@@ -100,7 +110,7 @@ export class AccountingInventoryService {
 
         return tx.accountingInventoryPosting.create({
             data: {
-                postingNo: `KTM-${invoice.id}`,
+                postingNo: `KTM-${invoice.id}${round > 1 ? `-${round}` : ''}`,
                 kind: AccountingInventoryPostingKind.PURCHASE_INVOICE,
                 sourceType: 'SUPPLIER_INVOICE',
                 sourceId: invoice.id,
@@ -283,16 +293,27 @@ export class AccountingInventoryService {
         const originalKey = `accounting-inventory:${
             args.sourceType === 'SUPPLIER_INVOICE' ? 'purchase-invoice' : 'sales-invoice'
         }:${args.sourceId}`
-        const original = await tx.accountingInventoryPosting.findUnique({
-            where: { idempotencyKey: originalKey },
+        const baseReversalKey = `accounting-inventory:reversal:${args.sourceType}:${args.sourceId}`
+        // Đảo bút ghi sổ đang hiệu lực (hóa đơn mua có thể bỏ ghi sổ rồi ghi lại nhiều lần).
+        const original = await tx.accountingInventoryPosting.findFirst({
+            where: {
+                sourceType: args.sourceType,
+                sourceId: args.sourceId,
+                kind: { not: AccountingInventoryPostingKind.INVOICE_REVERSAL },
+                reversedBy: { is: null },
+            },
+            orderBy: { createdAt: 'desc' },
             include: { entries: { orderBy: { lineNo: 'asc' } } },
         })
-        // A non-stock invoice legitimately has no accounting-stock posting in migrated data.
-        if (!original) return null
+        if (!original) {
+            // Đã đảo rồi thì trả bút đảo cũ; hóa đơn không có bút tồn (dữ liệu chuyển đổi) thì không có gì để đảo.
+            return tx.accountingInventoryPosting.findFirst({
+                where: { sourceType: args.sourceType, sourceId: args.sourceId, kind: AccountingInventoryPostingKind.INVOICE_REVERSAL },
+                orderBy: { createdAt: 'desc' },
+            })
+        }
 
-        const idempotencyKey = `accounting-inventory:reversal:${args.sourceType}:${args.sourceId}`
-        const existing = await tx.accountingInventoryPosting.findUnique({ where: { idempotencyKey } })
-        if (existing) return existing
+        const idempotencyKey = original.idempotencyKey === originalKey ? baseReversalKey : `${baseReversalKey}:${original.id}`
 
         return tx.accountingInventoryPosting.create({
             data: {

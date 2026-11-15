@@ -14,11 +14,14 @@ import { CommercialPaymentsModule } from '../purchases/commercial-payments/comme
 import { PaymentPlansController } from './payment-plans.controller'
 import { BankCashPositionController } from './bank-cash-position.controller'
 import { BankCashPositionService } from './bank-cash-position.service'
+import { OutgoingMatchController } from './outgoing-match.controller'
+import { OutgoingMatchService } from './outgoing-match.service'
+import { PaymentQueueService } from './payment-queue.service'
 
 @Module({
     imports: [PrismaModule, BankImportTemplatesModule, UploadModule, CommercialPaymentsModule],
-    controllers: [BankingController, TermPaymentBatchesController, GeneralPaymentRequestsController, PaymentPlansController, BankCashPositionController],
-    providers: [BankCashPositionService, BankingService, TermPaymentBatchesService, GeneralPaymentRequestsService, BankCounterpartyRecognizer, CommercialPaymentReconciliationService],
+    controllers: [BankingController, TermPaymentBatchesController, GeneralPaymentRequestsController, PaymentPlansController, BankCashPositionController, OutgoingMatchController],
+    providers: [BankCashPositionService, BankingService, TermPaymentBatchesService, GeneralPaymentRequestsService, BankCounterpartyRecognizer, CommercialPaymentReconciliationService, OutgoingMatchService, PaymentQueueService],
     exports: [BankingService, TermPaymentBatchesService, BankCounterpartyRecognizer],
 })
 export class BankingModule {}

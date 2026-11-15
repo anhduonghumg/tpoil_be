@@ -1,7 +1,6 @@
 import { Injectable, NotFoundException } from '@nestjs/common'
 import {
     GoodsReceiptStatus,
-    PayableOpenItemStatus,
     Prisma,
     PurchaseBizType,
     PurchaseOrderStatus,
@@ -9,6 +8,9 @@ import {
     SupplierInvoiceStatus,
 } from '@prisma/client'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
+import { COMMERCIAL_RETAIL_FLOW } from 'src/modules/workflow/flows/commercial-retail.flow'
+import { openWorkflowTasks } from 'src/modules/workflow/open-tasks'
+import { commercialPaymentTotals, OPEN_ITEM_WITH_PREPAY } from '../commercial-payments/order-payment-totals'
 import { ListCommercialRetailQueryDto } from './dto/commercial-retail.dto'
 
 const detailInclude = Prisma.validator<Prisma.PurchaseOrderInclude>()({
@@ -19,13 +21,15 @@ const detailInclude = Prisma.validator<Prisma.PurchaseOrderInclude>()({
         include: {
             product: { select: { id: true, code: true, name: true, uom: true } },
             receivingWarehouse: { select: { id: true, code: true, name: true } },
+            plannedReceivingArea: { select: { id: true, code: true, name: true } },
         },
     },
     supplierInvoices: {
         where: { status: { not: SupplierInvoiceStatus.VOIDED } },
         orderBy: { invoiceDate: 'asc' },
         include: {
-            openItem: true,
+            // Bút trừ tiền trả trước theo đơn để biết phần tiền đã chi còn chờ hóa đơn.
+            openItem: OPEN_ITEM_WITH_PREPAY,
             lines: {
                 select: {
                     id: true,
@@ -51,6 +55,9 @@ const detailInclude = Prisma.validator<Prisma.PurchaseOrderInclude>()({
             },
         },
     },
+    // Bộ hồ sơ 4 mục (cùng bảng với hồ sơ TERM / đơn lô).
+    termDossierItems: true,
+    termDossierFiles: { orderBy: { createdAt: 'asc' } },
     receipts: {
         orderBy: [{ receiptDate: 'desc' }, { createdAt: 'desc' }],
         include: {
@@ -126,48 +133,25 @@ export class CommercialRetailService {
         }
     }
 
+    /** Số tiền của đơn: dùng chung với mua lô (xem order-payment-totals.ts). */
     private paymentTotals(order: any) {
-        const postedInvoices = (order.supplierInvoices ?? []).filter(
-            (invoice: any) => invoice.status === SupplierInvoiceStatus.POSTED,
-        )
-        const payableAmount = postedInvoices.reduce(
-            (sum: number, invoice: any) =>
-                sum + Number(invoice.openItem?.originalAmount ?? invoice.totalAmount ?? 0),
-            0,
-        )
-        const outstandingAmount = postedInvoices.reduce(
-            (sum: number, invoice: any) =>
-                sum + Number(invoice.openItem?.outstandingAmount ?? invoice.totalAmount ?? 0),
-            0,
-        )
-        return {
-            payableAmount,
-            paidAmount: Math.max(payableAmount - outstandingAmount, 0),
-            outstandingAmount,
-            isPaid:
-                postedInvoices.length > 0 &&
-                postedInvoices.every(
-                    (invoice: any) => invoice.openItem?.status === PayableOpenItemStatus.SETTLED,
-                ),
-        }
+        return commercialPaymentTotals(order)
     }
 
     /**
-     * Same shape as the lot lifecycle so both screens can share their look; the two
-     * withdrawal steps become warehouse receipt steps.
+     * Thứ tự bước: Duyệt → Thanh toán → Hóa đơn → Nhập kho. Thanh toán chạy riêng, đứng trước hóa đơn;
+     * nhập kho làm được song song (hàng chờ hóa đơn mở bán khi có hóa đơn), nên nhãn ưu tiên việc tiền / hóa đơn còn dở.
      */
     private lifecycle(order: any) {
         if (order.status === PurchaseOrderStatus.CANCELLED) return 'CANCELLED'
         if (order.status === PurchaseOrderStatus.DRAFT) return 'PENDING_APPROVAL'
 
-        const postedInvoices = (order.supplierInvoices ?? []).filter(
-            (invoice: any) => invoice.status === SupplierInvoiceStatus.POSTED,
-        )
-        if (!postedInvoices.length) return 'PENDING_INVOICE'
-        if (!this.paymentTotals(order).isPaid) return 'PENDING_PAYMENT'
-
         const totals = this.quantityTotals(order)
-        if (totals.receivedQty > 0 && totals.remainingToReceive <= 0) return 'COMPLETED'
+        const payment = this.paymentTotals(order)
+        const invoiced = totals.invoicedQty >= totals.orderedQty && totals.orderedQty > 0
+        if (payment.isPaid && invoiced && totals.remainingToReceive <= 0) return 'COMPLETED'
+        if (!payment.isPaid) return 'PENDING_PAYMENT'
+        if (!invoiced) return 'PENDING_INVOICE'
         if (totals.receivedQty > 0) return 'RECEIVING'
         return 'READY_TO_RECEIVE'
     }
@@ -257,7 +241,11 @@ export class CommercialRetailService {
         }
     }
 
-    async list(query: ListCommercialRetailQueryDto) {
+    /**
+     * Danh sách đơn lẻ kèm số đếm từng tab. Trạng thái tính từ chứng từ nên lọc trong bộ nhớ.
+     * Tab "Cần xử lý" (MINE) = đơn có việc đang mở của phòng người đang xem; RECEIVE = chờ / đang nhập kho.
+     */
+    async list(query: ListCommercialRetailQueryDto, departments: string[] = []) {
         const page = Math.max(query.page ?? 1, 1)
         const limit = Math.min(Math.max(query.limit ?? 20, 1), 100)
         const keyword = query.keyword?.trim()
@@ -273,42 +261,35 @@ export class CommercialRetailService {
                 ? {
                       OR: [
                           { orderNo: { contains: keyword, mode: 'insensitive' } },
+                          { supplier: { code: { contains: keyword, mode: 'insensitive' } } },
                           { supplier: { name: { contains: keyword, mode: 'insensitive' } } },
+                          { salesOrder: { orderNo: { contains: keyword, mode: 'insensitive' } } },
+                          { lines: { some: { product: { code: { contains: keyword, mode: 'insensitive' } } } } },
                       ],
                   }
                 : {}),
         }
+        const rows = await this.prisma.purchaseOrder.findMany({
+            where,
+            include: detailInclude,
+            orderBy: [{ orderDate: 'desc' }, { createdAt: 'desc' }],
+            take: 1000,
+        })
+        const tasks = await openWorkflowTasks(this.prisma, COMMERCIAL_RETAIL_FLOW, rows.map((row) => row.id), departments)
+        const items = rows.map((row) => ({ ...this.mapOrder(row), openTasks: tasks.get(row.id) ?? [] }))
 
-        // Lifecycle is derived, not stored, so it has to be filtered after mapping.
-        if (query.lifecycle) {
-            const rows = await this.prisma.purchaseOrder.findMany({
-                where,
-                include: detailInclude,
-                orderBy: [{ orderDate: 'desc' }, { createdAt: 'desc' }],
-                take: 1000,
-            })
-            const matching = rows
-                .map((row) => this.mapOrder(row))
-                .filter((item) => item.lifecycle === query.lifecycle)
-            return {
-                items: matching.slice((page - 1) * limit, page * limit),
-                total: matching.length,
-                page,
-                limit,
-            }
-        }
+        const mine = (item: (typeof items)[number]) => item.openTasks.some((task) => departments.includes(task.departmentKey))
+        const isReceive = (item: (typeof items)[number]) => item.lifecycle === 'READY_TO_RECEIVE' || item.lifecycle === 'RECEIVING'
+        const counts: Record<string, number> = { ALL: items.length, MINE: items.filter(mine).length, RECEIVE: items.filter(isReceive).length }
+        for (const item of items) counts[item.lifecycle] = (counts[item.lifecycle] ?? 0) + 1
 
-        const [rows, total] = await this.prisma.$transaction([
-            this.prisma.purchaseOrder.findMany({
-                where,
-                include: detailInclude,
-                orderBy: [{ orderDate: 'desc' }, { createdAt: 'desc' }],
-                skip: (page - 1) * limit,
-                take: limit,
-            }),
-            this.prisma.purchaseOrder.count({ where }),
-        ])
-        return { items: rows.map((row) => this.mapOrder(row)), total, page, limit }
+        const matching = items.filter((item) => {
+            if (!query.lifecycle || query.lifecycle === 'ALL') return true
+            if (query.lifecycle === 'MINE') return mine(item)
+            if (query.lifecycle === 'RECEIVE') return isReceive(item)
+            return item.lifecycle === query.lifecycle
+        })
+        return { items: matching.slice((page - 1) * limit, page * limit), total: matching.length, page, limit, counts }
     }
 
     async detail(id: string) {
@@ -322,12 +303,14 @@ export class CommercialRetailService {
         })
         if (!order) throw new NotFoundException('COMMERCIAL_RETAIL_PURCHASE_NOT_FOUND')
 
+        const tasks = await openWorkflowTasks(this.prisma, COMMERCIAL_RETAIL_FLOW, [order.id])
         return {
             ...order,
             lifecycle: this.lifecycle(order),
             quantities: this.quantityTotals(order),
             payment: this.paymentTotals(order),
             profitAndLoss: this.profitAndLoss(order),
+            openTasks: tasks.get(order.id) ?? [],
         }
     }
 }
