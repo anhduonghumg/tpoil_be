@@ -17,6 +17,13 @@ export class PurchaseTermOrderDocumentsController {
         return this.service.generate(orderId, dto)
     }
 
+    /** Xem trước đơn theo mẫu của NCC (không lưu) để người lập sửa câu chữ trước khi lập. */
+    @Post(':orderId/order-document/preview')
+    @RequirePermissions(PERMISSIONS.purchases.view)
+    preview(@Param('orderId') orderId: string, @Body() dto: GenerateTermOrderDocumentDto = {}) {
+        return this.service.preview(orderId, dto)
+    }
+
     @Get(':orderId/order-document')
     @RequirePermissions(PERMISSIONS.purchases.view)
     detail(@Param('orderId') orderId: string) {

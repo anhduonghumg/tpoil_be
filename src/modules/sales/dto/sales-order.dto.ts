@@ -6,6 +6,7 @@ import {
     IsBoolean,
     IsDateString,
     IsEnum,
+    IsIn,
     IsInt,
     IsNumber,
     IsOptional,
@@ -23,6 +24,7 @@ import {
     SalesOrderKind,
     SalesOrderSupplySource,
 } from '@prisma/client'
+import { REPRINT_REASON_KEYS, type ReprintReason } from '../document-check/document-check.reasons'
 
 export class SalesOrderLineDto {
     @IsUUID()
@@ -324,6 +326,21 @@ export class PrintSalesOrdersDto {
     @IsOptional()
     @IsEnum(SalesOrderKind)
     kind?: SalesOrderKind
+
+    /** Mẫu in ("SYSTEM" = mẫu hệ thống); trống = mẫu đang dùng của từng khách. Các đơn phải cùng loại mẫu. */
+    @IsOptional()
+    @IsString()
+    templateId?: string
+
+    /** In lại đơn đã in / đã gửi khách: lý do (xem Theo dõi chứng từ). */
+    @IsOptional()
+    @IsIn(REPRINT_REASON_KEYS)
+    reason?: ReprintReason
+
+    @IsOptional()
+    @IsString()
+    @MaxLength(500)
+    note?: string
 }
 
 /** Gộp các đơn nháp cùng khách, cùng ngày thành một đơn. */
@@ -331,6 +348,33 @@ export class MergeSalesOrdersDto {
     @IsArray()
     @ArrayMinSize(2)
     @ArrayMaxSize(100)
+    @IsUUID(undefined, { each: true })
+    ids!: string[]
+}
+
+/**
+ * Sale sửa chiết khấu ngay trên bảng Nháp. Gửi trường nào thì đổi trường đó; CK cuối
+ * luôn = CK gốc + CK điều chỉnh.
+ */
+export class AdjustDraftLineDiscountDto {
+    @IsOptional()
+    @Type(() => Number)
+    @IsNumber()
+    @Min(0)
+    discountBaseAmount?: number
+
+    /** Được phép âm để giảm bớt chiết khấu gốc. */
+    @IsOptional()
+    @Type(() => Number)
+    @IsNumber()
+    discountAdjustmentAmount?: number
+}
+
+/** Áp chiết khấu công bố theo ngày đơn cho các đơn nháp đã chọn. */
+export class ApplyAnnouncedDiscountsDto {
+    @IsArray()
+    @ArrayMinSize(1)
+    @ArrayMaxSize(300)
     @IsUUID(undefined, { each: true })
     ids!: string[]
 }

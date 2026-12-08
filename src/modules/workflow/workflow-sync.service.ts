@@ -2,7 +2,18 @@ import { Injectable, Logger } from '@nestjs/common'
 import { Prisma, WorkflowTaskStatus } from '@prisma/client'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { COMMERCIAL_LOT_CASE_INCLUDE, COMMERCIAL_LOT_FLOW, commercialLotCaseFacts } from './flows/commercial-lot.flow'
+import { CONTRACT_LEGAL_CASE_INCLUDE, CONTRACT_LEGAL_EXCLUDED_TYPES, CONTRACT_LEGAL_FLOW, contractLegalCaseFacts } from './flows/contract-legal.flow'
 import { COMMERCIAL_RETAIL_CASE_INCLUDE, COMMERCIAL_RETAIL_FLOW, commercialRetailCaseFacts } from './flows/commercial-retail.flow'
+import {
+    SALES_ORDER_CASE_INCLUDE,
+    SALES_ORDER_FLOW,
+    SALES_WITHDRAWAL_CASE_INCLUDE,
+    SALES_WITHDRAWAL_FLOW,
+    salesOrderCaseFacts,
+    salesOrderHasCase,
+    salesWithdrawalCaseFacts,
+    salesWithdrawalHasCase,
+} from './flows/sales.flow'
 import { TERM_CASE_INCLUDE, TERM_PURCHASE_FLOW, TERM_PURCHASE_FLOW_CODE, termCaseFacts } from './flows/term-purchase.flow'
 import { projectedEnd, resolveCase } from './workflow-engine'
 import type { ResolvedStep, WorkflowCaseFacts, WorkflowFlowDef } from './workflow.types'
@@ -48,6 +59,26 @@ export class WorkflowSyncService {
         }, 400)
     }
 
+    private readonly pendingContracts = new Set<string>()
+    private contractTimer?: NodeJS.Timeout
+
+    /** Như schedule nhưng cho hợp đồng (hộp việc Pháp chế). Không rõ hợp đồng nào thì soát hết hợp đồng. */
+    scheduleContract(contractId?: string | null) {
+        this.pendingContracts.add(contractId ?? '*')
+        if (this.contractTimer) return
+        this.contractTimer = setTimeout(() => {
+            this.contractTimer = undefined
+            const ids = [...this.pendingContracts]
+            this.pendingContracts.clear()
+            void (async () => {
+                if (ids.includes('*')) return void (await this.syncAllContracts())
+                for (const id of ids) {
+                    await this.syncContract(id).catch((e: unknown) => this.logger.warn(`Đồng bộ việc hợp đồng ${id} lỗi: ${String(e)}`))
+                }
+            })().catch((e: unknown) => this.logger.warn(`Soát việc hợp đồng lỗi: ${String(e)}`))
+        }, 400)
+    }
+
     private allTimer?: NodeJS.Timeout
     private lastAll = 0
 
@@ -83,7 +114,182 @@ export class WorkflowSyncService {
                 this.logger.warn(`Đồng bộ việc đơn ${o.id} lỗi: ${String(e)}`)
             }
         }
-        return { total: orders.length, ok }
+        const contracts = await this.syncAllContracts()
+        const sales = await this.syncAllSales()
+        return { total: orders.length + contracts.total + sales.total, ok: ok + contracts.ok + sales.ok }
+    }
+
+    private readonly pendingSales = new Set<string>()
+    private salesTimer?: NodeJS.Timeout
+    private lastSalesAll = 0
+
+    /**
+     * Hộp việc Bán hàng. Chỉ ĐỌC chứng từ bán hàng để tính việc, không đổi gì của đơn.
+     * Rõ chứng từ thì tính riêng nó; không rõ (hóa đơn, công nợ, lệnh xuất...) thì soát lại các hồ sơ bán hàng đang mở.
+     */
+    scheduleSales(target: { orderId?: string | null; withdrawalId?: string | null } = {}) {
+        if (target.orderId) this.pendingSales.add(`o:${target.orderId}`)
+        else if (target.withdrawalId) this.pendingSales.add(`w:${target.withdrawalId}`)
+        else this.pendingSales.add('*')
+        if (this.salesTimer) return
+        // Soát cả lượt tối đa 1 lần / 10 giây; tính riêng một chứng từ thì làm ngay.
+        const wait = this.pendingSales.has('*') ? Math.max(500, this.lastSalesAll + 10_000 - Date.now()) : 400
+        this.salesTimer = setTimeout(() => {
+            this.salesTimer = undefined
+            const ids = [...this.pendingSales]
+            this.pendingSales.clear()
+            void (async () => {
+                if (ids.includes('*')) {
+                    this.lastSalesAll = Date.now()
+                    return void (await this.syncAllSales())
+                }
+                for (const id of ids) {
+                    const run = id.startsWith('o:') ? this.syncSalesOrder(id.slice(2)) : this.syncSalesWithdrawal(id.slice(2))
+                    await run.catch((e: unknown) => this.logger.warn(`Đồng bộ việc bán hàng ${id} lỗi: ${String(e)}`))
+                }
+            })().catch((e: unknown) => this.logger.warn(`Soát việc bán hàng lỗi: ${String(e)}`))
+        }, wait)
+    }
+
+    /** Soát đơn bán / yêu cầu rút còn mở, vừa đổi gần đây, hoặc còn hồ sơ đang mở (ví dụ đơn đã xong nhưng chưa thu đủ tiền). */
+    async syncAllSales() {
+        const since = new Date(Date.now() - 2 * 24 * 3_600_000)
+        const notDraftOnly = { NOT: { status: 'DRAFT' as const, approvalCycle: 0, submittedAt: null } }
+        const [orders, withdrawals, openCases] = await Promise.all([
+            this.prisma.salesOrder.findMany({
+                where: {
+                    kind: { in: ['SINGLE', 'LOT'] },
+                    ...notDraftOnly,
+                    OR: [{ status: { notIn: ['COMPLETED', 'CANCELLED'] } }, { updatedAt: { gte: since } }],
+                },
+                select: { id: true },
+            }),
+            this.prisma.salesLotWithdrawalRequest.findMany({
+                where: { ...notDraftOnly, OR: [{ status: { notIn: ['ISSUED', 'CANCELLED'] } }, { updatedAt: { gte: since } }] },
+                select: { id: true },
+            }),
+            this.prisma.workflowCase.findMany({
+                where: { flowCode: { in: [SALES_ORDER_FLOW.code, SALES_WITHDRAWAL_FLOW.code] }, completedAt: null, cancelledAt: null },
+                select: { flowCode: true, caseId: true },
+            }),
+        ])
+        const orderIds = new Set([...orders.map((o) => o.id), ...openCases.filter((c) => c.flowCode === SALES_ORDER_FLOW.code).map((c) => c.caseId)])
+        const withdrawalIds = new Set([...withdrawals.map((w) => w.id), ...openCases.filter((c) => c.flowCode === SALES_WITHDRAWAL_FLOW.code).map((c) => c.caseId)])
+        let ok = 0
+        for (const id of orderIds) {
+            try {
+                await this.syncSalesOrder(id)
+                ok += 1
+            } catch (e) {
+                this.logger.warn(`Đồng bộ việc đơn bán ${id} lỗi: ${String(e)}`)
+            }
+        }
+        for (const id of withdrawalIds) {
+            try {
+                await this.syncSalesWithdrawal(id)
+                ok += 1
+            } catch (e) {
+                this.logger.warn(`Đồng bộ việc rút lô ${id} lỗi: ${String(e)}`)
+            }
+        }
+        return { total: orderIds.size + withdrawalIds.size, ok }
+    }
+
+    private async knownSteps(flowCode: string, caseId: string) {
+        const tasks = await this.prisma.workflowTask.findMany({ where: { flowCode, caseId }, select: { stepKey: true } })
+        return new Set(tasks.map((t) => t.stepKey))
+    }
+
+    async syncSalesOrder(salesOrderId: string) {
+        const order = await this.prisma.salesOrder.findFirst({
+            where: { id: salesOrderId, kind: { in: ['SINGLE', 'LOT'] } },
+            include: SALES_ORDER_CASE_INCLUDE,
+        })
+        const known = await this.knownSteps(SALES_ORDER_FLOW.code, salesOrderId)
+        if (!order) return known.size ? this.closeMissingCase(SALES_ORDER_FLOW, salesOrderId) : null
+        // Nháp chưa từng gửi duyệt là việc riêng của người lập, chưa thành hồ sơ.
+        if (!salesOrderHasCase(order) && !known.size) return null
+        return this.syncCase(SALES_ORDER_FLOW, salesOrderCaseFacts(order, known))
+    }
+
+    async syncSalesWithdrawal(withdrawalId: string) {
+        const request = await this.prisma.salesLotWithdrawalRequest.findUnique({ where: { id: withdrawalId }, include: SALES_WITHDRAWAL_CASE_INCLUDE })
+        const known = await this.knownSteps(SALES_WITHDRAWAL_FLOW.code, withdrawalId)
+        if (!request) return known.size ? this.closeMissingCase(SALES_WITHDRAWAL_FLOW, withdrawalId) : null
+        if (!salesWithdrawalHasCase(request) && !known.size) return null
+        return this.syncCase(SALES_WITHDRAWAL_FLOW, salesWithdrawalCaseFacts(request, known))
+    }
+
+    /** Chứng từ đã bị xóa hẳn (nháp xóa sau khi bị trả về): đóng hồ sơ, hủy việc treo. */
+    private async closeMissingCase(flow: WorkflowFlowDef, caseId: string) {
+        const wfCase = await this.prisma.workflowCase.findUnique({ where: { flowCode_caseId: { flowCode: flow.code, caseId } } })
+        if (!wfCase || wfCase.cancelledAt || wfCase.completedAt) return null
+        return this.syncCase(flow, {
+            caseId,
+            caseCode: wfCase.caseCode,
+            title: wfCase.title ?? wfCase.caseCode,
+            detail: ((wfCase.meta ?? {}) as { detail?: string }).detail ?? '',
+            openedAt: wfCase.openedAt,
+            cancelled: true,
+            completed: false,
+            steps: {},
+        })
+    }
+
+    /**
+     * Soát hợp đồng còn việc pháp chế: chưa đóng, vừa đổi gần đây, hoặc còn hồ sơ đang mở trong hộp việc
+     * (hợp đồng bị xóa hẳn thì chỉ còn hồ sơ — đóng nó lại). Chạy theo vòng 5 phút nên việc gia hạn
+     * tự hiện khi hợp đồng bước vào mốc 30 ngày trước hạn.
+     */
+    async syncAllContracts() {
+        const since = new Date(Date.now() - 2 * 24 * 3_600_000)
+        const [contracts, openCases] = await Promise.all([
+            this.prisma.contract.findMany({
+                where: { OR: [{ deletedAt: null, status: { notIn: ['Terminated', 'Cancelled'] } }, { updatedAt: { gte: since } }] },
+                select: { id: true },
+            }),
+            this.prisma.workflowCase.findMany({
+                where: { flowCode: CONTRACT_LEGAL_FLOW.code, completedAt: null, cancelledAt: null },
+                select: { caseId: true },
+            }),
+        ])
+        const ids = [...new Set([...contracts.map((c) => c.id), ...openCases.map((c) => c.caseId)])]
+        let ok = 0
+        for (const id of ids) {
+            try {
+                await this.syncContract(id)
+                ok += 1
+            } catch (e) {
+                this.logger.warn(`Đồng bộ việc hợp đồng ${id} lỗi: ${String(e)}`)
+            }
+        }
+        return { total: ids.length, ok }
+    }
+
+    async syncContract(contractId: string) {
+        const flow = CONTRACT_LEGAL_FLOW
+        const contract = await this.prisma.contract.findUnique({ where: { id: contractId }, include: CONTRACT_LEGAL_CASE_INCLUDE })
+        if (!contract || CONTRACT_LEGAL_EXCLUDED_TYPES.includes(contract.contractType.code)) {
+            // Hợp đồng đã xóa hẳn (hoặc đổi sang loại không thuộc pháp chế): đóng hồ sơ còn mở, hủy việc treo.
+            const wfCase = await this.prisma.workflowCase.findUnique({ where: { flowCode_caseId: { flowCode: flow.code, caseId: contractId } } })
+            if (!wfCase || wfCase.cancelledAt || wfCase.completedAt) return null
+            return this.syncCase(flow, {
+                caseId: contractId,
+                caseCode: wfCase.caseCode,
+                title: wfCase.title ?? wfCase.caseCode,
+                detail: ((wfCase.meta ?? {}) as { detail?: string }).detail ?? '',
+                openedAt: wfCase.openedAt,
+                cancelled: true,
+                completed: false,
+                steps: {},
+            })
+        }
+        const tasks = await this.prisma.workflowTask.findMany({ where: { flowCode: flow.code, caseId: contractId }, select: { stepKey: true, availableAt: true } })
+        const facts = contractLegalCaseFacts(contract, new Map(tasks.map((t) => [t.stepKey, t.availableAt])))
+        // Hợp đồng cũ chẳng còn bước nào áp dụng thì không lập hồ sơ cho nó.
+        const anyStep = Object.values(facts.steps).some((s) => s.applicable)
+        if (!anyStep && !tasks.length) return null
+        return this.syncCase(flow, facts)
     }
 
     /** Đồng bộ một đơn mua theo đúng luồng của nó (TERM / mua lô); đơn khác thì bỏ qua. */

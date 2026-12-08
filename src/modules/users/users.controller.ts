@@ -1,4 +1,6 @@
-import { Body, Controller, Delete, Get, Param, Post, Put, Query, UseGuards } from '@nestjs/common'
+import { AuditInterceptor } from 'src/audit/audit.interceptor'
+import { AuditAction, AuditEntity } from 'src/audit/audit.decorator'
+import { Body, Controller, Delete, Get, Param, Post, Put, Query, UseGuards, UseInterceptors } from '@nestjs/common'
 import { CreateUserDto, ResetPasswordDto, SetUserEmployeeDto, SetUserRolesDto, UpdateUserDto } from './dto/user.dto'
 import { UsersService } from './users.service'
 import { RequirePermissions } from 'src/common/auth/permissions.decorator'
@@ -7,6 +9,8 @@ import { PermissionsGuard } from 'src/common/auth/permissions.guard'
 import { PERMISSIONS } from 'src/common/auth/permissions.constant'
 
 @UseGuards(LoggedInGuard, PermissionsGuard)
+@UseInterceptors(AuditInterceptor)
+@AuditEntity('USER')
 @Controller('users')
 export class UsersController {
     constructor(private readonly service: UsersService) {}
@@ -43,6 +47,7 @@ export class UsersController {
 
     @RequirePermissions(PERMISSIONS.users.assignRoles ?? 'users.assign_roles')
     @Put(':id/roles')
+    @AuditAction('ASSIGN_ROLES')
     setRoles(@Param('id') id: string, @Body() dto: SetUserRolesDto) {
         return this.service.setGlobalRoles(id, dto.roleIds ?? [])
     }
@@ -61,6 +66,7 @@ export class UsersController {
 
     @RequirePermissions(PERMISSIONS.users.resetPassword ?? 'users.reset_password')
     @Put(':id/password')
+    @AuditAction('PASSWORD_RESET')
     resetPassword(@Param('id') id: string, @Body() dto: ResetPasswordDto) {
         return this.service.resetPassword(id, dto)
     }

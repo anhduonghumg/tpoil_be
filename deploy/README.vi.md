@@ -21,7 +21,7 @@ Chỉ cổng 80 và 443 được Docker công khai. API, database, Redis không 
 |---|---|---|
 | PostgreSQL | `/srv/tpoil/postgres` | `database.dump` và globals; không tar thư mục DB đang chạy |
 | File upload | `/srv/tpoil/uploads` | `files.tar.gz` |
-| PDF bảng giá | `/srv/tpoil/storage` | `files.tar.gz` |
+| PDF bảng giá, file ký số (bản gốc, nén) | `/srv/tpoil/storage` (`price-pdfs`, `signing`) | `files.tar.gz` |
 | PDF đơn mua xuất hàng loạt | `/srv/tpoil/public-po` | `files.tar.gz` |
 | Redis | `/srv/tpoil/redis` | RDB tham chiếu; không tự phục hồi queue cũ |
 | Source frontend/backend và cấu hình ứng dụng | `/opt/tpoil` | `source-config.tar.gz`; đồng thời lưu trong private Git |
@@ -148,7 +148,7 @@ Dùng hai chuỗi ngẫu nhiên khác nhau cho `POSTGRES_PASSWORD` và `SESSION_
 
 Google Drive của **ứng dụng** vẫn dùng service account hiện có: điền `GOOGLE_SERVICE_ACCOUNT_JSON` dạng JSON một dòng, không có dấu nháy bao ngoài; giữ `\n` trong private key. Kiểm tra quyền trên đúng thư mục/Shared Drive. Service account không có dung lượng sở hữu file cá nhân; việc upload bằng service account cần Shared Drive phù hợp hoặc đổi tích hợp sang OAuth người dùng. Không coi việc share một thư mục My Drive là chắc chắn upload được.
 
-Chuyển đầy đủ cấu hình tích hợp thực tế từ môi trường đang dùng: mail, DeepSeek, MISA, các cờ nghiệp vụ `SALES_*`, `BANK_IMPORT_*` nếu có. File mẫu chỉ liệt kê cấu hình chính. `MISA_MOCK=1` mặc định chỉ dùng kiểm thử; trước khi phát hành hóa đơn thật phải cấu hình và nghiệm thu MISA production, vì code có thể tự rơi về mock nếu thiếu cấu hình.
+Chuyển đầy đủ cấu hình tích hợp thực tế từ môi trường đang dùng: mail, DeepSeek, MISA, các cờ nghiệp vụ `SALES_*`, `BANK_IMPORT_*` nếu có. File mẫu chỉ liệt kê cấu hình chính. `MISA_MOCK=1` mặc định chỉ dùng kiểm thử; trước khi phát hành hóa đơn thật phải cấu hình và nghiệm thu MISA production, Cấu hình MISA chính nhập trên màn Cấu hình xuất hóa đơn (lưu DB, mật khẩu/ClientSecret mã hóa bằng `SETTINGS_SECRET`, thiếu thì dùng `SESSION_SECRET` — đổi khóa này thì phải nhập lại). Dòng cấu hình trong DB thiếu thông tin sẽ báo lỗi chứ không tự giả lập; chỉ khi chưa có dòng nào và thiếu `MISA_CLIENT_ID` thì mới giả lập.
 
 Frontend được build với API `/api`; không đưa secret vào biến `VITE_*` vì chúng xuất hiện trong trình duyệt. Image backend có Chromium và font Linux; vẫn phải kiểm tra PDF tiếng Việt, logo, phân trang.
 

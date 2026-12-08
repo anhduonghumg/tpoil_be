@@ -8,6 +8,7 @@ import { CustomerImportService } from './customer-import.service'
 describe('Customer import HTTP contract', () => {
     let app: INestApplication
     const service = {
+        inspect: jest.fn().mockReturnValue({ columns: [] }),
         preview: jest.fn().mockResolvedValue({ rows: [], total: 0, errorCount: 0 }),
         import: jest.fn().mockResolvedValue({ imported: 1 }),
         template: jest.fn().mockResolvedValue(Buffer.from('template')),
@@ -56,9 +57,20 @@ describe('Customer import HTTP contract', () => {
     it('passes the original file and screen kind to preview and to the atomic importer', async () => {
         const buffer = Buffer.from('test-data')
         await request(app.getHttpServer()).post('/customers/import/preview').set('x-test-permissions', 'customers.create').field('kind', 'CUSTOMER').attach('file', buffer, 'test.xlsx').expect(201)
-        expect(service.preview).toHaveBeenCalledWith(buffer, 'CUSTOMER')
+        expect(service.preview).toHaveBeenCalledWith(buffer, 'CUSTOMER', {})
         const response = await request(app.getHttpServer()).post('/customers/import').set('x-test-permissions', 'customers.create').field('kind', 'SUPPLIER').attach('file', buffer, 'test.xls').expect(201)
-        expect(service.import).toHaveBeenCalledWith(buffer, 'SUPPLIER')
+        expect(service.import).toHaveBeenCalledWith(buffer, 'SUPPLIER', {})
         expect(response.body.data.imported).toBe(1)
+    })
+
+    it('passes the sheet, header row and column mapping chosen by the user', async () => {
+        const buffer = Buffer.from('test-data')
+        await request(app.getHttpServer()).post('/customers/import/inspect').set('x-test-permissions', 'customers.create').field('sheet', 'KH').field('headerRow', '3').attach('file', buffer, 'test.xlsx').expect(201)
+        expect(service.inspect).toHaveBeenCalledWith(buffer, { sheet: 'KH', headerRow: 3 })
+        await request(app.getHttpServer()).post('/customers/import').set('x-test-permissions', 'customers.create').field('kind', 'CUSTOMER').field('sheet', 'KH').field('headerRow', '3').field('mapping', JSON.stringify({ name: 2, code: null })).attach('file', buffer, 'test.xlsx').expect(201)
+        expect(service.import).toHaveBeenCalledWith(buffer, 'CUSTOMER', { sheet: 'KH', headerRow: 3, mapping: { name: 2, code: null } })
+        for (const mapping of ['not-json', '[1]', '{"name":"B"}']) {
+            await request(app.getHttpServer()).post('/customers/import/preview').set('x-test-permissions', 'customers.create').field('kind', 'CUSTOMER').field('mapping', mapping).attach('file', buffer, 'test.xlsx').expect(400)
+        }
     })
 })

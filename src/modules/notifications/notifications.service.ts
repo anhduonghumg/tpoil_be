@@ -122,6 +122,9 @@ export class NotificationsService {
             VIEW_SALES_TRANSPORT_REQUEST: '/operations/sales-transport-requests',
             REGISTER_CHARTER_COSTS: '/operations/charter-orders',
             COMPLETE_TERM_CHARTER: '/operations/charter-orders',
+            APPROVE_INSURANCE_PAYMENT: '/banking/approvals',
+            PAY_INSURANCE_PAYMENT: '/banking/payments',
+            FIX_INSURANCE_PAYMENT: '/operations/charter-insurances',
         }
         const menuCounts: Record<string, number> = {}
         let openWorkItems = 0

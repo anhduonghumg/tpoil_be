@@ -1,3 +1,4 @@
+import { AuditAction, AuditEntity } from 'src/audit/audit.decorator'
 import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UseGuards, UseInterceptors } from '@nestjs/common'
 import { ContractTypesService } from './contract-types.service'
 import { ContractTypeListQueryDto } from './dto/contract-type-list-query.dto'
@@ -55,6 +56,7 @@ export class ContractTypesController {
     }
 
     @Post('delete-multiple')
+    @AuditAction('DELETE')
     async deleteMultiple(@Req() req: Request, @Body('ids') ids: string[]) {
         const rs = await this.service.deleteMultiple(ids)
         return success(rs, 'OK', 200, getReqId(req))

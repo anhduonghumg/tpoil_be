@@ -47,7 +47,7 @@ export class OutgoingForTargetQueryDto {
 
 export class OutgoingMatchTargetDto {
     @IsString()
-    @Matches(/^(CP|CL|TI|GP|GR):[0-9a-f-]{36}(:([0-9a-f-]{36}|-))?$/)
+    @Matches(/^(CP|CL|TI|TR|GP|GR):[0-9a-f-]{36}(:([0-9a-f-]{36}|-))?$/)
     key!: string
 
     @IsOptional()

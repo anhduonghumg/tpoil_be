@@ -10,29 +10,155 @@ generator client {
   provider = "prisma-client-js"
 }
 
-/// Immutable PDF signing attempts shared by business modules. Bytes are private DB data,
-/// never served through the public uploads directory. Provider PIN/private key stay local.
+/// Một chữ ký trên tài liệu (dùng chung cho mọi nghiệp vụ).
+/// - Bên bán (party SELLER): "In (KS)" tạo dòng PENDING (chờ ký) → SIGNING → SIGNED; hoặc CANCELLED.
+///   Công ty ký qua EasySign (HSM). FAILED là lần hỏng cũ (bản VNPT), không còn tạo mới.
+/// - Bên mua (party BUYER): file khách tự ký rồi gửi lại, hệ thống kiểm tra —
+///   VALID / NEEDS_REVIEW → ACCEPTED | REJECTED, hoặc INVALID (không qua kiểm tra, không giữ file).
+/// File gốc lưu trên VPS (`storageKey`, thư mục riêng tư có backup hằng đêm): nén brotli, bản khách ký chỉ lưu phần
+/// nối thêm. Google Drive là bản sao để nhân viên tra, worker đẩy lên sau (`driveFileId`, `driveSyncedAt`).
 model SigningDocument {
-  id            String    @id @default(uuid()) @db.Uuid
-  sourceType    String    @db.VarChar(80)
-  sourceId      String    @db.Uuid
-  sourceHash    String    @db.Char(64)
-  title         String
-  provider      String    @default("VNPT")
-  status        String    @default("PREPARED")
-  preparedPdf   Bytes
-  preparedHash  String    @db.Char(64)
-  signedPdf     Bytes?
-  signedHash    String?   @db.Char(64)
-  cmsHash       String?   @db.Char(64)
-  certificate   Json?
-  createdById   String    @db.Uuid
-  completedById String?   @db.Uuid
-  createdAt     DateTime  @default(now()) @db.Timestamptz(6)
-  expiresAt     DateTime  @db.Timestamptz(6)
-  completedAt   DateTime? @db.Timestamptz(6)
+  id               String              @id @default(uuid()) @db.Uuid
+  /// Loại chứng từ: SALES_ORDER | ORDER_LIST | CONSIGNMENT_STATEMENT | DEBT_RECONCILIATION | LOT_DELIVERY_LIST
+  sourceType       String              @db.VarChar(80)
+  /// Định danh chứng từ trong loại: id đơn, "<khách>:<kỳ>", id hóa đơn…
+  sourceKey        String
+  /// Tham số dựng lại chứng từ (kỳ, mẫu in, đại diện…) — đủ để dựng lại PDF lúc ký.
+  params           Json?
+  customerPartyId  String?             @db.Uuid
+  /// Số chứng từ để hiện và đặt tên file (VD số đơn, "T11-2026").
+  documentNo       String?
+  /// Ngày của chứng từ (ngày đơn, cuối kỳ bảng kê, ngày hóa đơn) — lọc "chứng từ tháng 11" dù ký đầu tháng 12.
+  documentDate     DateTime?           @db.Date
+  /// Mã băm dữ liệu chứng từ (lúc tạo, rồi lúc ký) — khác mã hiện tại nghĩa là đã sửa sau khi ký.
+  sourceHash       String              @db.Char(64)
+  title            String
+  party            String              @default("SELLER") @db.VarChar(10)
+  /// Bản khách ký → bản bên bán mà khách ký lên.
+  parentId         String?             @db.Uuid
+  /// EASYSIGN | STAFF_UPLOAD | CUSTOMER_LINK
+  channel          String              @default("EASYSIGN") @db.VarChar(20)
+  provider         String              @default("EASYSIGN")
+  environment      SigningEnvironment?
+  status           String              @default("SIGNED")
+  /// Mã băm PDF trước khi chữ ký này được thêm: bản ký phải bắt đầu đúng bằng các byte đó.
+  unsignedHash     String?             @db.Char(64)
+  signedHash       String?             @db.Char(64)
+  fileSize         Int?
+  fileName         String?
+  /// Vị trí file gốc trong kho của hệ thống: "blob:<sha256>" hoặc "delta:<sha256 bản gốc>:<sha256>".
+  storageKey       String?
+  /// Thư mục bản sao trên Drive (dưới "KY SO"), VD "DON DAT HANG/2026/KH01/BH001".
+  drivePath        String?
+  driveSyncedAt    DateTime?           @db.Timestamptz(6)
+  driveError       String?
+  /// Lần gần nhất tải file / ZIP để gửi khách (bản công ty ký) — để biết đã gửi chưa, khỏi gửi lại.
+  sentAt           DateTime?           @db.Timestamptz(6)
+  /// Tên file khách/nhân viên tải lên (bản bên mua).
+  originalFilename String?
+  driveFileId      String?
+  driveFolderId    String?
+  certificateId    String?             @db.Uuid
+  /// Chứng thư thực sự đã ký (đọc từ chữ ký trong PDF), không phải chỉ thứ đã chọn.
+  certificate      Json?
+  signerTaxCode    String?             @db.VarChar(20)
+  /// Kết quả tự kiểm tra (+ kết quả kiểm tra của EasySign với bản bên bán).
+  verification     Json?
+  error            String?
+  reviewedById     String?             @db.Uuid
+  reviewedAt       DateTime?           @db.Timestamptz(6)
+  reviewNote       String?
+  createdById      String              @db.Uuid
+  createdAt        DateTime            @default(now()) @db.Timestamptz(6)
+  /// Lúc bắt đầu ký (SIGNING) — kẹt quá lâu (máy chủ khởi động lại giữa chừng) thì trả về chờ ký.
+  startedAt        DateTime?           @db.Timestamptz(6)
+  completedAt      DateTime?           @db.Timestamptz(6)
+  cancelledById    String?             @db.Uuid
+  cancelledAt      DateTime?           @db.Timestamptz(6)
 
-  @@index([sourceType, sourceId, createdAt])
+  signingCertificate SigningCertificate? @relation(fields: [certificateId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  parent             SigningDocument?    @relation("SigningDocumentParent", fields: [parentId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  children           SigningDocument[]   @relation("SigningDocumentParent")
+
+  @@index([sourceType, sourceKey, createdAt])
+  @@index([party, status, createdAt])
+  @@index([customerPartyId, documentDate])
+  @@index([parentId])
+  @@index([signedHash])
+}
+
+/// Chứng thư gốc tin cậy (VD Root CA quốc gia) để kiểm tra chữ ký khách: chuỗi chứng thư của người ký
+/// phải nối được lên một trong các gốc này. Quản trị tải lên ở màn Ký số HSM.
+model SigningTrustedRoot {
+  id                String   @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  subject           String
+  fingerprintSha256 String   @unique @db.Char(64)
+  der               Bytes
+  validFrom         DateTime @db.Timestamptz(6)
+  validTo           DateTime @db.Timestamptz(6)
+  createdById       String?  @db.Uuid
+  createdAt         DateTime @default(now()) @db.Timestamptz(6)
+}
+
+enum SigningEnvironment {
+  TEST
+  PRODUCTION
+}
+
+/// Kết nối EasySign theo môi trường (Thử / Thật) — đúng một dòng active. Mật khẩu mã hóa bằng secret-box.
+model SigningProviderConfig {
+  id          String             @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  environment SigningEnvironment @unique
+  active      Boolean            @default(false)
+  provider    String             @default("EASYSIGN")
+  baseUrl     String
+  username    String
+  password    String
+  updatedById String?            @db.Uuid
+  version     Int                @default(1)
+  createdAt   DateTime           @default(now()) @db.Timestamptz(6)
+  updatedAt   DateTime           @updatedAt @db.Timestamptz(6)
+
+  certificates SigningCertificate[]
+}
+
+/// Chứng thư số trên HSM EasySign. PIN mã hóa bằng secret-box, không bao giờ trả về trình duyệt.
+/// Chỉ người trong danh sách `users` mới được ký bằng chứng thư này.
+model SigningCertificate {
+  id           String             @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  environment  SigningEnvironment
+  label        String
+  serial       String
+  pin          String
+  subject      String
+  issuer       String
+  validFrom    DateTime           @db.Timestamptz(6)
+  validTo      DateTime           @db.Timestamptz(6)
+  /// Mẫu chữ ký trên EasySign; trống = mẫu mặc định của tài khoản.
+  templateId   Int?
+  templateName String?
+  active       Boolean            @default(true)
+  createdById  String?            @db.Uuid
+  updatedById  String?            @db.Uuid
+  createdAt    DateTime           @default(now()) @db.Timestamptz(6)
+  updatedAt    DateTime           @updatedAt @db.Timestamptz(6)
+
+  config    SigningProviderConfig    @relation(fields: [environment], references: [environment], onDelete: Restrict, onUpdate: Cascade)
+  users     SigningCertificateUser[]
+  documents SigningDocument[]
+
+  @@unique([environment, serial])
+}
+
+model SigningCertificateUser {
+  certificateId String @db.Uuid
+  userId        String @db.Uuid
+
+  certificate SigningCertificate @relation(fields: [certificateId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  user        User               @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@id([certificateId, userId])
+  @@index([userId])
 }
 
 // =======================================
@@ -669,6 +795,7 @@ enum PaymentFundingSource {
 }
 
 enum GeneralPaymentRequestCategory {
+  CARGO_INSURANCE
   INTERNAL_EXPENSE
   FIXED_ASSET
   TAX_AND_FEE
@@ -1250,6 +1377,7 @@ model User {
   notificationPreferences NotificationPreference[]
   notificationDevices     NotificationDevice[]
   notificationWorkItems   NotificationWorkItem[]
+  signingCertificates     SigningCertificateUser[]
 }
 
 // =======================================
@@ -1476,12 +1604,16 @@ model Employee {
   memberships  EmployeeDepartment[]
   managerRoles DepartmentManager[]
 
-  customersSalesOwner      Party[]        @relation("customer_sales_owner_emp")
-  customersAccountingOwner Party[]        @relation("customer_accounting_owner_emp")
-  customersLegalOwner      Party[]        @relation("customer_legal_owner_emp")
-  customersDocumentOwner   Party[]        @relation("customer_document_owner_emp")
-  salesInvoicesAccountant  SalesInvoice[] @relation("SalesInvoiceAccountant")
-  salesOrdersOwned         SalesOrder[]   @relation("SalesOrderSalesOwner")
+  customersSalesOwner         Party[]               @relation("customer_sales_owner_emp")
+  customersAccountingOwner    Party[]               @relation("customer_accounting_owner_emp")
+  customersLegalOwner         Party[]               @relation("customer_legal_owner_emp")
+  customersDocumentOwner      Party[]               @relation("customer_document_owner_emp")
+  salesInvoicesAccountant     SalesInvoice[]        @relation("SalesInvoiceAccountant")
+  customerOwnerChanges        CustomerOwnerChange[] @relation("customer_owner_change_employee")
+  documentSetsSalesOwner      DocumentCheckSet[]    @relation("doc_check_sales_owner")
+  documentSetsAccountingOwner DocumentCheckSet[]    @relation("doc_check_accounting_owner")
+  documentSetsDocumentOwner   DocumentCheckSet[]    @relation("doc_check_document_owner")
+  salesOrdersOwned            SalesOrder[]          @relation("SalesOrderSalesOwner")
 
   createdAt DateTime  @default(now())
   updatedAt DateTime  @updatedAt
@@ -2067,8 +2199,10 @@ model PurchaseOrder {
   orderDate    DateTime
   expectedDate DateTime?
 
-  paymentNote String?
-  note        String?
+  /// Đơn mua thương mại: nội dung đơn đặt hàng đã điền theo mẫu của NCC (in lại như lúc in). Null = mẫu mặc định / mẫu hệ thống.
+  printContent Json?
+  paymentNote  String?
+  note         String?
 
   contractNo       String?
   contractId       String?   @db.Uuid
@@ -2152,9 +2286,25 @@ model TermPurchaseProfile {
   cargoTankActualLiter Decimal?  @db.Decimal(24, 3)
   cargoTankV15Liter    Decimal?  @db.Decimal(24, 3)
 
+  /// Nguồn gốc hàng hóa của lô (danh mục Mua hàng → Nguồn gốc hàng).
+  goodsOriginId String?      @db.Uuid
+  goodsOrigin   GoodsOrigin? @relation(fields: [goodsOriginId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
   purchaseOrder PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Restrict, onUpdate: Cascade)
 
   @@index([orderGroupId])
+  @@index([goodsOriginId])
+}
+
+/// Danh mục nguồn gốc hàng hóa (Mua hàng). Đơn TERM chọn một nguồn.
+model GoodsOrigin {
+  id        String   @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  code      String   @unique
+  name      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  termProfiles TermPurchaseProfile[]
 }
 
 model PurchaseOrderLine {
@@ -2305,6 +2455,9 @@ model PurchaseTermOrderDocument {
   documentDate DateTime @db.Date
   /// Mẫu in theo NCC (STANDARD = mẫu chung, HAI_LINH = đề nghị mua hàng của Hải Linh). Xem pricing/order-templates.ts.
   templateCode String   @default("STANDARD")
+  /// Nội dung đơn đã điền theo mẫu của NCC lúc lập (tiêu đề, căn cứ, cột, điều khoản, ô ký) — in lại y như cũ.
+  /// Null = đơn lập theo mẫu viết sẵn trong code (templateCode).
+  content      Json?
 
   buyerName    String
   buyerAddress String?
@@ -2316,7 +2469,7 @@ model PurchaseTermOrderDocument {
   supplierPhone   String?
 
   contractNo        String?
-  contractDate      DateTime? @db.Date
+  contractDate      DateTime?         @db.Date
   appendixNo        String?
   deliveryTimeText  String?
   deliveryLocation  String?
@@ -2571,6 +2724,13 @@ model GeneralPaymentRequest {
   bankCheckNote          String?
   returnedReason         String?
   createdById            String?                       @db.Uuid
+  /// Nghiệp vụ sinh ra đề nghị, VD SHIP_CHARTER_INSURANCE + id dòng bảo hiểm. Trống = chi khác lập tay.
+  sourceType             String?
+  sourceId               String?                       @db.Uuid
+  requesterName          String?
+  requesterDepartment    String?
+  /// Câu chữ phiếu in đã điền (sửa riêng cho phiếu này), dựng từ PaymentRequestPrintTemplate.
+  printContent           Json?
   createdAt              DateTime                      @default(now())
   updatedAt              DateTime                      @updatedAt
 
@@ -2579,6 +2739,19 @@ model GeneralPaymentRequest {
   @@index([status, requestDate])
   @@index([category, status])
   @@index([beneficiaryName])
+  @@index([sourceType, sourceId])
+}
+
+/// Mẫu phiếu đề nghị thanh toán theo loại chi (VD bảo hiểm hàng hóa). Câu chữ có chỗ điền {…};
+/// mỗi phiếu lưu bản đã điền ở GeneralPaymentRequest.printContent.
+model PaymentRequestPrintTemplate {
+  id          String   @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  code        String   @unique
+  name        String
+  content     Json
+  updatedById String?  @db.Uuid
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
 }
 
 model GeneralPaymentRequestPayment {
@@ -4499,19 +4672,19 @@ enum ReceiptAdjustmentStatus {
 }
 
 model ReceiptAdjustmentRequest {
-  id                    String                  @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
-  goodsReceiptId        String                  @db.Uuid
-  receipt               GoodsReceipt            @relation(fields: [goodsReceiptId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  status                ReceiptAdjustmentStatus @default(PENDING)
-  receiptVersion        Int
-  beforeSnapshot        Json
-  proposedSnapshot      Json
-  reason                String
-  requestedById         String                  @db.Uuid
-  reviewedById          String?                 @db.Uuid
-  reviewNote            String?
-  createdAt             DateTime                @default(now()) @db.Timestamptz(6)
-  reviewedAt            DateTime?               @db.Timestamptz(6)
+  id               String                  @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  goodsReceiptId   String                  @db.Uuid
+  receipt          GoodsReceipt            @relation(fields: [goodsReceiptId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  status           ReceiptAdjustmentStatus @default(PENDING)
+  receiptVersion   Int
+  beforeSnapshot   Json
+  proposedSnapshot Json
+  reason           String
+  requestedById    String                  @db.Uuid
+  reviewedById     String?                 @db.Uuid
+  reviewNote       String?
+  createdAt        DateTime                @default(now()) @db.Timestamptz(6)
+  reviewedAt       DateTime?               @db.Timestamptz(6)
 
   @@index([goodsReceiptId, createdAt])
   @@index([status, createdAt])
@@ -4722,6 +4895,9 @@ model ShipCharterInsurance {
   policyDate         DateTime?                   @db.Date
   insuredValue       Decimal?                    @db.Decimal(18, 2)
   premiumAmount      Decimal                     @default(0) @db.Decimal(18, 2)
+  /// Thuế suất GTGT trên phí bảo hiểm (%). premiumAmount là phí chưa thuế.
+  vatRate            Decimal?                    @db.Decimal(7, 4)
+  vatAmount          Decimal                     @default(0) @db.Decimal(18, 2)
   effectiveFrom      DateTime?                   @db.Date
   effectiveTo        DateTime?                   @db.Date
   fileUrl            String?
@@ -5519,6 +5695,14 @@ model PriceBulletin {
   basisDocNo   String?
   basisDocDate DateTime? @db.Date
 
+  /// Lần gửi quyết định điều chỉnh giá tới email Bộ Công Thương gần nhất: lúc gửi, người gửi,
+  /// danh sách người nhận. Hiện trên màn để khỏi gửi trùng / biết đã gửi chưa.
+  moitEmailSentAt DateTime? @db.Timestamptz
+  moitEmailSentBy String?   @db.Uuid
+  moitEmailSentTo String?
+
+  emailLogs PriceBulletinEmailLog[]
+
   createdBy String?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -5529,6 +5713,40 @@ model PriceBulletin {
   @@unique([fileChecksum])
   @@index([status, effectiveFrom])
   @@index([publishedAt])
+}
+
+/// Nhật ký từng lần gửi quyết định điều chỉnh giá qua email (Bộ Công Thương), cả thành công lẫn
+/// thất bại: gửi lỗi thì xem lại được lỗi gì, lúc nào, ai gửi, gửi từ hộp thư nào tới đâu.
+/// SENT = máy chủ mail của mình đã nhận thư; thư bị trả về sau đó (bounce) nằm trong hộp thư gửi.
+model PriceBulletinEmailLog {
+  id             String   @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  bulletinId     String   @db.Uuid
+  /// SENT | FAILED
+  status         String
+  fromAddr       String?
+  toAddr         String
+  ccAddr         String?
+  subject        String
+  /// Câu giải thích cho người dùng khi lỗi.
+  error          String?
+  /// Nguyên văn lỗi / phản hồi của máy chủ mail (VD "535 Incorrect authentication data") để tra.
+  serverResponse String?
+  messageId      String?
+  sentBy         String?  @db.Uuid
+  createdAt      DateTime @default(now()) @db.Timestamptz
+
+  bulletin PriceBulletin @relation(fields: [bulletinId], references: [id], onDelete: Cascade)
+
+  @@index([bulletinId, createdAt])
+}
+
+/// Cài đặt chung dạng khóa → giá trị JSON, cho các tham số người dùng tự chỉnh trên màn
+/// (VD email nhận thông báo giá của Bộ Công Thương) mà không đáng một bảng riêng.
+model AppSetting {
+  key       String   @id
+  value     Json
+  updatedBy String?  @db.Uuid
+  updatedAt DateTime @updatedAt @db.Timestamptz
 }
 
 model PriceBulletinItem {
@@ -5550,13 +5768,16 @@ model PriceBulletinItem {
 }
 
 model VatRate {
-  id        String  @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
-  name      String  @unique
-  rate      Decimal @db.Decimal(5, 2)
-  isExempt  Boolean @default(false)
-  isActive  Boolean @default(true)
-  isDefault Boolean @default(false)
-  sortOrder Int     @default(0)
+  id        String      @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  name      String      @unique
+  rate      Decimal     @db.Decimal(5, 2)
+  /// Loại thuế theo nhãn hóa đơn điện tử (MISA VATRateName). RATE = có thuế suất %.
+  kind      VatRateKind @default(RATE)
+  /// = kind khác RATE (tiền thuế luôn 0). Giữ để các màn tính thuế không phải biết từng loại.
+  isExempt  Boolean     @default(false)
+  isActive  Boolean     @default(true)
+  isDefault Boolean     @default(false)
+  sortOrder Int         @default(0)
 
   salesOrderLines SalesOrderLine[]
   invoiceConfigs  InvoiceProviderConfig[]
@@ -5570,6 +5791,20 @@ model VatRate {
 
 /// Lịch sử áp dụng thuế GTGT: mỗi khoảng thời gian một mức thuế, không chồng nhau.
 /// effectiveTo để trống là đang áp dụng tới nay. "VAT hiện tại" (VatRate.isDefault) suy ra từ mốc phủ ngày hôm nay.
+/// Loại thuế GTGT ghi trên hóa đơn — đúng các nhãn MISA meInvoice nhận.
+enum VatRateKind {
+  /// Có thuế suất %: 0/5/8/10% in đúng số, mức khác in "KHAC:x%".
+  RATE
+  /// Không chịu thuế GTGT.
+  KCT
+  /// Không kê khai, tính nộp thuế GTGT.
+  KKKNT
+  /// Không thuộc phạm vi điều chỉnh của Luật thuế GTGT.
+  KTPVDC
+  /// Không tính vào giá tính thuế GTGT.
+  KTGTT
+}
+
 model VatRatePeriod {
   id            String    @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
   vatRateId     String    @db.Uuid
@@ -5603,7 +5838,18 @@ model AuditLog {
   moduleCode String?
   permission String?
   action     String?
-  entityId   String?    @db.Uuid
+  /// Mã đối tượng chuẩn (src/audit/audit-catalog.ts), VD CUSTOMER, USER, ROLE.
+  entityType String?
+  entityId   String?
+  /// Mã / tên hiển thị của đối tượng lúc ghi (VD KH0012 – Công ty A), để đọc lại không cần tra bảng gốc.
+  entityCode String?
+  entityName String?
+  /// Một dòng tóm tắt cho người đọc.
+  summary    String?
+  /// Các trường thay đổi đã định dạng: [{ field, label, from, to } | { field, label, added, removed }].
+  changes    Json?
+  /// WEB | SYSTEM | IMPORT
+  source     String?    @default("WEB")
   scopeType  ScopeType?
   scopeId    String?    @db.Uuid
 
@@ -5612,8 +5858,10 @@ model AuditLog {
   diff   Json?
   error  Json?
 
+  @@index([at])
   @@index([userId, at])
   @@index([moduleCode, action, at])
+  @@index([entityType, entityId, at])
   @@index([entityId])
 }
 
@@ -5716,6 +5964,8 @@ model Party {
   documentOwnerEmp   Employee?      @relation("customer_document_owner_emp", fields: [documentOwnerEmpId], references: [id], onDelete: SetNull, onUpdate: Cascade)
 
   roles                         PartyRole[]
+  purchaseOrderTemplates        PurchaseOrderTemplate[]
+  salesPrintTemplates           SalesPrintTemplate[]
   contacts                      ContactPerson[]
   bankAccounts                  PartyBankAccount[]
   contracts                     Contract[]
@@ -5778,6 +6028,8 @@ model Party {
   salesDeliveryLinesOwned       SalesDeliveryLine[]            @relation("SalesDeliveryLineOwner")
   salesDeliveryLotAllocations   SalesDeliveryLotAllocation[]   @relation("SalesDeliveryLotAllocationOwner")
   commercialLotPositions        CommercialLotPosition[]        @relation("CommercialLotPositionSupplier")
+  documentCheckSets             DocumentCheckSet[]
+  ownerChanges                  CustomerOwnerChange[]
 
   @@index([name])
   @@index([taxCode])
@@ -7237,16 +7489,25 @@ model InvoiceProviderConfig {
   /// Đúng một dòng true — dòng đang được dùng để phát hành hóa đơn.
   active      Boolean            @default(false)
 
-  provider String @default("MISA")
-  baseUrl  String
-  taxCode  String
-  username String
-  password String
-  appId    String
+  provider     String @default("MISA")
+  baseUrl      String
+  taxCode      String
+  username     String
+  /// Mã hóa bằng secret-box (tiền tố "v1:"); dòng cũ còn chữ thường vẫn đọc được.
+  password     String
+  /// ClientID MISA cấp cho phần mềm trên Developer Portal (gửi ở header mọi lệnh).
+  clientId     String @default("")
+  /// ClientSecret đi kèm ClientID, chỉ dùng khi lấy token — mã hóa như mật khẩu.
+  clientSecret String @default("")
+
+  /// Token MISA (sống 14 ngày) lưu lại để tái dùng — lấy token bị giới hạn 10 lần/phút.
+  accessToken          String?
+  accessTokenExpiresAt DateTime? @db.Timestamptz(6)
 
   templateNo      String
   serial          String
-  signType        Int    @default(1)
+  /// 2 = MISA ký bằng HSM, 5 = hóa đơn máy tính tiền. Cổng mới không nhận 1 (USB token).
+  signType        Int    @default(2)
   paymentMethod   String @default("TM/CK")
   publishMinGapMs Int    @default(3000)
 
@@ -7332,7 +7593,7 @@ model WorkflowTask {
   stepKey        String
   /// Nhánh của luồng: DOC, MONEY, SHIP, GOODS.
   track          String
-  /// Phòng phụ trách: PURCHASE, BANKING, WAREHOUSE, OPERATIONS, ACCOUNTING, EXECUTIVE.
+  /// Phòng phụ trách: PURCHASE, SALES, BANKING, WAREHOUSE, OPERATIONS, ACCOUNTING, LEGAL, EXECUTIVE.
   departmentKey  String
   title          String
   detail         String?
@@ -7385,4 +7646,243 @@ model WorkflowStepSetting {
   updatedAt     DateTime @updatedAt @db.Timestamptz(6)
 
   @@unique([flowCode, stepKey])
+}
+
+/// Mẫu đơn đặt hàng gửi NCC (mỗi đối tác một mẫu riêng). Cùng khung chung, khác: tiêu đề, cột bảng, dòng căn cứ,
+/// câu mở đầu, điều khoản và ô ký. Chỗ điền tự động viết dạng {hop_dong}, {phu_luc}, {ngay_nhan}... (xem order-templates).
+/// Mẫu in chứng từ bán hàng (đơn đặt hàng lẻ/lô, bảng kê, đối chiếu công nợ). Bố cục bảng cố định
+/// theo loại; câu chữ (tiêu đề, căn cứ, điều khoản, ô ký) do người dùng sửa, có chỗ điền {…}.
+/// customerPartyId trống = mẫu chung; có = mẫu riêng của khách, ưu tiên hơn mẫu chung.
+model SalesPrintTemplate {
+  id              String  @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  /// RETAIL_ORDER | RETAIL_FREIGHT_ORDER | LOT_ORDER | LOT_PROGRESS_ORDER | CONSIGNMENT_STATEMENT | DEBT_RECONCILIATION | LOT_DELIVERY_LIST
+  kind            String
+  customerPartyId String? @db.Uuid
+  customerParty   Party?  @relation(fields: [customerPartyId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  name      String
+  isDefault Boolean @default(true)
+  active    Boolean @default(true)
+
+  title                String
+  subtitle             String?
+  /// string[]: các dòng trước phần thông tin các bên / bảng
+  bases                Json    @default("[]")
+  /// string[]: các dòng sau phần thông tin các bên, ngay trên bảng
+  intro                Json    @default("[]")
+  /// string[]: các dòng sau bảng
+  clauses              Json    @default("[]")
+  signLeft             String
+  signRight            String
+  /// Cột chữ ký số của công ty: LEFT | RIGHT (cột còn lại là của khách).
+  companySignSide      String  @default("LEFT") @db.VarChar(5)
+  /// Người đại diện bên mình lấy theo người phụ trách khách: SALES_OWNER | ACCOUNTING_OWNER | DOCUMENT_OWNER | LEGAL_OWNER | NONE
+  representativeSource String  @default("NONE")
+  note                 String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([kind, customerPartyId])
+}
+
+model PurchaseOrderTemplate {
+  id              String  @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  supplierPartyId String? @db.Uuid
+  supplierParty   Party?  @relation(fields: [supplierPartyId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+  name      String
+  /// TERM | COMMERCIAL | ALL
+  scope     String  @default("ALL")
+  isDefault Boolean @default(false)
+  active    Boolean @default(true)
+
+  title     String
+  /// string[]: các dòng giữa "Kính gửi" và câu mở đầu (căn cứ HĐ/phụ lục, thông tin các bên / đơn vị đặt hàng)
+  bases     Json    @default("[]")
+  intro     String?
+  /// {key, label}[]: cột bảng hàng (sau cột TT)
+  columns   Json    @default("[]")
+  /// string[]: điều khoản theo thứ tự in (giữ số thứ tự như mẫu)
+  clauses   Json    @default("[]")
+  signLeft  String
+  signRight String  @default("CÔNG TY THIÊN PHÚC")
+
+  /// Sheet gốc khi nhập từ file Excel mẫu đơn hàng.
+  sourceSheet String?
+  note        String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([supplierPartyId, scope])
+}
+
+/// Loại tờ chứng từ bán hàng phải thu lại bản khách ký (bộ chứng từ tháng của mỗi khách).
+enum DocumentCheckKind {
+  LOT_ORDER
+  RETAIL_ORDER
+  DELIVERY_STATEMENT
+}
+
+/// Bộ chứng từ một tháng của một khách (thay file Excel "Danh sách chứng từ"). Tiến độ tính lại mỗi lần làm mới.
+model DocumentCheckSet {
+  id              String   @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  customerPartyId String   @db.Uuid
+  /// Ngày đầu tháng.
+  month           DateTime @db.Date
+
+  lotTotal       Int    @default(0)
+  lotDone        Int    @default(0)
+  retailTotal    Int    @default(0)
+  retailDone     Int    @default(0)
+  statementTotal Int    @default(0)
+  statementDone  Int    @default(0)
+  /// Số tờ đã in / ký / nhận nhưng nội dung đã đổi, phải làm lại.
+  staleCount     Int    @default(0)
+  /// NONE (không phát sinh) | INCOMPLETE | COMPLETE
+  autoStatus     String @default("NONE") @db.VarChar(20)
+
+  /// Kế toán xác nhận lại: COMPLETE | INCOMPLETE (trống = chưa xác nhận).
+  accountantStatus String?   @db.VarChar(20)
+  accountantNote   String?
+  accountantById   String?   @db.Uuid
+  accountantAt     DateTime? @db.Timestamptz(6)
+
+  /// Ngày gửi thư / nhận thư gần nhất của cả bộ.
+  mailedAt   DateTime? @db.Date
+  receivedAt DateTime? @db.Date
+  note       String?
+  /// Dữ liệu nhập từ file Excel cũ (X/O, người in, trạng thái in…).
+  legacy     Json?
+
+  /// Người phụ trách CỦA THÁNG ĐÓ (đổi người về sau không đổi tháng cũ): quản lý theo đơn trong tháng, kế toán theo
+  /// hóa đơn, còn lại theo lịch sử người phụ trách khách tại cuối tháng.
+  salesOwnerEmpId      String? @db.Uuid
+  accountingOwnerEmpId String? @db.Uuid
+  documentOwnerEmpId   String? @db.Uuid
+
+  refreshedAt DateTime? @db.Timestamptz(6)
+  createdAt   DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt   DateTime  @updatedAt @db.Timestamptz(6)
+
+  customer        Party                @relation(fields: [customerPartyId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  salesOwner      Employee?            @relation("doc_check_sales_owner", fields: [salesOwnerEmpId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  accountingOwner Employee?            @relation("doc_check_accounting_owner", fields: [accountingOwnerEmpId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  documentOwner   Employee?            @relation("doc_check_document_owner", fields: [documentOwnerEmpId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  items           DocumentCheckItem[]
+  events          DocumentCheckEvent[]
+
+  @@unique([customerPartyId, month])
+  @@index([month, autoStatus])
+  @@index([salesOwnerEmpId, month])
+  @@index([accountingOwnerEmpId, month])
+}
+
+/// Một tờ chứng từ cần thu bản khách ký (một đơn, hoặc bảng kê giao nhận của khách trong tháng), cả giấy lẫn ký số.
+model DocumentCheckItem {
+  id           String            @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  setId        String            @db.Uuid
+  kind         DocumentCheckKind
+  /// Cùng định danh với ký số: SALES_ORDER + id đơn, CONSIGNMENT_STATEMENT + "<khách>:<YYYY-MM>".
+  sourceType   String            @db.VarChar(80)
+  sourceKey    String
+  documentNo   String
+  documentDate DateTime          @db.Date
+  /// false: đơn đã hủy / không còn phát sinh (giữ lại vì đã có lịch sử).
+  active       Boolean           @default(true)
+
+  /// Mã băm dữ liệu chứng từ (không gồm câu chữ mẫu); đổi thì lên phiên bản mới.
+  contentHash String  @db.Char(64)
+  version     Int     @default(1)
+  /// Mã băm ký số (dữ liệu + mẫu) để biết bản ký số còn đúng nội dung không.
+  signHash    String? @db.Char(64)
+
+  printCount           Int       @default(0)
+  printedVersion       Int?
+  lastPrintedAt        DateTime? @db.Timestamptz(6)
+  lastPrintedById      String?   @db.Uuid
+  mailedAt             DateTime? @db.Date
+  paperReceivedAt      DateTime? @db.Date
+  paperReceivedVersion Int?
+  paperReceivedById    String?   @db.Uuid
+
+  /// PENDING | SIGNED | SENT | REVIEW | BUYER_SIGNED (trống = chưa đưa vào ký số).
+  digitalState    String? @db.VarChar(20)
+  digitalSellerId String? @db.Uuid
+  digitalCurrent  Boolean @default(false)
+
+  complete        Boolean @default(false)
+  /// PAPER | DIGITAL
+  completeChannel String? @db.VarChar(10)
+  stale           Boolean @default(false)
+
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @db.Timestamptz(6)
+
+  set    DocumentCheckSet     @relation(fields: [setId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  events DocumentCheckEvent[]
+
+  @@unique([sourceType, sourceKey])
+  @@index([setId])
+}
+
+/// Lịch sử một tờ / một bộ: in (lần mấy, lý do in lại), gửi thư, nhận bản giấy, đổi nội dung, kế toán xác nhận…
+model DocumentCheckEvent {
+  id       String    @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  /// Số thứ tự toàn hệ thống — lần in mang số này trên mã QR.
+  seq      Int       @unique @default(autoincrement())
+  setId    String    @db.Uuid
+  itemId   String?   @db.Uuid
+  /// PRINTED | MAILED | PAPER_RECEIVED | CONTENT_CHANGED | DEACTIVATED | REACTIVATED | CONFIRMED | UNDONE | IMPORTED
+  type     String    @db.VarChar(30)
+  version  Int?
+  printNo  Int?
+  reason   String?   @db.VarChar(30)
+  note     String?
+  internal Boolean   @default(false)
+  /// Ngày nghiệp vụ người dùng chọn (ngày gửi / nhận thư).
+  date     DateTime? @db.Date
+  userId   String?   @db.Uuid
+  meta     Json?
+  at       DateTime  @default(now()) @db.Timestamptz(6)
+
+  set  DocumentCheckSet   @relation(fields: [setId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  item DocumentCheckItem? @relation(fields: [itemId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([itemId, at])
+  @@index([setId, at])
+}
+
+/// Vai trò phụ trách khách (khớp các cột *OwnerEmpId của Party).
+enum CustomerOwnerRole {
+  SALES
+  ACCOUNTING
+  DOCUMENT
+  LEGAL
+}
+
+/// Lịch sử người phụ trách khách: mỗi lần đổi một dòng, có ngày áp dụng — để tra người phụ trách tại một thời điểm
+/// (VD bộ chứng từ tháng cũ vẫn hiện kế toán của tháng đó dù sau này đã bàn giao).
+model CustomerOwnerChange {
+  id                 String            @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  partyId            String            @db.Uuid
+  role               CustomerOwnerRole
+  /// Người phụ trách từ ngày áp dụng (trống = bỏ trống vai trò).
+  employeeId         String?           @db.Uuid
+  previousEmployeeId String?           @db.Uuid
+  effectiveFrom      DateTime          @db.Date
+  /// CREATE | EDIT | IMPORT | BACKFILL
+  source             String            @default("EDIT") @db.VarChar(20)
+  changedById        String?           @db.Uuid
+  createdAt          DateTime          @default(now()) @db.Timestamptz(6)
+  /// Hủy vì nhập nhầm: dòng giữ lại để tra cứu nhưng không còn được tính.
+  cancelledAt        DateTime?         @db.Timestamptz(6)
+  cancelledById      String?           @db.Uuid
+  cancelReason       String?
+
+  party    Party     @relation(fields: [partyId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  employee Employee? @relation("customer_owner_change_employee", fields: [employeeId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+  @@index([partyId, role, effectiveFrom])
 }

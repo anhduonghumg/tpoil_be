@@ -50,11 +50,13 @@ describe('self-service profile', () => {
         const { service } = setup()
         const update = jest.spyOn(service, 'updateProfile').mockResolvedValue({ id: 'self' } as never)
         const change = jest.spyOn(service, 'changePassword').mockResolvedValue({ ok: true })
+        const audit = jest.spyOn(service, 'auditAuth').mockResolvedValue()
         const controller = new AuthController(service, logger)
         await controller.updateProfile({ user: { id: 'self' } }, dto)
         await controller.changePassword({ user: { id: 'self' } }, Object.assign(new ChangePasswordDto(), { currentPassword: 'current', newPassword: 'new password', id: 'other-user' }))
         expect(update).toHaveBeenCalledWith('self', 'New name')
         expect(change).toHaveBeenCalledWith('self', 'current', 'new password')
+        expect(audit).toHaveBeenCalledWith('PASSWORD_CHANGE', expect.objectContaining({ userId: 'self' }))
     })
 
     it('verifies the old password, hashes the new one, and preserves intentional spaces', async () => {

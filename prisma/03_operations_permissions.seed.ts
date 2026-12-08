@@ -8,6 +8,7 @@ const permissions = [
     ['operations.partners.manage', 'Quản lý vai trò đối tác vận hành'],
     ['operations.term_costs.post', 'Đưa chi phí vận hành vào giá vốn TERM'],
     ['operations.charter.vessel_documents.override', 'Cho phép xác nhận đơn khi hồ sơ tàu chưa hợp lệ'],
+    ['operations.payment_requests.approve', 'Duyệt đề nghị thanh toán chi phí tàu (bảo hiểm hàng hóa)'],
 ] as const
 
 export async function seedOperationsPermissions(db: PrismaClient) {

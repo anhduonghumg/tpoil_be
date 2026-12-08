@@ -6,6 +6,7 @@ import { UpdateSupplierLocationDto } from './dto/update-supplier-location.dto'
 import { ListSupplierLocationsDto } from './dto/list-supplier-locations.dto'
 import { CreateWarehouseAreaDto, UpdateWarehouseAreaDto } from './dto/warehouse-area.dto'
 import { SaveWarehouseLossRatesDto } from './dto/warehouse-loss-rate.dto'
+import { SetPartyWarehousesDto } from './dto/party-warehouses.dto'
 
 const activeAssignmentWhere = { validTo: null, role: WarehousePartyRole.OPERATOR } as const
 
@@ -344,35 +345,114 @@ export class SupplierLocationsService {
             const current = await tx.warehouse.findUnique({ where: { id }, select: { id: true } })
             if (!current) throw new NotFoundException('Không tìm thấy kho')
             if (hasSupplierUpdate) {
-                const now = new Date()
-                await tx.warehousePartyAssignment.updateMany({
-                    where: {
-                        warehouseId: id,
-                        ...activeAssignmentWhere,
-                        partyId: { notIn: supplierIds },
-                    },
-                    data: { validTo: now },
-                })
-                const active = await tx.warehousePartyAssignment.findMany({
-                    where: { warehouseId: id, ...activeAssignmentWhere, partyId: { in: supplierIds } },
-                    select: { partyId: true },
-                })
-                const activeIds = new Set(active.map((item) => item.partyId))
-                const newIds = supplierIds.filter((partyId) => !activeIds.has(partyId))
-                if (newIds.length) {
-                    await tx.warehousePartyAssignment.createMany({
-                        data: newIds.map((partyId) => ({
-                            warehouseId: id,
-                            partyId,
-                            role: WarehousePartyRole.OPERATOR,
-                            validFrom: now,
-                        })),
-                    })
-                }
+                await this.syncOperatorAssignments(tx, { warehouseId: id }, supplierIds)
             }
             const updated = await tx.warehouse.update({ where: { id }, data: this.updateData(dto) })
             return [{ ...updated, supplierCustomerIds: hasSupplierUpdate ? supplierIds : undefined }]
         })
+    }
+
+    /**
+     * Đặt lại bộ đối tác vận hành (OPERATOR) theo một phía: kho → đối tác (màn Kho) hoặc
+     * đối tác → kho (màn Đối tác). Cả hai cùng ghi một bảng nên luôn khớp nhau.
+     *
+     * Gán đang hiệu lực mà không còn trong danh sách thì đóng lại (giữ lịch sử). Gán mới
+     * trùng một dòng vừa đóng trong ngày thì mở lại dòng đó, vì khóa duy nhất có validFrom
+     * theo ngày — tạo mới sẽ đụng khóa khi người dùng bỏ chọn rồi chọn lại cùng ngày.
+     * `closeWithin` giới hạn những gán được phép đóng (VD phía đối tác chỉ đụng kho đang dùng).
+     */
+    private async syncOperatorAssignments(
+        tx: Prisma.TransactionClient,
+        scope: { warehouseId: string } | { partyId: string },
+        targetIds: string[],
+        closeWithin: Prisma.WarehousePartyAssignmentWhereInput = {},
+    ) {
+        const otherKey = 'warehouseId' in scope ? 'partyId' : 'warehouseId'
+        const now = new Date()
+        const today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()))
+
+        await tx.warehousePartyAssignment.updateMany({
+            where: { ...scope, ...activeAssignmentWhere, ...closeWithin, [otherKey]: { notIn: targetIds } },
+            data: { validTo: today },
+        })
+        const active = await tx.warehousePartyAssignment.findMany({
+            where: { ...scope, ...activeAssignmentWhere, [otherKey]: { in: targetIds } },
+            select: { warehouseId: true, partyId: true },
+        })
+        const activeIds = new Set(active.map((item) => item[otherKey]))
+        const newIds = targetIds.filter((id) => !activeIds.has(id))
+        if (!newIds.length) return
+
+        const closedToday = await tx.warehousePartyAssignment.findMany({
+            where: { ...scope, role: WarehousePartyRole.OPERATOR, validFrom: today, [otherKey]: { in: newIds } },
+            select: { id: true, warehouseId: true, partyId: true },
+        })
+        if (closedToday.length) {
+            await tx.warehousePartyAssignment.updateMany({
+                where: { id: { in: closedToday.map((row) => row.id) } },
+                data: { validTo: null },
+            })
+        }
+        const reopened = new Set(closedToday.map((row) => row[otherKey]))
+        const toCreate = newIds.filter((id) => !reopened.has(id))
+        if (toCreate.length) {
+            await tx.warehousePartyAssignment.createMany({
+                data: toCreate.map((otherId) => ({
+                    ...scope,
+                    [otherKey]: otherId,
+                    role: WarehousePartyRole.OPERATOR,
+                    validFrom: today,
+                })) as Prisma.WarehousePartyAssignmentCreateManyInput[],
+            })
+        }
+    }
+
+    /** Kho đối tác đang vận hành (mọi trạng thái kho), cho thẻ bên phải màn Đối tác. */
+    async partyWarehouses(partyId: string) {
+        const rows = await this.prisma.warehousePartyAssignment.findMany({
+            where: { partyId, ...activeAssignmentWhere },
+            select: {
+                warehouse: {
+                    select: {
+                        id: true,
+                        code: true,
+                        name: true,
+                        status: true,
+                        area: { select: { id: true, code: true, name: true } },
+                    },
+                },
+            },
+        })
+        return rows
+            .map(({ warehouse }) => ({ ...warehouse, isActive: warehouse.status === MasterStatus.ACTIVE }))
+            .sort((a, b) => a.code.localeCompare(b.code))
+    }
+
+    /**
+     * Chọn kho từ phía đối tác. Chỉ kho đang hoạt động được chọn/bỏ ở đây; gán vào kho đã
+     * ngừng giữ nguyên để không mất lịch sử chỉ vì kho đó không hiện trong danh sách chọn.
+     */
+    async setPartyWarehouses(partyId: string, dto: SetPartyWarehousesDto) {
+        const warehouseIds = [...new Set(dto.warehouseIds.filter(Boolean))]
+        if (warehouseIds.length) {
+            await this.assertValidOperatingParties([partyId])
+            const found = await this.prisma.warehouse.findMany({
+                where: { id: { in: warehouseIds }, status: MasterStatus.ACTIVE },
+                select: { id: true },
+            })
+            if (found.length !== warehouseIds.length) {
+                throw new BadRequestException({
+                    code: 'INVALID_WAREHOUSES',
+                    message: 'Có kho không tồn tại hoặc đã ngừng hoạt động.',
+                })
+            }
+        }
+        await this.prisma.$transaction((tx) =>
+            this.syncOperatorAssignments(tx, { partyId }, warehouseIds, {
+                warehouse: { status: MasterStatus.ACTIVE },
+            }),
+        )
+        return this.partyWarehouses(partyId)
     }
 
     async delete(id: string) {

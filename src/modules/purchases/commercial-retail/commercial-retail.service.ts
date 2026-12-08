@@ -1,3 +1,4 @@
+import { PLAN_SUMMARY_INCLUDE } from 'src/modules/purchases/commercial-payments/payment-request-status'
 import { Injectable, NotFoundException } from '@nestjs/common'
 import {
     GoodsReceiptStatus,
@@ -44,6 +45,7 @@ const detailInclude = Prisma.validator<Prisma.PurchaseOrderInclude>()({
     termPaymentRequests: {
         orderBy: { createdAt: 'desc' },
         include: {
+            plan: PLAN_SUMMARY_INCLUDE,
             supplierInvoice: { select: { id: true, invoiceNo: true, invoiceDate: true } },
             payments: {
                 orderBy: { paidAt: 'desc' },

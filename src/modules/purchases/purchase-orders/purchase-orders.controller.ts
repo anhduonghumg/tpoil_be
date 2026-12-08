@@ -7,6 +7,7 @@ import { ApprovePurchaseOrderDto, BulkPurchaseOrderIdsDto, CreatePurchaseOrderDt
 import { JobArtifactsService } from 'src/modules/job-artifacts/job-artifacts.service'
 import { ARTIFACT_PO_PRINT_OUTPUT } from './jobs/purchase-order-print-queues'
 import { CreatePurchaseOrderPrintBatchDto } from './dto/create-purchase-order-print-batch.dto'
+import { OrderTemplatePrintDto } from 'src/modules/purchases/order-templates/dto/order-template.dto'
 import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
 import { AuditInterceptor } from 'src/audit/audit.interceptor'
 import { MODULE_CODES } from 'src/common/constants/modules'
@@ -76,6 +77,18 @@ export class PurchaseOrdersController {
     @Post(':id/cancel')
     cancel(@Param('id') id: string, @Req() req: Request) {
         return this.service.cancel(id, (req as any).user?.id)
+    }
+
+    /** Xem trước đơn đặt hàng theo mẫu của NCC (không lưu). */
+    @Post(':id/print-preview')
+    printPreview(@Param('id') id: string, @Body() dto: OrderTemplatePrintDto) {
+        return this.service.printPreview(id, dto)
+    }
+
+    /** Lưu mẫu + câu chữ cho bản in đơn đặt hàng. */
+    @Patch(':id/print-content')
+    savePrintContent(@Param('id') id: string, @Body() dto: OrderTemplatePrintDto) {
+        return this.service.savePrintContent(id, dto)
     }
 
     @Get(':id/print')

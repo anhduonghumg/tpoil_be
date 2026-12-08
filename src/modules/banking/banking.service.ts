@@ -14,6 +14,7 @@ import * as XLSX from 'xlsx'
 import * as crypto from 'crypto'
 import { PrismaService } from '../../infra/prisma/prisma.service'
 import { QueryBankTransactionsDto } from './dto/query-bank-transactions.dto'
+import { bankAccountSearchWhere } from './bank-account-search'
 import { ConfirmBankTransactionDto } from './dto/confirm-bank-transaction.dto'
 import { CreateBankImportDto } from './dto/create-bank-import.dto'
 import { BankImportTemplatesService } from '../bank-import-templates/bank-import-templates.service'
@@ -239,8 +240,10 @@ export class BankingService {
         const page = query.page ?? 1
         const pageSize = query.pageSize ?? 20
         const skip = (page - 1) * pageSize
+        const accountSearch = bankAccountSearchWhere(query.bankAccountSearch)
 
         const where: Prisma.BankTransactionWhereInput = {
+            ...(accountSearch ? { AND: [accountSearch] } : {}),
             ...(query.bankAccountId ? { bankAccountId: query.bankAccountId } : {}),
             ...(query.direction ? { direction: query.direction as BankTxnDirection } : {}),
             ...(query.matchStatus ? { matchStatus: query.matchStatus as BankTxnMatchStatus } : {}),

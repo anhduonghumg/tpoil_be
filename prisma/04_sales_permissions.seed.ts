@@ -30,6 +30,8 @@ const permissions = [
     ['sales.invoice.credit_override', 'Cho phep ke toan xac nhan phat hanh khi vuot han muc cong no'],
     ['sales.oversell', 'Duyệt bán vượt (mượn hàng khách gửi, vượt hạn mức bán)'],
     ['sales.quota_manage', 'Đặt hạn mức bán (lúc khan hàng)'],
+    ['sales.document.track', 'Theo dõi chứng từ: đánh dấu gửi thư, nhận bản giấy khách ký'],
+    ['sales.document.confirm', 'Kế toán xác nhận bộ chứng từ tháng đủ / chưa đủ'],
 ] as const
 
 export async function seedSalesPermissions(db: PrismaClient) {

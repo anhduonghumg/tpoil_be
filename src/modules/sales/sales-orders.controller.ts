@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, Res, UseGuards } from '@nestjs/common'
+import { BadRequestException, Body, Controller, Delete, Get, Param, ParseUUIDPipe, Patch, Post, Query, Req, Res, UseGuards } from '@nestjs/common'
 import type { Request, Response } from 'express'
 import { SalesOrderKind } from '@prisma/client'
 import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
@@ -8,7 +8,12 @@ import { PERMISSIONS } from 'src/common/auth/permissions.constant'
 import { SalesOrdersService } from './sales-orders.service'
 import { SalesOrderWorkflowService, SalesActor } from './sales-order-workflow.service'
 import { SalesOrderPrintService } from './sales-order-print.service'
+import { DocumentCheckService } from './document-check/document-check.service'
+import { sessionUserId } from 'src/modules/document-signing/signing-settings.controller'
+import { REPRINT_REASON_KEYS, type ReprintReason } from './document-check/document-check.reasons'
 import {
+    AdjustDraftLineDiscountDto,
+    ApplyAnnouncedDiscountsDto,
     CancelSalesOrderDto,
     CreateSalesOrderDto,
     CreateSalesOrderFromPurchaseDto,
@@ -37,6 +42,7 @@ export class SalesOrdersController {
         private readonly service: SalesOrdersService,
         private readonly workflow: SalesOrderWorkflowService,
         private readonly print$: SalesOrderPrintService,
+        private readonly documentCheck: DocumentCheckService,
     ) {}
 
     @Get()
@@ -85,6 +91,24 @@ export class SalesOrdersController {
     @RequirePermissions(PERMISSIONS.sales.submit)
     submitBatch(@Body() dto: SubmitSalesOrdersDto, @Req() req: Request) {
         return this.workflow.submitMany(dto.ids, actorFrom(req))
+    }
+
+    /** Áp CK công bố theo ngày đơn cho các đơn nháp đã chọn; CK điều chỉnh giữ nguyên. */
+    @Post('apply-announced-discounts')
+    @RequirePermissions(PERMISSIONS.sales.update)
+    applyAnnouncedDiscounts(@Body() dto: ApplyAnnouncedDiscountsDto, @Req() req: Request) {
+        return this.workflow.applyAnnouncedDiscounts(dto.ids, actorFrom(req))
+    }
+
+    /** Sửa CK gốc / CK điều chỉnh của một dòng đơn nháp ngay trên bảng Nháp. */
+    @Patch('lines/:lineId/discount')
+    @RequirePermissions(PERMISSIONS.sales.update)
+    adjustDraftLineDiscount(
+        @Param('lineId') lineId: string,
+        @Body() dto: AdjustDraftLineDiscountDto,
+        @Req() req: Request,
+    ) {
+        return this.workflow.adjustDraftLineDiscount(lineId, dto, actorFrom(req))
     }
 
     /** Tách các dòng đã chọn của một đơn nháp sang một đơn nháp mới. */
@@ -137,18 +161,38 @@ export class SalesOrdersController {
      */
     @Post('print-batch')
     @RequirePermissions(PERMISSIONS.sales.view)
-    async printBatch(@Body() dto: PrintSalesOrdersDto, @Res() res: Response) {
-        const { buffer, count } = await this.print$.renderBatchPdf(dto)
+    async printBatch(@Body() dto: PrintSalesOrdersDto, @Req() req: Request, @Res() res: Response) {
+        const ids = await this.print$.batchOrderIds(dto)
+        // In giấy: ghi lần in, đơn đã in / đã gửi khách phải có lý do in lại (Theo dõi chứng từ).
+        const { buffer } = await this.documentCheck.paperPrint(
+            ids.map((orderId) => ({ sourceType: 'SALES_ORDER' as const, sourceKey: orderId })),
+            { userId: sessionUserId(req), reason: dto.reason, note: dto.note },
+            async (decorate) => ({ buffer: await this.print$.renderOrdersPdf(ids, dto.templateId, decorate) }),
+        )
         res.setHeader('Content-Type', 'application/pdf')
-        res.setHeader('Content-Disposition', `inline; filename="don-dat-hang-${count}.pdf"`)
+        res.setHeader('Content-Disposition', `inline; filename="don-dat-hang-${ids.length}.pdf"`)
         res.end(buffer)
     }
 
     /** Đơn đặt hàng để gửi khách ký: mẫu chọn theo loại đơn và cách xuất hóa đơn. */
     @Get(':id/print')
     @RequirePermissions(PERMISSIONS.sales.view)
-    async print(@Param('id') id: string, @Res() res: Response) {
-        const { buffer, orderNo } = await this.print$.renderPdf(id)
+    async print(
+        @Param('id', ParseUUIDPipe) id: string,
+        @Query('templateId') templateId: string | undefined,
+        @Query('reason') reason: string | undefined,
+        @Query('note') note: string | undefined,
+        @Req() req: Request,
+        @Res() res: Response,
+    ) {
+        if (reason && !REPRINT_REASON_KEYS.includes(reason as ReprintReason)) {
+            throw new BadRequestException({ code: 'PRINT_REASON_INVALID', message: 'Lý do in lại không hợp lệ.' })
+        }
+        const { buffer, orderNo } = await this.documentCheck.paperPrint(
+            [{ sourceType: 'SALES_ORDER', sourceKey: id }],
+            { userId: sessionUserId(req), reason: (reason as ReprintReason) || undefined, note: note?.slice(0, 500) },
+            (decorate) => this.print$.renderPdf(id, templateId || null, decorate),
+        )
         res.setHeader('Content-Type', 'application/pdf')
         res.setHeader('Content-Disposition', `inline; filename="${orderNo}.pdf"`)
         res.end(buffer)

@@ -1,8 +1,10 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
-import { SalesOrderKind } from '@prisma/client'
+import { Prisma, SalesDeliveryStatus, SalesOrderKind, SalesReturnStatus } from '@prisma/client'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
-import { ConsignmentLedgerService } from './consignment-ledger.service'
-import { SalesOrderPrintService } from './sales-order-print.service'
+import { ConsignmentLedgerService, vnDay } from './consignment-ledger.service'
+import { type HtmlDecorator, SalesOrderPrintService } from './sales-order-print.service'
+import { companyParty, type PrintRenderOptions } from './print-templates/print-common'
+import { SalesPrintTemplatesService } from './print-templates/sales-print-templates.service'
 import {
     ConsignmentDeliveryRow,
     ConsignmentStatementData,
@@ -17,10 +19,15 @@ export type ConsignmentStatementQuery = {
     repATitle?: string
     repBName?: string
     repBTitle?: string
+    /** Mẫu in được chọn ("SYSTEM" = mẫu hệ thống); trống = mẫu đang dùng của khách. */
+    templateId?: string
 }
 
 /**
  * Bảng kê chi tiết giao nhận hàng kiêm đối chiếu hàng gửi theo tháng của một khách.
+ *
+ * Phần giao nhận kê MỌI chuyến giao trong tháng: giao đơn lẻ và rút hàng lô (kèm số đơn). Phần đối chiếu
+ * hàng gửi chỉ có khi khách có hàng gửi; khách chỉ mua lẻ thì bảng kê chỉ còn phần giao nhận.
  *
  * "Hàng gửi" là phần đơn lô khách đã mua nhưng chưa rút. Trong kỳ:
  * - Mua bán   = đơn lô đã duyệt có ngày đơn trong kỳ − điều chỉnh lô được duyệt trong kỳ.
@@ -33,7 +40,30 @@ export class SalesConsignmentStatementService {
         private readonly prisma: PrismaService,
         private readonly print: SalesOrderPrintService,
         private readonly ledger: ConsignmentLedgerService,
+        private readonly templates: SalesPrintTemplatesService,
     ) {}
+
+    /**
+     * Bản in theo mẫu của khách. Đại diện bên A: người nhập lúc in, không nhập thì lấy người phụ trách
+     * khách theo cấu hình của mẫu (mặc định: người phụ trách chứng từ).
+     */
+    private async html(query: ConsignmentStatementQuery, decorate: HtmlDecorator = (_key, html) => html) {
+        return decorate(`${query.customerPartyId}:${query.month}`, (await this.document(query)).html())
+    }
+
+    /** Dữ liệu + mẫu + HTML (dùng chung cho in và ký số; `html({ signature: true })` có ô ký). */
+    async document(query: ConsignmentStatementQuery) {
+        const [content, data] = await Promise.all([
+            this.templates.resolve('CONSIGNMENT_STATEMENT', query.customerPartyId, query.templateId),
+            this.buildData(query),
+        ])
+        if (!query.repAName?.trim()) {
+            const representative = await this.templates.representative(query.customerPartyId, content.representativeSource)
+            data.partyA.representativeName = representative.name
+            if (!query.repATitle?.trim()) data.partyA.representativeTitle = representative.title
+        }
+        return { data, content, html: (options: PrintRenderOptions = {}) => renderConsignmentStatementHtml(data, content, options) }
+    }
 
     private period(month: string) {
         const match = /^(\d{4})-(\d{2})$/.exec(month ?? '')
@@ -92,18 +122,12 @@ export class SalesConsignmentStatementService {
                 warehouseName: trip.warehouseName,
                 productName: event.productName,
                 qty: event.qty,
+                orderNo: trip.orderNo,
             })
         }
-        deliveryRows.sort((left, right) => left.date.getTime() - right.date.getTime())
-
-        // Bên A: pháp nhân bán hàng trên đơn lô của khách; khách chưa có đơn lô thì lấy pháp nhân mặc định.
-        const legalEntityId = events.find((event) => event.legalEntityId)?.legalEntityId
-        const legalEntity = await this.prisma.legalEntity.findFirst({
-            where: legalEntityId ? { id: legalEntityId } : {},
-            orderBy: { createdAt: 'asc' },
-            select: { party: { select: { name: true, taxCode: true, billingAddress: true, shippingAddress: true } } },
-        })
-        const seller = legalEntity?.party
+        deliveryRows.push(...(await this.otherTrips(query.customerPartyId, period)))
+        deliveryRows.sort((left, right) => left.date.getTime() - right.date.getTime() || left.orderNo.localeCompare(right.orderNo))
+        const hasConsignment = [...summary.values()].some((row) => row.opening || row.purchased || row.delivered)
 
         return {
             year: period.year,
@@ -111,9 +135,7 @@ export class SalesConsignmentStatementService {
             periodFrom: period.from,
             periodTo: period.to,
             partyA: {
-                name: seller?.name ?? '',
-                address: seller?.billingAddress ?? seller?.shippingAddress ?? '',
-                taxCode: seller?.taxCode ?? '',
+                ...companyParty(),
                 representativeName: query.repAName ?? '',
                 representativeTitle: query.repATitle ?? '',
             },
@@ -138,20 +160,132 @@ export class SalesConsignmentStatementService {
                 closingQty: row.opening + row.purchased - row.delivered,
             })),
             deliveries: deliveryRows,
+            hasConsignment,
         }
     }
 
     /**
-     * Bảng kê của mọi khách có hàng gửi trong kỳ (có tồn đầu, mua bán hoặc giao nhận khác 0),
+     * Chuyến giao ngoài lệnh rút lô (giao đơn lẻ, đơn lô xuất thẳng) đã ghi sổ trong kỳ, trừ hàng trả lại.
+     * Ngày chuyến = ngày VN của lúc giao (chưa có thì lúc kho xác nhận), như sổ hàng gửi.
+     */
+    private async otherTrips(customerPartyId: string, period: { from: Date; to: Date; fromKey: string; toKey: string }): Promise<ConsignmentDeliveryRow[]> {
+        // Lọc thô theo khoảng rộng hơn một ngày ở hai đầu, rồi lọc đúng theo ngày VN.
+        const window = { gte: new Date(period.from.getTime() - 86_400_000), lt: new Date(period.to.getTime() + 2 * 86_400_000) }
+        const when: Prisma.SalesDeliveryWhereInput[] = [
+            { deliveredAt: window },
+            { deliveredAt: null, confirmedAt: window },
+            { deliveredAt: null, confirmedAt: null, updatedAt: window },
+        ]
+        const inPeriod = (day: string) => day >= period.fromKey && day <= period.toKey
+        const [deliveries, returns] = await Promise.all([
+            this.prisma.salesDelivery.findMany({
+                where: { withdrawalRequestId: null, status: SalesDeliveryStatus.POSTED, salesOrder: { customerPartyId }, OR: when },
+                select: {
+                    deliveredAt: true,
+                    confirmedAt: true,
+                    updatedAt: true,
+                    vehiclePlate: true,
+                    driverName: true,
+                    vehicle: { select: { licensePlate: true } },
+                    driver: { select: { fullName: true } },
+                    warehouse: { select: { name: true } },
+                    salesOrder: { select: { orderNo: true } },
+                    lines: { orderBy: { lineNo: 'asc' }, select: { actualQty: true, orderLine: { select: { product: { select: { name: true } } } } } },
+                },
+            }),
+            this.prisma.salesReturn.findMany({
+                where: {
+                    status: SalesReturnStatus.POSTED,
+                    delivery: { withdrawalRequestId: null },
+                    salesOrder: { customerPartyId },
+                    OR: [{ receivedAt: window }, { receivedAt: null, confirmedAt: window }],
+                },
+                select: {
+                    receivedAt: true,
+                    confirmedAt: true,
+                    warehouse: { select: { name: true } },
+                    salesOrder: { select: { orderNo: true } },
+                    delivery: { select: { vehiclePlate: true, driverName: true } },
+                    lines: { select: { actualQty: true, orderLine: { select: { product: { select: { name: true } } } } } },
+                },
+            }),
+        ])
+        const rows: ConsignmentDeliveryRow[] = []
+        for (const delivery of deliveries) {
+            const day = vnDay(delivery.deliveredAt ?? delivery.confirmedAt ?? delivery.updatedAt)
+            if (!inPeriod(day)) continue
+            for (const line of delivery.lines) {
+                const qty = Number(line.actualQty ?? 0)
+                if (!qty) continue
+                rows.push({
+                    date: new Date(`${day}T00:00:00.000Z`),
+                    vehiclePlate: delivery.vehiclePlate ?? delivery.vehicle?.licensePlate ?? '',
+                    driverName: delivery.driverName ?? delivery.driver?.fullName ?? '',
+                    warehouseName: delivery.warehouse.name,
+                    productName: line.orderLine.product.name,
+                    qty,
+                    orderNo: delivery.salesOrder.orderNo,
+                })
+            }
+        }
+        for (const salesReturn of returns) {
+            const at = salesReturn.receivedAt ?? salesReturn.confirmedAt
+            if (!at || !inPeriod(vnDay(at))) continue
+            const day = vnDay(at)
+            for (const line of salesReturn.lines) {
+                const qty = Number(line.actualQty ?? 0)
+                if (!qty) continue
+                rows.push({
+                    date: new Date(`${day}T00:00:00.000Z`),
+                    vehiclePlate: salesReturn.delivery.vehiclePlate ?? '',
+                    driverName: `${salesReturn.delivery.driverName ?? ''} (trả lại)`.trim(),
+                    warehouseName: salesReturn.warehouse.name,
+                    productName: line.orderLine.product.name,
+                    qty: -qty,
+                    orderNo: salesReturn.salesOrder.orderNo,
+                })
+            }
+        }
+        return rows
+    }
+
+    /**
+     * Khách phải lập bảng kê trong kỳ: có đơn lô (để xét hàng gửi) hoặc có chuyến giao ghi sổ trong kỳ.
+     * Còn phải xét số liệu (buildData) mới biết khách lô có thật sự phát sinh không.
+     */
+    async candidateCustomers(month: string) {
+        const period = this.period(month)
+        const window = { gte: new Date(period.from.getTime() - 86_400_000), lt: new Date(period.to.getTime() + 2 * 86_400_000) }
+        const customer = { select: { id: true, code: true, name: true } }
+        const [lot, delivered] = await Promise.all([
+            this.prisma.salesOrder.findMany({
+                where: { kind: SalesOrderKind.LOT, status: { notIn: ['DRAFT', 'PENDING_REVIEW', 'REJECTED', 'CANCELLED'] } },
+                distinct: ['customerPartyId'],
+                select: { customer },
+            }),
+            this.prisma.salesOrder.findMany({
+                where: {
+                    deliveries: {
+                        some: {
+                            status: SalesDeliveryStatus.POSTED,
+                            OR: [{ deliveredAt: window }, { deliveredAt: null, confirmedAt: window }, { deliveredAt: null, confirmedAt: null, updatedAt: window }],
+                        },
+                    },
+                },
+                distinct: ['customerPartyId'],
+                select: { customer },
+            }),
+        ])
+        const byId = new Map([...lot, ...delivered].map((row) => [row.customer.id, row.customer]))
+        return [...byId.values()]
+    }
+
+    /**
+     * Bảng kê của mọi khách có phát sinh trong kỳ (giao hàng, hoặc hàng gửi có tồn đầu / mua bán / giao nhận),
      * dùng cho màn chạy bảng kê cuối tháng. Mỗi khách kèm số liệu đầy đủ để xem trước.
      */
     async listForMonth(month: string) {
-        this.period(month)
-        const customers = await this.prisma.salesOrder.findMany({
-            where: { kind: SalesOrderKind.LOT, status: { notIn: ['DRAFT', 'PENDING_REVIEW', 'REJECTED', 'CANCELLED'] } },
-            distinct: ['customerPartyId'],
-            select: { customer: { select: { id: true, code: true, name: true } } },
-        })
+        const customers = (await this.candidateCustomers(month)).map((customer) => ({ customer }))
 
         const rows: Array<{
             customer: { id: string; code: string; name: string }
@@ -159,6 +293,7 @@ export class SalesConsignmentStatementService {
             purchasedQty: number
             deliveredQty: number
             closingQty: number
+            hasConsignment: boolean
             deliveryCount: number
             summary: ConsignmentStatementData['summary']
             deliveries: ConsignmentStatementData['deliveries']
@@ -173,10 +308,11 @@ export class SalesConsignmentStatementService {
                 deliveredQty: sum((row) => row.deliveredQty),
                 closingQty: sum((row) => row.closingQty),
             }
-            if (!totals.openingQty && !totals.purchasedQty && !totals.deliveredQty) continue
+            if (!data.hasConsignment && !data.deliveries.length) continue
             rows.push({
                 customer,
                 ...totals,
+                hasConsignment: data.hasConsignment,
                 deliveryCount: data.deliveries.length,
                 summary: data.summary.filter((row) => row.openingQty || row.purchasedQty || row.deliveredQty || row.closingQty),
                 deliveries: data.deliveries,
@@ -187,21 +323,20 @@ export class SalesConsignmentStatementService {
     }
 
     /** In gộp bảng kê của nhiều khách (mỗi khách một bảng) thành một file PDF. */
-    async renderBatchPdf(query: Omit<ConsignmentStatementQuery, 'customerPartyId'> & { customerPartyIds: string[] }) {
+    async renderBatchPdf(query: Omit<ConsignmentStatementQuery, 'customerPartyId'> & { customerPartyIds: string[] }, decorate?: HtmlDecorator) {
         if (!query.customerPartyIds.length) {
             throw new BadRequestException({ code: 'STATEMENT_CUSTOMERS_REQUIRED', message: 'Chọn ít nhất một khách để in bảng kê.' })
         }
         const htmls: string[] = []
         for (const customerPartyId of query.customerPartyIds) {
-            htmls.push(renderConsignmentStatementHtml(await this.buildData({ ...query, customerPartyId })))
+            htmls.push(await this.html({ ...query, customerPartyId }, decorate))
         }
         const buffer = await this.print.renderMergedPdf(htmls)
-        return { buffer, fileName: `bang-ke-hang-gui-${query.month}-${query.customerPartyIds.length}-khach.pdf` }
+        return { buffer, fileName: `bang-ke-giao-nhan-${query.month}-${query.customerPartyIds.length}-khach.pdf` }
     }
 
-    async renderPdf(query: ConsignmentStatementQuery) {
-        const data = await this.buildData(query)
-        const buffer = await this.print.renderMergedPdf([renderConsignmentStatementHtml(data)])
-        return { buffer, fileName: `bang-ke-hang-gui-${query.month}.pdf` }
+    async renderPdf(query: ConsignmentStatementQuery, decorate?: HtmlDecorator) {
+        const buffer = await this.print.renderMergedPdf([await this.html(query, decorate)])
+        return { buffer, fileName: `bang-ke-giao-nhan-${query.month}.pdf` }
     }
 }

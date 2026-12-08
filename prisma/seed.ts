@@ -31,6 +31,7 @@ const moduleNames: Record<keyof typeof PERMISSIONS, string> = {
  */
 const permissionNames: Record<string, string> = {
     'system.rbac.admin': 'Toàn quyền quản trị hệ thống',
+    'system.signing.configure': 'Cấu hình ký số HSM',
     'contracts.view': 'Xem hợp đồng',
     'contracts.create': 'Tạo hợp đồng',
     'contracts.update': 'Sửa hợp đồng',

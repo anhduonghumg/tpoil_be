@@ -35,6 +35,52 @@ const normalizeTax = (value: string) => value.replace(/[\s-]/g, '').toUpperCase(
 const fieldLabels = Object.fromEntries(IMPORT_COLUMNS.map(([key, label]) => [key, label.replace(' *', '')]))
 Object.assign(fieldLabels, { bankAccounts: 'Tài khoản ngân hàng', bankName: 'Ngân hàng', bankCode: 'Mã ngân hàng', accountNo: 'Số tài khoản', accountName: 'Tên chủ tài khoản' })
 const MAX_ROWS = 500
+const HEADER_SCAN_ROWS = 20
+
+export type ImportField = typeof IMPORT_COLUMNS[number][0]
+export type CustomerImportLayout = { sheet?: string; headerRow?: number; mapping?: Record<string, number | null> }
+const REQUIRED_FIELDS: ImportField[] = ['name', 'taxCode', 'billingAddress']
+
+/** Lowercase, no Vietnamese accents, punctuation collapsed: "Mã số thuế (*)" -> "ma so thue". */
+const fold = (value: string) => value.normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[đĐ]/g, 'd').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+// Common titles in partner lists exported from other software (MISA, Fast, hand-made sheets).
+const TITLE_ALIASES: Record<ImportField, string[]> = {
+    code: ['ma doi tac', 'ma kh', 'ma khach hang', 'ma ncc', 'ma nha cung cap', 'ma doi tuong', 'ma dt', 'ma khach'],
+    name: ['ten doi tac', 'ten kh', 'ten khach hang', 'ten ncc', 'ten nha cung cap', 'ten doi tuong', 'ten cong ty', 'ten don vi', 'ten', 'khach hang', 'nha cung cap', 'ten doanh nghiep'],
+    taxCode: ['ma so thue', 'mst', 'ma thue', 'so thue'],
+    billingAddress: ['dia chi xuat hoa don', 'dia chi', 'dia chi hoa don', 'dia chi xuat hd', 'dia chi tru so', 'dia chi dkkd', 'dia chi dang ky'],
+    shippingAddress: ['dia chi giao hang', 'dia chi nhan hang', 'noi giao hang'],
+    contactEmail: ['email', 'e mail', 'thu dien tu', 'dia chi email'],
+    contactPhone: ['dien thoai', 'sdt', 'so dien thoai', 'dt', 'phone', 'so dt', 'di dong'],
+    merchantRole: ['loai thuong nhan'],
+    merchantEffectiveFrom: ['ap dung tu ngay'],
+    partnerRoles: ['vai tro dich vu', 'vai tro'],
+    groupCode: ['ma nhom doi tac', 'ma nhom', 'nhom kh', 'nhom khach hang', 'nhom doi tac', 'nhom'],
+    salesOwnerCode: ['ma nv kinh doanh', 'nv kinh doanh', 'nhan vien kinh doanh', 'ma nvkd'],
+    accountingOwnerCode: ['ma nv ke toan', 'nv ke toan'],
+    documentOwnerCode: ['ma nv chung tu', 'nv chung tu'],
+    legalOwnerCode: ['ma nv phap che', 'nv phap che'],
+    bankName: ['ngan hang', 'ten ngan hang', 'mo tai ngan hang', 'tai ngan hang'],
+    bankCode: ['ma ngan hang'],
+    accountNo: ['so tai khoan', 'stk', 'tai khoan ngan hang', 'so tk', 'tk ngan hang'],
+    accountName: ['ten chu tai khoan', 'chu tai khoan', 'ten tai khoan', 'chu tk'],
+    status: ['trang thai', 'tinh trang'],
+    note: ['ghi chu', 'dien giai'],
+}
+const ALIAS_INDEX = new Map<string, ImportField>()
+for (const [key, label] of IMPORT_COLUMNS) {
+    for (const alias of [fold(label), fold(key), ...TITLE_ALIASES[key]]) if (!ALIAS_INDEX.has(alias)) ALIAS_INDEX.set(alias, key)
+}
+const fieldForTitle = (title: string) => (title ? ALIAS_INDEX.get(fold(title)) : undefined)
+/** The first column whose title is a known alias wins each field; other columns stay unmapped. */
+export function suggestMapping(titles: string[]) {
+    const mapping: Partial<Record<ImportField, number>> = {}
+    titles.forEach((title, c) => {
+        const field = fieldForTitle(title)
+        if (field && mapping[field] === undefined) mapping[field] = c
+    })
+    return mapping
+}
 
 export type CustomerImportRow = {
     rowNumber: number
@@ -73,38 +119,93 @@ function parseDate(cell: XLSX.CellObject | undefined): string | undefined {
 export class CustomerImportService {
     constructor(private readonly prisma: PrismaService, private readonly customers: CustomersService) {}
 
-    parse(buffer: Buffer, kind: 'CUSTOMER' | 'SUPPLIER'): CustomerImportRow[] {
+    private readSheet(buffer: Buffer, sheetName?: string) {
         let workbook: XLSX.WorkBook
-        try { workbook = XLSX.read(buffer, { type: 'buffer', cellDates: true, sheetRows: MAX_ROWS + 2 }) }
-        catch { throw new BadRequestException('Không đọc được file Excel. Vui lòng sử dụng mẫu .xlsx hoặc .xls.') }
-        const sheet = workbook.Sheets['Nhập liệu'] ?? workbook.Sheets[workbook.SheetNames[0]]
-        if (!sheet?.['!ref']) throw new BadRequestException('File Excel không có dữ liệu.')
+        try { workbook = XLSX.read(buffer, { type: 'buffer', cellDates: true, sheetRows: MAX_ROWS + HEADER_SCAN_ROWS + 2 }) }
+        catch { throw new BadRequestException('Không đọc được file Excel. Vui lòng sử dụng file .xlsx hoặc .xls.') }
+        if (sheetName && !workbook.Sheets[sheetName]) throw new BadRequestException(`Không tìm thấy sheet ${sheetName} trong file.`)
+        const name = sheetName ?? (workbook.Sheets['Nhập liệu'] ? 'Nhập liệu' : workbook.SheetNames[0])
+        const sheet = name ? workbook.Sheets[name] : undefined
+        if (!sheet?.['!ref']) throw new BadRequestException(name ? `Sheet ${name} không có dữ liệu.` : 'File Excel không có dữ liệu.')
         const range = XLSX.utils.decode_range(sheet['!ref'])
+        if (range.e.c > 100) throw new BadRequestException('Sheet có quá nhiều cột (tối đa 100). Hãy xóa các cột thừa.')
         const fullRange = XLSX.utils.decode_range(String(sheet['!fullref'] ?? sheet['!ref']))
-        if (fullRange.e.r > MAX_ROWS) throw new BadRequestException(`Mỗi file tối đa ${MAX_ROWS} dòng dữ liệu. Hãy chia nhỏ file.`)
-        if (range.e.c > 100) throw new BadRequestException('File có quá nhiều cột. Vui lòng sử dụng mẫu của hệ thống.')
-        const columns = new Map<string, number>()
-        for (let c = 0; c <= range.e.c; c++) {
-            const title = normalizeHeader(String(sheet[XLSX.utils.encode_cell({ r: 0, c })]?.v ?? ''))
-            const field = IMPORT_COLUMNS.find(([key, label]) => title === normalizeHeader(label) || title === key.toLowerCase())?.[0]
-            if (field) {
-                if (columns.has(field)) throw new BadRequestException(`Cột ${fieldLabels[field]} bị lặp lại.`)
-                columns.set(field, c)
-            } else if (title) throw new BadRequestException(`Cột không được hỗ trợ: ${title}. Vui lòng giữ đúng tiêu đề trong file mẫu.`)
+        return { sheetNames: workbook.SheetNames, name, sheet, range, fullRange }
+    }
+
+    private titles(sheet: XLSX.WorkSheet, range: XLSX.Range, r: number) {
+        return Array.from({ length: range.e.c + 1 }, (_, c) => String(sheet[XLSX.utils.encode_cell({ r, c })]?.v ?? '').trim())
+    }
+
+    /** Header row (0-based): the row among the first rows that matches the most known titles. */
+    private detectHeaderRow(sheet: XLSX.WorkSheet, range: XLSX.Range) {
+        let best = 0, bestScore = 0
+        for (let r = 0; r <= Math.min(range.e.r, HEADER_SCAN_ROWS - 1); r++) {
+            const score = this.titles(sheet, range, r).filter(title => fieldForTitle(title)).length
+            if (score > bestScore && score >= 2) { best = r; bestScore = score }
         }
-        for (const key of ['name', 'taxCode', 'billingAddress']) {
-            if (!columns.has(key)) throw new BadRequestException(`Thiếu cột bắt buộc: ${fieldLabels[key]}. Tiêu đề phải ở dòng 1.`)
+        return best
+    }
+
+    private layoutOf(buffer: Buffer, layout: CustomerImportLayout = {}) {
+        const read = this.readSheet(buffer, layout.sheet)
+        const headerIndex = layout.headerRow ? layout.headerRow - 1 : this.detectHeaderRow(read.sheet, read.range)
+        if (headerIndex > read.range.e.r) throw new BadRequestException(`Dòng tiêu đề ${headerIndex + 1} nằm ngoài dữ liệu của sheet.`)
+        const titles = this.titles(read.sheet, read.range, headerIndex)
+        let mapping: Partial<Record<ImportField, number>>
+        if (layout.mapping) {
+            mapping = {}
+            for (const [field, column] of Object.entries(layout.mapping)) {
+                if (column == null) continue
+                if (!IMPORT_COLUMNS.some(([key]) => key === field)) throw new BadRequestException(`Trường không hợp lệ trong cách ghép cột: ${field}.`)
+                if (!Number.isInteger(column) || column < 0 || column > read.range.e.c) throw new BadRequestException(`${fieldLabels[field]}: cột được chọn không có trong sheet.`)
+                mapping[field as ImportField] = column
+            }
+        } else mapping = suggestMapping(titles)
+        return { ...read, headerIndex, titles, mapping }
+    }
+
+    /** Reads the header row so the user can match file columns to system fields before validating. */
+    inspect(buffer: Buffer, layout: Omit<CustomerImportLayout, 'mapping'> = {}) {
+        const { sheetNames, name, sheet, range, headerIndex, titles, mapping } = this.layoutOf(buffer, { sheet: layout.sheet, headerRow: layout.headerRow })
+        const columns = titles.map((title, c) => {
+            const samples: string[] = []
+            for (let r = headerIndex + 1; r <= range.e.r && samples.length < 3; r++) {
+                const cell = sheet[XLSX.utils.encode_cell({ r, c })] as XLSX.CellObject | undefined
+                const value = cell?.w ?? cell?.v
+                if (value != null && String(value).trim()) samples.push(String(value).trim().slice(0, 80))
+            }
+            return { index: c, letter: XLSX.utils.encode_col(c), title, samples }
+        }).filter(column => column.title || column.samples.length)
+        return {
+            sheets: sheetNames, sheet: name, headerRow: headerIndex + 1, maxHeaderRow: Math.min(range.e.r + 1, HEADER_SCAN_ROWS),
+            columns, mapping,
+            fields: IMPORT_COLUMNS.map(([key, label]) => ({ key, label: label.replace(' *', ''), required: REQUIRED_FIELDS.includes(key) })),
+        }
+    }
+
+    parse(buffer: Buffer, kind: 'CUSTOMER' | 'SUPPLIER', layout?: CustomerImportLayout): CustomerImportRow[] {
+        const { sheet, range, fullRange, headerIndex, mapping } = this.layoutOf(buffer, layout)
+        if (fullRange.e.r - headerIndex > MAX_ROWS) throw new BadRequestException(`Mỗi file tối đa ${MAX_ROWS} dòng dữ liệu. Hãy chia nhỏ file.`)
+        const columns = new Map(Object.entries(mapping) as [ImportField, number][])
+        for (const key of REQUIRED_FIELDS) {
+            if (!columns.has(key)) throw new BadRequestException(`Chưa chọn cột cho trường bắt buộc: ${fieldLabels[key]}.`)
         }
         const rows: CustomerImportRow[] = []
-        for (let r = 1; r <= range.e.r; r++) {
+        for (let r = headerIndex + 1; r <= range.e.r; r++) {
             const errors: string[] = []
             const cells = Object.fromEntries([...columns].map(([key, c]) => [key, sheet[XLSX.utils.encode_cell({ r, c })] as XLSX.CellObject | undefined]))
-            const raw = Object.fromEntries(Object.entries(cells).map(([key, cell]) => [key, cell?.v == null ? '' : String(cell.v).trim()]))
+            const raw: Record<string, string> = Object.fromEntries(Object.entries(cells).map(([key, cell]) => [key, cell?.v == null ? '' : String(cell.v).trim()]))
             if (Object.values(raw).every(value => !value)) continue
             for (const [key, cell] of Object.entries(cells)) {
                 if (cell?.f) errors.push(`${fieldLabels[key]}: không chấp nhận công thức; hãy dán giá trị.`)
                 if (['code', 'taxCode', 'contactPhone', 'accountNo'].includes(key) && cell?.v != null && typeof cell.v !== 'string') {
-                    errors.push(`${fieldLabels[key]}: cần định dạng Văn bản (Text) để giữ nguyên số 0 đầu; hãy kiểm tra và nhập lại giá trị.`)
+                    // A number keeps its digits only if the cell shows them (custom 000 format) or no leading zero can be missing.
+                    const shown = typeof cell.w === 'string' && /^\d+$/.test(cell.w.trim()) ? cell.w.trim() : String(cell.v)
+                    if (key === 'taxCode' && /^[1-9]\d{9}$/.test(shown)) raw[key] = shown
+                    else if (key === 'contactPhone' && /^0\d{9,10}$/.test(shown)) raw[key] = shown
+                    else if (key === 'contactPhone' && /^[1-9]\d{8}$/.test(shown)) raw[key] = `0${shown}`
+                    else errors.push(`${fieldLabels[key]}: Excel đang lưu dạng số nên có thể mất số 0 đầu (${shown}); hãy đổi cột sang Văn bản (Text) và nhập lại.`)
                 }
             }
             const merchant = raw.merchantRole ? (Object.entries(MERCHANTS).find(([key, label]) => normalizeCode(raw.merchantRole) === key || normalizeHeader(raw.merchantRole) === normalizeHeader(label))?.[0] ?? 'INVALID') : undefined
@@ -136,7 +237,7 @@ export class CustomerImportService {
                 ...Object.fromEntries(['groupCode', 'salesOwnerCode', 'accountingOwnerCode', 'documentOwnerCode', 'legalOwnerCode'].map(key => [key, raw[key] ?? ''])),
             })
         }
-        if (!rows.length) throw new BadRequestException('File chưa có dòng dữ liệu nào. Hãy điền thông tin vào sheet Nhập liệu.')
+        if (!rows.length) throw new BadRequestException('File chưa có dòng dữ liệu nào bên dưới dòng tiêu đề.')
         return rows
     }
 
@@ -183,10 +284,10 @@ export class CustomerImportService {
         return { rows, total: rows.length, errorCount: rows.filter(row => row.errors.length).length }
     }
 
-    preview(buffer: Buffer, kind: 'CUSTOMER' | 'SUPPLIER') { return this.validate(this.parse(buffer, kind)) }
+    preview(buffer: Buffer, kind: 'CUSTOMER' | 'SUPPLIER', layout?: CustomerImportLayout) { return this.validate(this.parse(buffer, kind, layout)) }
 
-    async import(buffer: Buffer, kind: 'CUSTOMER' | 'SUPPLIER') {
-        const rows = this.parse(buffer, kind)
+    async import(buffer: Buffer, kind: 'CUSTOMER' | 'SUPPLIER', layout?: CustomerImportLayout) {
+        const rows = this.parse(buffer, kind, layout)
         return this.prisma.$transaction(async tx => {
             await this.customers.lockPartyWrites(tx)
             const report = await this.validate(rows, tx)
@@ -204,7 +305,7 @@ export class CustomerImportService {
                     reserved.add(normalizeCode(nextCode))
                 }
                 try {
-                    await this.customers.createInTransaction(row.data, tx)
+                    await this.customers.createInTransaction(row.data, tx, { source: 'IMPORT' })
                 } catch (error) {
                     row.errors.push(error instanceof BadRequestException ? error.message : 'Không lưu được dòng này. Vui lòng kiểm tra dữ liệu và thử lại.')
                     throw new BadRequestException({

@@ -21,6 +21,8 @@ export class GeneralPaymentRequestsController {
         return /director|giám đốc|giam doc|system-admin|admin|quản trị|quan tri/i.test(roles)
             || permissions.includes('system.rbac.admin')
             || permissions.includes('purchases.payment_requests.approve')
+            // Kế toán trưởng duyệt đề nghị thanh toán chi phí tàu (bảo hiểm hàng hóa).
+            || permissions.includes('operations.payment_requests.approve')
     }
 
     private canManageBankPayment(actor: any) {

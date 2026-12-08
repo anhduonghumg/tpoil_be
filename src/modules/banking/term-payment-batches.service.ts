@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
+import { auditLine, auditMoney, recordAudit } from 'src/audit/audit-record'
 import {
     BankTxnDirection,
     BankTxnMatchStatus,
@@ -19,6 +20,12 @@ import { UploadService } from 'src/modules/uploads/uploads.service'
 import { CommercialPaymentReconciliationService } from './commercial-payment-reconciliation.service'
 import { NotificationOutboxService } from 'src/modules/notifications/notification-outbox.service'
 import { PURCHASE_NOTIFICATION_EVENTS } from 'src/modules/notifications/notification-events'
+import { PAYABLE_REQUEST_STATUSES } from 'src/modules/purchases/commercial-payments/payment-request-status'
+
+/** Đề nghị kiểu cũ (trước kế hoạch thanh toán) còn trạng thái nháp / đã gửi. */
+const LEGACY_OPEN_REQUEST: TermPaymentRequestStatus[] = [TermPaymentRequestStatus.DRAFT, TermPaymentRequestStatus.SUBMITTED]
+/** Đề nghị lập bảng kê theo cả đề nghị: chưa có kế hoạch, hoặc kế hoạch chưa có đợt nào. */
+const NO_PLAN_LINES = { OR: [{ plan: null }, { plan: { lines: { none: {} } } }] } satisfies Prisma.PurchaseTermPaymentRequestWhereInput
 import { CreateTermPaymentBatchDto, MatchTermPaymentBatchItemDto, QueryTermPaymentBatchesDto, UploadTermPaymentBatchFileDto } from './dto/term-payment-batch.dto'
 
 /** Dòng bảng kê còn hiệu lực: đề nghị / đợt đang nằm trong một bảng kê chưa hủy. */
@@ -116,16 +123,16 @@ export class TermPaymentBatchesService {
     }
 
     /**
-     * Việc chờ lập bảng kê. Đề nghị có kế hoạch thanh toán đã duyệt hiện theo từng đợt (kind = LINE);
-     * đề nghị lập trước khi có kế hoạch hiện cả đề nghị như cũ (kind = REQUEST).
+     * Việc chờ lập bảng kê. Đề nghị có kế hoạch hiện theo từng đợt (kind = LINE), duyệt hay chưa đều được:
+     * kế hoạch chỉ để biết, không chặn chi. Đề nghị chưa có kế hoạch hiện cả đề nghị (kind = REQUEST).
      */
     async listPendingPaymentRequests() {
         const [requests, lines] = await Promise.all([
             this.prisma.purchaseTermPaymentRequest.findMany({
                 where: {
                     purchaseOrder: { bizType: PurchaseBizType.TERM },
-                    plan: null,
-                    status: { in: [TermPaymentRequestStatus.DRAFT, TermPaymentRequestStatus.SUBMITTED] },
+                    ...NO_PLAN_LINES,
+                    status: { in: [...PAYABLE_REQUEST_STATUSES, ...LEGACY_OPEN_REQUEST] },
                     batchItems: { none: { status: { in: ACTIVE_ITEM_STATUSES } } },
                 },
                 include: { purchaseOrder: { include: { supplier: true } } },
@@ -133,11 +140,11 @@ export class TermPaymentBatchesService {
             }),
             this.prisma.paymentRequestPlanLine.findMany({
                 where: {
+                    status: { not: PaymentPlanLineStatus.PAID },
                     plan: {
-                        status: PaymentPlanStatus.APPROVED,
                         paymentRequest: {
                             purchaseOrder: { bizType: PurchaseBizType.TERM },
-                            status: { in: [TermPaymentRequestStatus.APPROVED, TermPaymentRequestStatus.PARTIALLY_PAID] },
+                            status: { in: PAYABLE_REQUEST_STATUSES },
                         },
                     },
                     batchItems: { none: { status: { in: ACTIVE_ITEM_STATUSES } } },
@@ -218,14 +225,14 @@ export class TermPaymentBatchesService {
                 if (!bankAccount) throw new BadRequestException('BANK_ACCOUNT_NOT_FOUND')
             }
 
-            // Đề nghị lập trước khi có kế hoạch thanh toán: một dòng bảng kê là cả đề nghị.
+            // Đề nghị chưa có kế hoạch (hoặc kế hoạch chưa có đợt): một dòng bảng kê là phần còn phải chi của đề nghị.
             const requests = requestIds.length
                 ? await tx.purchaseTermPaymentRequest.findMany({
                       where: {
                           id: { in: requestIds },
                           purchaseOrder: { bizType: PurchaseBizType.TERM },
-                          plan: null,
-                          status: { in: [TermPaymentRequestStatus.DRAFT, TermPaymentRequestStatus.SUBMITTED] },
+                          ...NO_PLAN_LINES,
+                          status: { in: [...PAYABLE_REQUEST_STATUSES, ...LEGACY_OPEN_REQUEST] },
                       },
                       include: {
                           purchaseOrder: { include: { supplier: true } },
@@ -233,6 +240,18 @@ export class TermPaymentBatchesService {
                       },
                   })
                 : []
+            // Phần đã chi qua các dòng bảng kê trước (đã khớp) thì không chi lại.
+            const paidBefore = new Map<string, Prisma.Decimal>()
+            if (requests.length) {
+                const paidItems = await tx.termPaymentBatchItem.groupBy({
+                    by: ['paymentRequestId'],
+                    where: { paymentRequestId: { in: requests.map((x) => x.id) }, status: { notIn: [TermPaymentBatchItemStatus.CANCELLED, TermPaymentBatchItemStatus.FAILED] } },
+                    _sum: { paidAmountVnd: true },
+                })
+                for (const row of paidItems) paidBefore.set(row.paymentRequestId, row._sum.paidAmountVnd ?? new Prisma.Decimal(0))
+            }
+            const remainingOf = (request: { id: string; amountVnd: Prisma.Decimal }) =>
+                Prisma.Decimal.max(0, request.amountVnd.minus(paidBefore.get(request.id) ?? 0))
             if (requests.length !== requestIds.length) {
                 throw new BadRequestException('TERM_PAYMENT_REQUEST_NOT_FOUND_OR_CANCELLED')
             }
@@ -257,10 +276,9 @@ export class TermPaymentBatchesService {
                       where: {
                           id: { in: lineIds },
                           plan: {
-                              status: PaymentPlanStatus.APPROVED,
                               paymentRequest: {
                                   purchaseOrder: { bizType: PurchaseBizType.TERM },
-                                  status: { in: [TermPaymentRequestStatus.APPROVED, TermPaymentRequestStatus.PARTIALLY_PAID] },
+                                  status: { in: PAYABLE_REQUEST_STATUSES },
                               },
                           },
                       },
@@ -278,25 +296,26 @@ export class TermPaymentBatchesService {
             if (lines.length !== lineIds.length) {
                 throw new BadRequestException({
                     code: 'PAYMENT_PLAN_LINE_NOT_READY',
-                    message: 'Có đợt không còn ở trạng thái chờ lập bảng kê (kế hoạch chưa duyệt hoặc đang điều chỉnh).',
+                    message: 'Có đợt không còn chờ lập bảng kê (đề nghị đã chi xong, bị trả lại hoặc đã hủy).',
                 })
             }
             const usedLine = lines.find((line) => line.batchItems.length > 0)
             if (usedLine) {
                 throw new BadRequestException(`TERM_PAYMENT_REQUEST_ALREADY_IN_BATCH:${usedLine.plan.paymentRequest.requestNo}`)
             }
-            // Một bảng kê gửi một ngân hàng, nên các đợt trong đó phải chi từ cùng một tài khoản.
+            // Một bảng kê gửi một ngân hàng. Tài khoản trong kế hoạch chỉ là dự kiến: chọn tài khoản chi cho bảng
+            // kê thì dùng tài khoản đó; không chọn thì các đợt phải cùng tài khoản dự kiến.
             const lineAccountIds = [...new Set(lines.map((line) => line.bankAccountId))]
-            if (lineAccountIds.length > 1 || (dto.bankAccountId && lineAccountIds.length && lineAccountIds[0] !== dto.bankAccountId)) {
+            if (!dto.bankAccountId && lineAccountIds.length > 1) {
                 throw new BadRequestException({
                     code: 'TERM_PAYMENT_BATCH_ACCOUNT_MISMATCH',
-                    message: 'Các đợt trong một bảng kê phải chi từ cùng một tài khoản công ty.',
+                    message: 'Các đợt dự kiến chi từ nhiều tài khoản: chọn tài khoản chi cho bảng kê.',
                 })
             }
             const bankAccountId = dto.bankAccountId ?? lineAccountIds[0] ?? null
 
             const total =
-                requests.reduce((sum, x) => sum + Number(x.amountVnd || 0), 0) + lines.reduce((sum, x) => sum + Number(x.amountVnd || 0), 0)
+                requests.reduce((sum, x) => sum + Number(remainingOf(x)), 0) + lines.reduce((sum, x) => sum + Number(x.amountVnd || 0), 0)
             const batchNo = await this.generateBatchNo(tx, batchDate)
 
             const batch = await tx.termPaymentBatch.create({
@@ -332,9 +351,11 @@ export class TermPaymentBatchesService {
                                 paymentRequestId: request.id,
                                 purchaseOrderId: request.purchaseOrderId,
                                 supplierName: request.supplierName || request.purchaseOrder.supplier?.name || '',
-                                amountVnd: request.amountVnd,
+                                amountVnd: remainingOf(request),
                                 paidAmountVnd: new Prisma.Decimal(0),
-                                beneficiaryName: request.supplierName || request.purchaseOrder.supplier?.name || null,
+                                beneficiaryName: request.beneficiaryAccountName || request.supplierName || request.purchaseOrder.supplier?.name || null,
+                                beneficiaryBankAccount: request.beneficiaryAccountNo,
+                                beneficiaryBankName: request.beneficiaryBankName,
                                 transferContent: request.content || `Thanh toán ${request.requestNo}`,
                                 status: TermPaymentBatchItemStatus.PENDING,
                             })),
@@ -348,11 +369,11 @@ export class TermPaymentBatchesService {
                 },
             })
 
-            // Đề nghị có kế hoạch giữ trạng thái "đã duyệt / trả một phần" — tiến độ từng đợt nằm ở dòng
-            // bảng kê. Chỉ đề nghị kiểu cũ mới chuyển sang IN_BATCH.
+            // Đề nghị giữ trạng thái chờ chi / chi một phần — tiến độ nằm ở dòng bảng kê. Chỉ đề nghị kiểu cũ
+            // (nháp / đã gửi) mới chuyển sang IN_BATCH như trước.
             if (requestIds.length) {
                 await tx.purchaseTermPaymentRequest.updateMany({
-                    where: { id: { in: requestIds } },
+                    where: { id: { in: requestIds }, status: { in: LEGACY_OPEN_REQUEST } },
                     data: { status: TermPaymentRequestStatus.IN_BATCH },
                 })
             }
@@ -487,7 +508,8 @@ export class TermPaymentBatchesService {
      */
     private async resolveProcessWork(tx: Prisma.TransactionClient, paymentRequestIds: string[]) {
         for (const paymentRequestId of paymentRequestIds) {
-            const [lines, items] = await Promise.all([
+            const [request, lines, items] = await Promise.all([
+                tx.purchaseTermPaymentRequest.findUnique({ where: { id: paymentRequestId }, select: { status: true } }),
                 tx.paymentRequestPlanLine.findMany({ where: { plan: { paymentRequestId } }, select: { id: true } }),
                 tx.termPaymentBatchItem.findMany({
                     where: {
@@ -498,19 +520,21 @@ export class TermPaymentBatchesService {
                 }),
             ])
             const sentLines = new Set(items.map((item) => item.planLineId))
-            const done = lines.length ? lines.every((line) => sentLines.has(line.id)) : items.length > 0
+            // Đã chi đủ thì xong cả việc lập / duyệt kế hoạch: khoản này không còn trong dòng tiền sắp chi.
+            const paidOut = request?.status === TermPaymentRequestStatus.PAID
+            const done = paidOut || (lines.length ? lines.every((line) => sentLines.has(line.id)) : items.length > 0)
             if (!done) continue
             await this.notificationOutbox.emit(
                 {
                     eventType: PURCHASE_NOTIFICATION_EVENTS.PAYMENT_SENT_TO_BANK,
                     aggregateType: 'COMMERCIAL_PURCHASE_PAYMENT',
                     aggregateId: paymentRequestId,
-                    dedupeKey: `${PURCHASE_NOTIFICATION_EVENTS.PAYMENT_SENT_TO_BANK}:${paymentRequestId}:${items.length}`,
+                    dedupeKey: `${PURCHASE_NOTIFICATION_EVENTS.PAYMENT_SENT_TO_BANK}:${paymentRequestId}:${items.length}:${paidOut ? 'paid' : 'sent'}`,
                     payload: {
                         silent: true,
                         workItemSourceType: 'COMMERCIAL_PURCHASE_PAYMENT',
                         workItemSourceId: paymentRequestId,
-                        resolvedActions: ['PROCESS_PURCHASE_PAYMENT'],
+                        resolvedActions: paidOut ? ['PROCESS_PURCHASE_PAYMENT', 'PLAN_PURCHASE_PAYMENT', 'REVIEW_PURCHASE_PAYMENT'] : ['PROCESS_PURCHASE_PAYMENT'],
                     },
                 },
                 tx,
@@ -798,7 +822,7 @@ export class TermPaymentBatchesService {
                 await tx.purchaseTermPaymentRequest.updateMany({
                     where: {
                         id: item.paymentRequestId,
-                        status: { in: [TermPaymentRequestStatus.APPROVED, TermPaymentRequestStatus.PARTIALLY_PAID] },
+                        status: { in: PAYABLE_REQUEST_STATUSES },
                     },
                     data: { status: unpaidLines === 0 ? TermPaymentRequestStatus.PAID : TermPaymentRequestStatus.PARTIALLY_PAID },
                 })
@@ -898,21 +922,21 @@ export class TermPaymentBatchesService {
                 })
             }
 
-            await tx.auditLog.create({
-                data: {
-                    moduleCode: 'BANKING',
-                    action: 'TERM_PAYMENT_BATCH_ITEM_UNMATCHED',
-                    entityId: item.id,
-                    userId: actorId ?? null,
-                    method: 'POST',
-                    path: `/banking/term-payment-batches/${batchId}/items/${itemId}/unmatch`,
-                    statusCode: 200,
-                    before: {
-                        status: item.status,
-                        paidAmountVnd: item.paidAmountVnd.toString(),
-                        instructions: instructions.map((row) => ({ bankTransactionId: row.bankTransactionId, amountVnd: row.amountVnd.toString() })),
-                    },
+            const batchRef = await tx.termPaymentBatch.findUnique({ where: { id: batchId }, select: { batchNo: true } })
+            await recordAudit(tx, {
+                entityType: 'TERM_PAYMENT_BATCH',
+                action: 'TERM_PAYMENT_BATCH_ITEM_UNMATCHED',
+                entityId: batchId,
+                entityCode: batchRef?.batchNo ?? null,
+                actorId,
+                summary: auditLine(`Đã chi ${auditMoney(item.paidAmountVnd)}`, instructions.length > 0 && `${instructions.length} dòng sao kê được gỡ`),
+                detail: {
+                    itemId: item.id,
+                    status: item.status,
+                    paidAmountVnd: item.paidAmountVnd.toString(),
+                    instructions: instructions.map((row) => ({ bankTransactionId: row.bankTransactionId, amountVnd: row.amountVnd.toString() })),
                 },
+                request: { method: 'POST', path: `/banking/term-payment-batches/${batchId}/items/${itemId}/unmatch` },
             })
             await this.refreshBatchStatus(tx, batchId)
             return updated
@@ -951,17 +975,15 @@ export class TermPaymentBatchesService {
                 },
                 data: { status: TermPaymentRequestStatus.SUBMITTED },
             })
-            await tx.auditLog.create({
-                data: {
-                    moduleCode: 'BANKING',
-                    action: 'TERM_PAYMENT_BATCH_CANCELLED',
-                    entityId: batch.id,
-                    userId: actorId ?? null,
-                    method: 'POST',
-                    path: `/banking/term-payment-batches/${id}/cancel`,
-                    statusCode: 200,
-                    before: { status: batch.status, batchNo: batch.batchNo, itemCount: active.length, totalAmountVnd: batch.totalAmountVnd.toString() },
-                },
+            await recordAudit(tx, {
+                entityType: 'TERM_PAYMENT_BATCH',
+                action: 'TERM_PAYMENT_BATCH_CANCELLED',
+                entityId: batch.id,
+                entityCode: batch.batchNo,
+                actorId,
+                summary: auditLine(`${active.length} dòng`, auditMoney(batch.totalAmountVnd)),
+                detail: { status: batch.status, itemCount: active.length, totalAmountVnd: batch.totalAmountVnd.toString() },
+                request: { method: 'POST', path: `/banking/term-payment-batches/${id}/cancel` },
             })
             return tx.termPaymentBatch.update({
                 where: { id },

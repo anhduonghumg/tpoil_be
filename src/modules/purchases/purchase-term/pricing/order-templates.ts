@@ -10,6 +10,8 @@
 export const TERM_ORDER_TEMPLATES = {
     STANDARD: { title: 'ĐƠN ĐẶT HÀNG', numberSuffix: '' },
     HAI_LINH: { title: 'ĐỀ NGHỊ MUA HÀNG', numberSuffix: '/HL' },
+    /** Đơn in theo mẫu đơn của NCC lưu trong hệ thống (nội dung lưu ở PurchaseTermOrderDocument.content). */
+    CUSTOM: { title: 'ĐƠN ĐẶT HÀNG', numberSuffix: '' },
 } as const
 
 export type TermOrderTemplateCode = keyof typeof TERM_ORDER_TEMPLATES

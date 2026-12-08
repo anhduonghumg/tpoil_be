@@ -1,3 +1,4 @@
+import { PLAN_SUMMARY_INCLUDE } from 'src/modules/purchases/commercial-payments/payment-request-status'
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
 import {
     ContractStatus,
@@ -124,7 +125,7 @@ export class PurchaseTermOrdersService {
 
     private readonly orderInclude = {
         supplier: true,
-        termProfile: true,
+        termProfile: { include: { goodsOrigin: { select: { id: true, code: true, name: true } } } },
 
         contract: true,
 
@@ -237,6 +238,7 @@ export class PurchaseTermOrdersService {
 
         termPaymentRequests: {
             include: {
+                plan: PLAN_SUMMARY_INCLUDE,
                 batchItems: {
                     include: {
                         batch: true,
@@ -469,6 +471,10 @@ export class PurchaseTermOrdersService {
             throw new BadRequestException('ORDER_DATE_REQUIRED')
         }
 
+        if (dto.goodsOriginId) {
+            await this.ensureGoodsOrigin(dto.goodsOriginId)
+        }
+
         const supplier = await this.prisma.party.findUnique({
             where: { id: dto.supplierCustomerId },
             include: { roles: { where: { role: PartyRoleType.SUPPLIER, validTo: null }, select: { id: true } } },
@@ -541,6 +547,7 @@ export class PurchaseTermOrdersService {
                         create: {
                             flowType,
                             transportMode: dto.transportMode ?? TermTransportMode.SEA,
+                            goodsOriginId: dto.goodsOriginId ?? null,
                             charterRequired: dto.transportMode === TermTransportMode.SEA && !!dto.charterVessel,
                             premiumUsdPerBbl:
                                 dto.billInfo?.premium !== undefined && dto.billInfo.premium !== null
@@ -742,6 +749,10 @@ export class PurchaseTermOrdersService {
             await this.ensureSupplierLocation(dto.supplierLocationId, dto.supplierCustomerId)
         }
 
+        if (dto.goodsOriginId) {
+            await this.ensureGoodsOrigin(dto.goodsOriginId)
+        }
+
         const currentDefaultWarehouseId =
             current.lines.length > 0 &&
             current.lines.every((line) => line.receivingWarehouseId === current.lines[0].receivingWarehouseId)
@@ -782,6 +793,7 @@ export class PurchaseTermOrdersService {
                 create: {
                     purchaseOrderId: id,
                     pricingMethod,
+                    goodsOriginId: dto.goodsOriginId ?? null,
                     flowType: forceDirect ? TermPurchaseFlowType.DIRECT_ORDER : (dto.termFlowType ?? TermPurchaseFlowType.ESTIMATE_FIRST),
                     transportMode: dto.transportMode ?? TermTransportMode.SEA,
                     charterRequired:
@@ -789,6 +801,7 @@ export class PurchaseTermOrdersService {
                 },
                 update: {
                     pricingMethod: nextSupplier ? pricingMethod : undefined,
+                    goodsOriginId: dto.goodsOriginId === undefined ? undefined : dto.goodsOriginId || null,
                     flowType: forceDirect ? TermPurchaseFlowType.DIRECT_ORDER : (dto.termFlowType ?? undefined),
                     transportMode: dto.transportMode ?? undefined,
                     charterRequired:
@@ -1139,6 +1152,13 @@ export class PurchaseTermOrdersService {
             throw new BadRequestException('PURCHASE_ORDER_WAREHOUSES_MUST_BELONG_TO_ONE_LEGAL_ENTITY')
         }
         return legalEntityIds[0]
+    }
+
+    private async ensureGoodsOrigin(goodsOriginId: string) {
+        const origin = await this.prisma.goodsOrigin.findUnique({ where: { id: goodsOriginId }, select: { id: true } })
+        if (!origin) {
+            throw new BadRequestException('GOODS_ORIGIN_NOT_FOUND')
+        }
     }
 
     private async ensureSupplierLocation(supplierLocationId: string, supplierCustomerId: string) {

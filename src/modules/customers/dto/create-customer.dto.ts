@@ -16,6 +16,14 @@ import {
 import { CustomerRole, CustomerStatus, PartyRoleType, PartyType, TaxSource } from '@prisma/client'
 import { PartyBankAccountInputDto } from './party-bank-account.dto'
 
+/** Ngày áp dụng người phụ trách mới, từng vai trò (YYYY-MM-DD). */
+export class OwnerEffectiveDatesDto {
+    @IsOptional() @IsDateString() SALES?: string
+    @IsOptional() @IsDateString() ACCOUNTING?: string
+    @IsOptional() @IsDateString() DOCUMENT?: string
+    @IsOptional() @IsDateString() LEGAL?: string
+}
+
 export class CreateCustomerDto {
     @IsOptional()
     @IsString()
@@ -135,6 +143,17 @@ export class CreateCustomerDto {
     @IsOptional()
     @IsDateString()
     merchantEffectiveFrom?: string
+
+    /** Ngày người phụ trách mới bắt đầu phụ trách (đổi người phụ trách); trống = hôm nay. */
+    @IsOptional()
+    @IsDateString()
+    ownersEffectiveFrom?: string
+
+    /** Ngày áp dụng riêng từng vai trò (mỗi người phụ trách đổi một ngày khác nhau); thiếu vai trò nào thì theo ownersEffectiveFrom. */
+    @IsOptional()
+    @ValidateNested()
+    @Type(() => OwnerEffectiveDatesDto)
+    ownerEffectiveDates?: OwnerEffectiveDatesDto
 
     @IsOptional()
     @IsBoolean()

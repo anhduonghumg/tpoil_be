@@ -105,6 +105,7 @@ const SALES_STAFF = [
     'sales.alias.manage',
     'sales.invoice.view',
     'sales.receivable.view',
+    'sales.document.track',
     'customers.create',
     'customers.update',
 ]
@@ -292,11 +293,14 @@ const ROLES: RoleSpec[] = [
             'sales.credit.manage',
             'sales.approve_credit',
             'sales.profitability.view',
+            'sales.document.track',
+            'sales.document.confirm',
             'system.opening_balances.view',
             'system.opening_balances.manage',
             'system.opening_balances.post',
             'operations.view',
             'operations.term_costs.post',
+            'operations.payment_requests.approve',
         ],
     },
     {
@@ -308,6 +312,8 @@ const ROLES: RoleSpec[] = [
             ...ACCOUNTING_VIEW,
             'sales.invoice.issue',
             'sales.profitability.view',
+            'sales.document.track',
+            'sales.document.confirm',
             'system.opening_balances.view',
             'system.opening_balances.manage',
             'operations.view',
@@ -346,6 +352,8 @@ const ROLES: RoleSpec[] = [
             'sales.receivable.allocate',
             'sales.credit.manage',
             'sales.approve_credit',
+            'sales.document.track',
+            'sales.document.confirm',
             'system.opening_balances.view',
             'system.opening_balances.manage',
         ],
@@ -464,10 +472,22 @@ async function seedRoles(db: PrismaClient) {
     return summary
 }
 
+// Cơ sở / tòa nhà để chọn chỗ ngồi của nhân viên (trước đây màn hình gán cứng 2 mã không có trong DB).
+const SITES = [
+    { code: 'TH', name: 'Thanh Hóa' },
+    { code: 'HP', name: 'Hải Phòng' },
+]
+
+async function seedSites(db: PrismaClient) {
+    for (const site of SITES) await db.site.upsert({ where: { code: site.code }, update: {}, create: site })
+    return SITES.map((site) => `${site.code} ${site.name}`)
+}
+
 export async function seedOrgStructure(db: PrismaClient) {
     const departments = await seedDepartments(db)
     const roles = await seedRoles(db)
-    return { departments, roles }
+    const sites = await seedSites(db)
+    return { departments, roles, sites }
 }
 
 if (require.main === module) {

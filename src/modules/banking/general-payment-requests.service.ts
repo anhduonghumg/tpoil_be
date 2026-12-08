@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
+import { auditLine, auditMoney, recordAudit } from 'src/audit/audit-record'
 import {
     BankTxnDirection,
     BankTxnMatchStatus,
@@ -9,6 +10,8 @@ import {
 } from '@prisma/client'
 import { PrismaService } from '../../infra/prisma/prisma.service'
 import { CommercialPaymentReconciliationService } from './commercial-payment-reconciliation.service'
+import { NotificationOutboxService } from '../notifications/notification-outbox.service'
+import { notifyInsurancePayment } from '../notifications/insurance-payment-notify'
 import {
     CreateGeneralPaymentRequestDto,
     GeneralPaymentRequestDecisionDto,
@@ -22,6 +25,7 @@ export class GeneralPaymentRequestsService {
     constructor(
         private readonly prisma: PrismaService,
         private readonly commercialReconciliation: CommercialPaymentReconciliationService,
+        private readonly notificationOutbox: NotificationOutboxService,
     ) {}
 
     async list() {
@@ -88,7 +92,7 @@ export class GeneralPaymentRequestsService {
         if (request.status !== GeneralPaymentRequestStatus.PENDING_APPROVAL) {
             throw new BadRequestException('GENERAL_PAYMENT_REQUEST_NOT_PENDING_APPROVAL')
         }
-        return this.transition({
+        const decided = await this.transition({
             // Kèm trạng thái vừa đọc: bấm đúp hoặc hai người cùng xử lý thì lần sau không ghi đè lần trước.
             where: { id, status: request.status },
             data: approve
@@ -103,6 +107,8 @@ export class GeneralPaymentRequestsService {
                       approvalNote: note?.trim() || null,
                   },
         })
+        await notifyInsurancePayment(this.notificationOutbox, decided, approve ? 'approved' : 'rejected', { note, round: decided.updatedAt.toISOString() })
+        return decided
     }
 
     async bankCheck(id: string, verified: boolean, note: string | undefined, actorId?: string | null) {
@@ -113,7 +119,7 @@ export class GeneralPaymentRequestsService {
         if (verified && (!request.beneficiaryAccountNo || !request.beneficiaryBankName)) {
             throw new BadRequestException('BENEFICIARY_BANK_ACCOUNT_REQUIRED')
         }
-        return this.transition({
+        const checked = await this.transition({
             // Kèm trạng thái vừa đọc: bấm đúp hoặc hai người cùng xử lý thì lần sau không ghi đè lần trước.
             where: { id, status: request.status },
             data: verified
@@ -128,6 +134,8 @@ export class GeneralPaymentRequestsService {
                       returnedReason: note?.trim() || 'Hồ sơ chưa đủ điều kiện thanh toán',
                   },
         })
+        if (!verified) await notifyInsurancePayment(this.notificationOutbox, checked, 'bankReturned', { note: checked.returnedReason, round: checked.updatedAt.toISOString() })
+        return checked
     }
 
     async resubmit(id: string, dto: GeneralPaymentRequestDecisionDto) {
@@ -139,7 +147,7 @@ export class GeneralPaymentRequestsService {
         if (!resubmittableStatuses.includes(request.status)) {
             throw new BadRequestException('GENERAL_PAYMENT_REQUEST_NOT_RETURNED')
         }
-        return this.transition({
+        const resubmitted = await this.transition({
             // Kèm trạng thái vừa đọc: bấm đúp hoặc hai người cùng xử lý thì lần sau không ghi đè lần trước.
             where: { id, status: request.status },
             data: {
@@ -151,6 +159,8 @@ export class GeneralPaymentRequestsService {
                 returnedReason: null,
             },
         })
+        await notifyInsurancePayment(this.notificationOutbox, resubmitted, 'requested', { round: resubmitted.updatedAt.toISOString() })
+        return resubmitted
     }
 
     /**
@@ -229,6 +239,9 @@ export class GeneralPaymentRequestsService {
                 },
             })
             if (afterRecord) await afterRecord(tx, payment)
+            if (updated.status === GeneralPaymentRequestStatus.PAID) {
+                await notifyInsurancePayment(this.notificationOutbox, updated, 'paid', { round: payment.id }, tx)
+            }
             return updated
         })
     }
@@ -259,6 +272,14 @@ export class GeneralPaymentRequestsService {
             await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'gpr:' + id}))`
             const request = await tx.generalPaymentRequest.findUnique({ where: { id }, include: { payments: { select: { id: true } } } })
             if (!request) throw new NotFoundException('GENERAL_PAYMENT_REQUEST_NOT_FOUND')
+            // Đề nghị sinh từ nghiệp vụ khác (VD bảo hiểm hàng hóa) là của người lập: chỉ họ hủy, ở màn
+            // của nghiệp vụ đó. Ở đây (KTT / ngân hàng) chỉ được từ chối hoặc trả lại.
+            if (request.sourceType) {
+                throw new BadRequestException({
+                    code: 'SOURCED_PAYMENT_REQUEST_NOT_CANCELLABLE_HERE',
+                    message: 'Đề nghị này do mua hàng/vận hành lập nên chỉ người lập được hủy. Kế toán trưởng dùng "Từ chối", ngân hàng dùng "Trả lại hồ sơ".',
+                })
+            }
             const closed: GeneralPaymentRequestStatus[] = [
                 GeneralPaymentRequestStatus.PAID,
                 GeneralPaymentRequestStatus.PARTIALLY_PAID,
@@ -270,23 +291,23 @@ export class GeneralPaymentRequestsService {
                     message: 'Hồ sơ đã có lần chi. Hãy xóa lần chi trước khi hủy hồ sơ.',
                 })
             }
-            await tx.auditLog.create({
-                data: {
-                    moduleCode: 'BANKING',
-                    action: 'GENERAL_PAYMENT_REQUEST_CANCELLED',
-                    entityId: id,
-                    userId: actorId ?? null,
-                    method: 'POST',
-                    path: `/banking/general-payment-requests/${id}/cancel`,
-                    statusCode: 200,
-                    before: { status: request.status, amountVnd: request.amountVnd.toString() },
-                    after: { reason: reason.trim() },
-                },
+            await recordAudit(tx, {
+                entityType: 'PAYMENT_REQUEST',
+                action: 'GENERAL_PAYMENT_REQUEST_CANCELLED',
+                entityId: id,
+                entityCode: request.requestNo,
+                entityName: request.beneficiaryName,
+                actorId,
+                summary: auditLine(auditMoney(request.amountVnd), `Lý do: ${reason.trim()}`),
+                detail: { status: request.status, amountVnd: request.amountVnd.toString(), reason: reason.trim() },
+                request: { method: 'POST', path: `/banking/general-payment-requests/${id}/cancel` },
             })
-            return tx.generalPaymentRequest.update({
+            const cancelled = await tx.generalPaymentRequest.update({
                 where: { id },
                 data: { status: GeneralPaymentRequestStatus.CANCELLED, returnedReason: reason.trim() },
             })
+            await notifyInsurancePayment(this.notificationOutbox, cancelled, 'cancelled', {}, tx)
+            return cancelled
         })
     }
 
@@ -309,26 +330,29 @@ export class GeneralPaymentRequestsService {
             // Bản ghi ghép đã hủy trước đó vẫn trỏ tới lần chi; nội dung của chúng đã nằm trong nhật ký.
             await tx.generalPaymentReconciliation.deleteMany({ where: { paymentId } })
             await tx.generalPaymentRequestPayment.delete({ where: { id: paymentId } })
-            await tx.auditLog.create({
-                data: {
-                    moduleCode: 'BANKING',
-                    action: 'GENERAL_PAYMENT_REMOVED',
-                    entityId: paymentId,
-                    userId: actorId ?? null,
-                    method: 'POST',
-                    path: `/banking/general-payment-requests/${id}/payments/${paymentId}/remove`,
-                    statusCode: 200,
-                    before: {
-                        paymentRequestId: id,
-                        amountVnd: payment.amountVnd.toString(),
-                        paidAt: payment.paidAt.toISOString().slice(0, 10),
-                        sourceBankAccountId: payment.sourceBankAccountId,
-                        fundingSource: payment.fundingSource,
-                        proofFileUrl: payment.proofFileUrl,
-                        note: payment.note,
-                    },
-                    after: { reason: reason.trim() },
+            await recordAudit(tx, {
+                entityType: 'PAYMENT_REQUEST',
+                action: 'GENERAL_PAYMENT_REMOVED',
+                entityId: id,
+                entityCode: request.requestNo,
+                entityName: request.beneficiaryName,
+                actorId,
+                summary: auditLine(
+                    `Lần chi ngày ${payment.paidAt.toISOString().slice(8, 10)}/${payment.paidAt.toISOString().slice(5, 7)}/${payment.paidAt.toISOString().slice(0, 4)}`,
+                    auditMoney(payment.amountVnd),
+                    `Lý do: ${reason.trim()}`,
+                ),
+                detail: {
+                    paymentId,
+                    amountVnd: payment.amountVnd.toString(),
+                    paidAt: payment.paidAt.toISOString().slice(0, 10),
+                    sourceBankAccountId: payment.sourceBankAccountId,
+                    fundingSource: payment.fundingSource,
+                    proofFileUrl: payment.proofFileUrl,
+                    note: payment.note,
+                    reason: reason.trim(),
                 },
+                request: { method: 'POST', path: `/banking/general-payment-requests/${id}/payments/${paymentId}/remove` },
             })
             const paying: GeneralPaymentRequestStatus[] = [GeneralPaymentRequestStatus.PAID, GeneralPaymentRequestStatus.PARTIALLY_PAID]
             if (!paying.includes(request.status)) return request
@@ -424,7 +448,15 @@ export class GeneralPaymentRequestsService {
         const remainingAmount = new Prisma.Decimal(transaction.amount).minus(allocatedAmount)
         if (new Prisma.Decimal(payment.amountVnd).greaterThan(remainingAmount)) throw new BadRequestException('GENERAL_PAYMENT_AMOUNT_EXCEEDS_TRANSACTION_REMAINING')
         const reconciliation = await tx.generalPaymentReconciliation.create({ data: { bankTransactionId, paymentId: payment.id, reconciledById: actorId ?? null, note: note?.trim() || null } })
-        await tx.auditLog.create({ data: { moduleCode: 'BANKING', action: 'GENERAL_PAYMENT_RECONCILED', entityId: reconciliation.id, userId: actorId ?? null, method: 'POST', path: `/banking/general-payment-requests/reconciliation/${bankTransactionId}`, statusCode: 200, after: { bankTransactionId, paymentId: payment.id, amountVnd: payment.amountVnd.toString() } } })
+        await recordAudit(tx, {
+            entityType: 'BANK_RECONCILIATION',
+            action: 'GENERAL_PAYMENT_RECONCILED',
+            entityId: reconciliation.id,
+            actorId,
+            summary: auditLine(auditMoney(payment.amountVnd), transaction.description && `Sao kê: ${transaction.description.slice(0, 80)}`),
+            detail: { bankTransactionId, paymentId: payment.id, amountVnd: payment.amountVnd.toString() },
+            request: { method: 'POST', path: `/banking/general-payment-requests/reconciliation/${bankTransactionId}` },
+        })
         const totalAllocated = allocatedAmount.plus(payment.amountVnd)
         return tx.bankTransaction.update({
             where: { id: bankTransactionId },
@@ -462,7 +494,20 @@ export class GeneralPaymentRequestsService {
                     confirmedBy: allocatedAmount.isZero() ? null : reconciliation.bankTransaction.confirmedBy,
                 },
             })
-            await tx.auditLog.create({ data: { moduleCode: 'BANKING', action: 'GENERAL_PAYMENT_RECONCILIATION_REVERSED', entityId: reconciliation.id, userId: actorId ?? null, method: 'POST', path: `/banking/general-payment-requests/reconciliation/${id}/reverse`, statusCode: 200, before: { bankTransactionId: reconciliation.bankTransactionId, paymentId: reconciliation.paymentId, amountVnd: reconciliation.payment.amountVnd.toString() }, after: { reversedAt: updated.reversedAt?.toISOString(), reversalReason: updated.reversalReason } } })
+            await recordAudit(tx, {
+                entityType: 'BANK_RECONCILIATION',
+                action: 'GENERAL_PAYMENT_RECONCILIATION_REVERSED',
+                entityId: reconciliation.id,
+                actorId,
+                summary: auditLine(auditMoney(reconciliation.payment.amountVnd), updated.reversalReason && `Lý do: ${updated.reversalReason}`),
+                detail: {
+                    bankTransactionId: reconciliation.bankTransactionId,
+                    paymentId: reconciliation.paymentId,
+                    amountVnd: reconciliation.payment.amountVnd.toString(),
+                    reversalReason: updated.reversalReason,
+                },
+                request: { method: 'POST', path: `/banking/general-payment-requests/reconciliation/${id}/reverse` },
+            })
             return updated
         })
     }

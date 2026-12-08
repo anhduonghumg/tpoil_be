@@ -296,6 +296,10 @@ export class PurchaseTermMapper {
             termFlowType: order.termProfile?.flowType,
             pricingMethod: order.termProfile?.pricingMethod ?? 'STANDARD',
 
+            goodsOriginId: order.termProfile?.goodsOriginId ?? null,
+            goodsOriginCode: order.termProfile?.goodsOrigin?.code ?? null,
+            goodsOriginName: order.termProfile?.goodsOrigin?.name ?? null,
+
             paymentMode: order.paymentMode,
             transportMode: order.termProfile?.transportMode,
             charterVessel: !!order.termProfile?.charterRequired,
@@ -344,6 +348,10 @@ export class PurchaseTermMapper {
             status: order.status,
             termFlowType: order.termProfile?.flowType,
             pricingMethod: order.termProfile?.pricingMethod ?? 'STANDARD',
+
+            goodsOriginId: order.termProfile?.goodsOriginId ?? null,
+            goodsOriginCode: order.termProfile?.goodsOrigin?.code ?? null,
+            goodsOriginName: order.termProfile?.goodsOrigin?.name ?? null,
 
             paymentMode: order.paymentMode,
             paymentTermType: order.paymentTermType,
@@ -511,6 +519,25 @@ export class PurchaseTermMapper {
                 // Lý do ngân hàng trả lại / giám đốc từ chối, để mua hàng biết cần sửa gì trước khi gửi lại.
                 returnedReason: request.returnedReason ?? null,
                 approvalNote: request.approvalNote ?? null,
+                // Kế hoạch chi của ngân hàng (chỉ để biết, không chặn chi).
+                plan: request.plan
+                    ? {
+                          status: request.plan.status,
+                          version: request.plan.version,
+                          submittedAt: request.plan.submittedAt,
+                          decidedAt: request.plan.decidedAt,
+                          decisionNote: request.plan.decisionNote,
+                          lines: (request.plan.lines ?? []).map((line: any) => ({
+                              id: line.id,
+                              plannedDate: line.plannedDate,
+                              amountVnd: this.n(line.amountVnd),
+                              method: line.method,
+                              status: line.status,
+                              lenderBankName: line.lenderBankName,
+                              bankAccount: line.bankAccount,
+                          })),
+                      }
+                    : null,
                 batchItems: (request.batchItems ?? []).map((item: any) => ({
                     id: item.id,
                     batchId: item.batchId,

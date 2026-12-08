@@ -1,5 +1,5 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common'
-import { Prisma } from '@prisma/client'
+import { Prisma, VatRateKind } from '@prisma/client'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { CreateVatRateDto } from './dto/create-vat-rate.dto'
 import { UpdateVatRateDto } from './dto/update-vat-rate.dto'
@@ -39,10 +39,18 @@ export class VatRatesService {
         const current = await this.prisma.vatRate.findUnique({ where: { id } })
         if (!current) throw new NotFoundException('VAT_RATE_NOT_FOUND')
 
+        // Cách gọi cũ chỉ bật/tắt isExempt: tắt = về thuế suất %, bật = giữ loại 0đ đang có (mặc định KCT).
+        const kind =
+            dto.kind ??
+            (dto.isExempt === undefined
+                ? current.kind
+                : dto.isExempt
+                  ? current.kind === VatRateKind.RATE ? VatRateKind.KCT : current.kind
+                  : VatRateKind.RATE)
         const data = this.normalize({
             name: dto.name ?? current.name,
+            kind,
             rate: dto.rate ?? Number(current.rate),
-            isExempt: dto.isExempt ?? current.isExempt,
             isActive: dto.isActive ?? current.isActive,
             isDefault: dto.isDefault ?? current.isDefault,
             sortOrder: dto.sortOrder ?? current.sortOrder,
@@ -92,7 +100,7 @@ export class VatRatesService {
     async listPeriods() {
         return this.prisma.vatRatePeriod.findMany({
             orderBy: { effectiveFrom: 'desc' },
-            include: { vatRate: { select: { id: true, name: true, rate: true, isExempt: true } } },
+            include: { vatRate: { select: { id: true, name: true, rate: true, isExempt: true, kind: true } } },
         })
     }
 
@@ -195,7 +203,9 @@ export class VatRatesService {
         const name = dto.name?.trim()
         if (!name) throw new BadRequestException('VAT_RATE_NAME_REQUIRED')
 
-        const isExempt = dto.isExempt === true
+        // Loại 0đ (KCT, KKKNT, KTPVDC, KTGTT) luôn thuế suất 0; cờ isExempt đi theo loại.
+        const kind = dto.kind ?? (dto.isExempt === true ? VatRateKind.KCT : VatRateKind.RATE)
+        const isExempt = kind !== VatRateKind.RATE
         const rate = isExempt ? 0 : Number(dto.rate)
         if (!Number.isFinite(rate) || rate < 0 || rate > 100) {
             throw new BadRequestException('INVALID_VAT_RATE')
@@ -203,6 +213,7 @@ export class VatRatesService {
 
         return {
             name,
+            kind,
             rate: new Prisma.Decimal(rate),
             isExempt,
             isActive: dto.isActive ?? true,

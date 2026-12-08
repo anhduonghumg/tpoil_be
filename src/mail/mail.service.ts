@@ -23,6 +23,17 @@ export interface SendMailOptions {
     }[]
 }
 
+/** Tài khoản SMTP riêng thay cho tài khoản hệ thống (VD hộp thư gửi Bộ Công Thương). */
+export interface MailAccount {
+    host: string
+    port: number
+    secure: boolean
+    user: string
+    pass: string
+    /** Địa chỉ gửi hiển thị, VD '"Công ty Thiên Phúc" <kd@tpoil.vn>'. */
+    from: string
+}
+
 @Injectable()
 export class MailService {
     private readonly logger = new Logger(MailService.name)
@@ -48,8 +59,29 @@ export class MailService {
         return arr.map((r) => (typeof r === 'string' ? r : r.name ? `"${r.name}" <${r.email}>` : r.email))
     }
 
-    async sendMail(options: SendMailOptions) {
-        const from = process.env.MAIL_FROM || process.env.MAIL_USER
+    /** Địa chỉ gửi của tài khoản hệ thống, để màn cài đặt cho người dùng biết thư mặc định đi từ đâu. */
+    systemFrom() {
+        return process.env.MAIL_FROM || process.env.MAIL_USER || null
+    }
+
+    private transportFor(account: MailAccount) {
+        return nodemailer.createTransport({
+            host: account.host,
+            port: account.port,
+            secure: account.secure,
+            auth: { user: account.user, pass: account.pass },
+        })
+    }
+
+    /** Chỉ đăng nhập thử SMTP, không gửi thư. Lỗi thì ném ra nguyên văn máy chủ trả (VD 535). */
+    async verifyAccount(account: MailAccount) {
+        await this.transportFor(account).verify()
+        return true
+    }
+
+    /** `account` bỏ trống = gửi bằng tài khoản hệ thống trong .env. */
+    async sendMail(options: SendMailOptions, account?: MailAccount) {
+        const from = account?.from || process.env.MAIL_FROM || process.env.MAIL_USER
         const to = this.normalizeRecipient(options.to)
         const cc = this.normalizeRecipient(options.cc)
         const bcc = this.normalizeRecipient(options.bcc)
@@ -69,7 +101,7 @@ export class MailService {
 
         this.logger.log(`Sending email | to=${to} | cc=${cc} | subject="${options.subject}"`)
 
-        const info = await this.transporter.sendMail(mailOptions)
+        const info = await (account ? this.transportFor(account) : this.transporter).sendMail(mailOptions)
 
         this.logger.log(`Email sent | messageId=${info.messageId} | response=${info.response}`)
 

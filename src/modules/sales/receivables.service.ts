@@ -1495,7 +1495,7 @@ export class ReceivablesService {
      * tháng 6 nâng lên 2 tỷ → báo cáo tháng 3 hiện "không vượt"). Cùng cách dựng với dòng
      * thời gian hạn mức ở màn cấu hình (SalesCreditService.buildTimeline).
      */
-    private limitAt(
+    limitAt(
         customer: { creditLimit: Prisma.Decimal | null; tempLimit: Prisma.Decimal | null; tempFrom: Date | null; tempTo: Date | null },
         history: Array<{ changedAt: Date; oldLimit: Prisma.Decimal | null; newLimit: Prisma.Decimal | null; tempLimit: Prisma.Decimal | null; tempFrom: Date | null; tempTo: Date | null }>,
         at: Date,

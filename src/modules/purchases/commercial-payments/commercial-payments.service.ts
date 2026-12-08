@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
+import { fromLegacyAudit, recordAudit } from 'src/audit/audit-record'
 import {
     PayableEntryType,
     PayableOpenItemStatus,
@@ -22,6 +23,7 @@ import {
     RecordCommercialPaymentDto,
 } from './dto/commercial-payment.dto'
 import { PaymentPlansService } from './payment-plans.service'
+import { PAYABLE_REQUEST_STATUSES, REQUEST_OPEN_STATUS } from './payment-request-status'
 import { applyOrderPrepayments, orderPayableAmount, reversePrepayment } from './order-prepayments'
 
 /**
@@ -173,8 +175,8 @@ export class CommercialPaymentsService {
             amountVnd: outstandingAmount,
             currency: invoice.currency,
             paymentDeadline: dto.paymentDeadline ? new Date(dto.paymentDeadline) : null,
-            // Ngân hàng lập kế hoạch thanh toán trước, giám đốc duyệt đề nghị kèm kế hoạch.
-            status: TermPaymentRequestStatus.PENDING_BANK_PLAN,
+            // Gửi là chờ chi ngay; kế hoạch của ngân hàng (và GĐ duyệt kế hoạch) chỉ để biết, không chặn chi.
+            status: REQUEST_OPEN_STATUS,
             note: dto.note?.trim() || null,
         }
         // Mỗi hóa đơn chỉ có một đề nghị. Đề nghị đã hủy thì mở lại chính nó với số liệu mới và bỏ kế
@@ -276,8 +278,8 @@ export class CommercialPaymentsService {
                     amountVnd: amount,
                     currency: 'VND',
                     paymentDeadline: dto.paymentDeadline ? new Date(dto.paymentDeadline) : null,
-                    // Ngân hàng lập kế hoạch thanh toán trước, giám đốc duyệt đề nghị kèm kế hoạch.
-                    status: TermPaymentRequestStatus.PENDING_BANK_PLAN,
+                    // Gửi là chờ chi ngay; kế hoạch của ngân hàng (và GĐ duyệt kế hoạch) chỉ để biết, không chặn chi.
+                    status: REQUEST_OPEN_STATUS,
                     note: dto.note?.trim() || null,
                 },
             })
@@ -324,8 +326,8 @@ export class CommercialPaymentsService {
             const updated = await tx.purchaseTermPaymentRequest.update({
                 where: { id: request.id },
                 data: {
-                    // Gửi lại thì quay về ngân hàng: kế hoạch cũ (nếu có) được sửa rồi trình duyệt lại.
-                    status: TermPaymentRequestStatus.PENDING_BANK_PLAN,
+                    // Gửi lại thì về chờ chi; kế hoạch cũ (nếu có) ngân hàng tự sửa.
+                    status: REQUEST_OPEN_STATUS,
                     note: dto.note?.trim() || request.note,
                     beneficiaryAccountNo,
                     returnedReason: null,
@@ -440,58 +442,35 @@ export class CommercialPaymentsService {
             })
             if (!request || (!orderLevel && !request.supplierInvoice?.openItem))
                 throw new NotFoundException('COMMERCIAL_PAYMENT_REQUEST_NOT_FOUND')
-            if (
-                request.status !== TermPaymentRequestStatus.APPROVED &&
-                request.status !== TermPaymentRequestStatus.BANK_VERIFIED &&
-                request.status !== TermPaymentRequestStatus.PARTIALLY_PAID
-            )
+            if (!PAYABLE_REQUEST_STATUSES.includes(request.status))
                 throw new BadRequestException('COMMERCIAL_PAYMENT_REQUEST_NOT_READY_TO_PAY')
 
-            // Đề nghị có kế hoạch thì mỗi lần chi thuộc một đợt: đúng tài khoản, không vượt số còn lại
-            // của đợt. Đề nghị cũ (đã qua kiểm tra trước khi có kế hoạch) chi tự do như trước.
-            const planLine = request.plan
-                ? request.plan.lines.find((line) => line.id === dto.planLineId)
-                : null
-            if (request.plan) {
-                if (request.plan.status !== PaymentPlanStatus.APPROVED) {
-                    throw new BadRequestException({
-                        code: 'PAYMENT_PLAN_NOT_APPROVED',
-                        message: 'Kế hoạch thanh toán chưa được duyệt.',
-                    })
-                }
-                if (!planLine) {
-                    throw new BadRequestException({
-                        code: 'PAYMENT_PLAN_LINE_REQUIRED',
-                        message: 'Cần chọn đợt thanh toán trong kế hoạch.',
-                    })
-                }
-            }
-            const linePaid = planLine
-                ? request.payments
-                      .filter((item) => item.planLineId === planLine.id)
-                      .reduce((sum, item) => sum.plus(item.amountVnd), new Prisma.Decimal(0))
-                : new Prisma.Decimal(0)
-            if (planLine && new Prisma.Decimal(dto.amountVnd).greaterThan(planLine.amountVnd.minus(linePaid))) {
-                throw new BadRequestException({
-                    code: 'PAYMENT_AMOUNT_EXCEEDS_PLAN_LINE',
-                    message: 'Số tiền chi vượt phần còn lại của đợt. Muốn chi khác kế hoạch thì điều chỉnh kế hoạch và duyệt lại.',
-                })
-            }
-            if (planLine && dto.sourceBankAccountId && dto.sourceBankAccountId !== planLine.bankAccountId) {
-                throw new BadRequestException({
-                    code: 'PAYMENT_BANK_ACCOUNT_NOT_IN_PLAN',
-                    message: 'Tài khoản chi khác với tài khoản của đợt. Muốn đổi thì điều chỉnh kế hoạch và duyệt lại.',
-                })
-            }
-            const isPlannedDisbursement = planLine?.method === PaymentPlanMethod.DISBURSEMENT
+            // Kế hoạch chỉ để biết: chi không cần kế hoạch, không cần GĐ duyệt kế hoạch, được chi khác tài
+            // khoản / khác số tiền của đợt. Có đợt thì gắn lần chi vào đợt để hiện "kế hoạch so với thực tế":
+            // đợt người dùng chọn, không thì đợt đầu tiên còn chưa chi đủ.
+            const lines = request.plan?.lines ?? []
+            const paidOf = (lineId: string) =>
+                request.payments
+                    .filter((item) => item.planLineId === lineId)
+                    .reduce((sum, item) => sum.plus(item.amountVnd), new Prisma.Decimal(0))
+            const planLine =
+                lines.find((line) => line.id === dto.planLineId) ??
+                [...lines]
+                    .sort((a, b) => a.sortOrder - b.sortOrder || a.plannedDate.getTime() - b.plannedDate.getTime())
+                    .find((line) => paidOf(line.id).lessThan(line.amountVnd)) ??
+                null
+            const linePaid = planLine ? paidOf(planLine.id) : new Prisma.Decimal(0)
+            // Chi khác tài khoản của đợt giải ngân thì không còn là giải ngân theo đợt đó.
+            const isPlannedDisbursement =
+                planLine?.method === PaymentPlanMethod.DISBURSEMENT && (!dto.sourceBankAccountId || dto.sourceBankAccountId === planLine.bankAccountId)
             // Giải ngân theo kế hoạch về tài khoản công ty rồi mới chuyển đi, nên vẫn là tiền ra từ
             // tài khoản công ty và ghép sao kê như chuyển khoản.
-            const fundingSource = !planLine && dto.fundingSource === 'DIRECT_DISBURSEMENT'
+            const fundingSource = dto.fundingSource === 'DIRECT_DISBURSEMENT' && !isPlannedDisbursement
                 ? PaymentFundingSource.DIRECT_DISBURSEMENT
                 : PaymentFundingSource.OWN_BANK
             const source = fundingSource === PaymentFundingSource.OWN_BANK
                 ? await tx.bankAccount.findFirst({
-                    where: { id: planLine?.bankAccountId ?? dto.sourceBankAccountId, isActive: true },
+                    where: { id: dto.sourceBankAccountId ?? planLine?.bankAccountId, isActive: true },
                 })
                 : null
             if (fundingSource === PaymentFundingSource.OWN_BANK && !source) {
@@ -523,12 +502,12 @@ export class CommercialPaymentsService {
                     sourceBankAccountId: source?.id ?? null,
                     planLineId: planLine?.id ?? null,
                     lenderBankName: isPlannedDisbursement
-                        ? planLine.lenderBankName
+                        ? planLine!.lenderBankName
                         : fundingSource === PaymentFundingSource.DIRECT_DISBURSEMENT
                           ? dto.lenderBankName?.trim() || null
                           : null,
                     creditFacilityRef: isPlannedDisbursement
-                        ? planLine.creditFacilityRef
+                        ? planLine!.creditFacilityRef
                         : fundingSource === PaymentFundingSource.DIRECT_DISBURSEMENT
                           ? dto.creditFacilityRef?.trim() || null
                           : null,
@@ -612,7 +591,7 @@ export class CommercialPaymentsService {
                         orderNo: order?.orderNo ?? '',
                         requestNo: request.requestNo,
                         amountText: `${Number(amount).toLocaleString('vi-VN')} đ`,
-                        resolvedActions: completed ? ['PROCESS_PURCHASE_PAYMENT'] : [],
+                        resolvedActions: completed ? ['PROCESS_PURCHASE_PAYMENT', 'PLAN_PURCHASE_PAYMENT', 'REVIEW_PURCHASE_PAYMENT'] : [],
                         recipientUserIds: order?.createdById ? [order.createdById] : [],
                         excludeUserIds: actorId ? [actorId] : [],
                     },
@@ -731,7 +710,7 @@ export class CommercialPaymentsService {
                       },
                   })
                 : request
-            await tx.auditLog.create({
+            await recordAudit(tx, fromLegacyAudit({
                 data: {
                     moduleCode: 'BANKING',
                     action: 'COMMERCIAL_PAYMENT_REMOVED',
@@ -752,7 +731,7 @@ export class CommercialPaymentsService {
                     },
                     after: { reason: reason.trim(), requestStatus: updated.status },
                 },
-            })
+            }))
             return updated
         })
     }

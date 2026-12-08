@@ -54,6 +54,7 @@ const charterCostsTaskTarget = (charterOrderId: string): WorkItemResolveTarget =
     actions: ['REGISTER_CHARTER_COSTS', 'VIEW_SHIP_CHARTER_ORDER'],
 })
 import { vnDateKey } from 'src/common/utils/date.utils'
+import { InsurancePaymentsService } from './insurance-payments/insurance-payments.service'
 
 const SHIP_OWNER_ROLES = [PartyRoleType.SHIP_OWNER, PartyRoleType.SEA_CARRIER] as const
 
@@ -74,6 +75,7 @@ export class ShipCharterService {
         private readonly prisma: PrismaService,
         private readonly customers: CustomersService,
         private readonly notificationOutbox: NotificationOutboxService,
+        private readonly insurancePayments: InsurancePaymentsService,
     ) {}
 
     private page(q: PageQueryDto) {
@@ -803,8 +805,10 @@ export class ShipCharterService {
             },
         })
         const estimate = order.purchaseOrder?.pricingRuns.flatMap((run) => run.stages)[0]
+        const payments = await this.insurancePayments.paymentsOf(order.insurances.map((item) => item.id))
         return {
             ...order,
+            insurances: order.insurances.map((item) => ({ ...item, paymentRequest: payments.get(item.id) ?? null })),
             termEstimate: estimate
                 ? {
                       insuranceVnd: Number(estimate.insuranceAmountVnd ?? 0),
@@ -1140,6 +1144,7 @@ export class ShipCharterService {
         const order = await this.prisma.shipCharterOrder.findUnique({
             where: { id: orderId },
             select: {
+                insuranceRequired: true,
                 purchaseOrder: {
                     select: {
                         pricingRuns: {
@@ -1164,7 +1169,8 @@ export class ShipCharterService {
         })
         if (!order) return
         const estimate = order.purchaseOrder?.pricingRuns[0]?.stages[0]
-        const needsInsurance = Number(estimate?.insuranceAmountVnd ?? 0) > 0
+        // Bảo hiểm không còn trên bảng giá NCC: cần mua hay không theo cờ của lệnh thuê tàu.
+        const needsInsurance = order.insuranceRequired
         const needsInspection = Number(estimate?.inspectionFeeVnd ?? 0) > 0
         if ((needsInsurance && !order._count.insurances) || (needsInspection && !order._count.inspections)) return
         await this.notificationOutbox.resolveWorkItems([charterCostsTaskTarget(orderId)])
@@ -1172,6 +1178,10 @@ export class ShipCharterService {
 
     async saveInsurance(orderId: string, dto: UpsertCharterInsuranceDto, id?: string) {
         await this.assertPartnerRole(dto.insuranceCompanyId, OperationalPartyRole.INSURER, 'Công ty bảo hiểm')
+        // Tiền thuế lấy theo số trên hóa đơn nếu người dùng nhập, không thì tính từ thuế suất.
+        const vatRate = dto.vatRate ?? null
+        const vatAmount =
+            dto.vatAmount ?? (vatRate ? Math.round((Number(dto.premiumAmount) * Number(vatRate)) / 100) : 0)
         const data = {
             charterOrderId: orderId,
             insuranceCompanyId: dto.insuranceCompanyId,
@@ -1179,6 +1189,8 @@ export class ShipCharterService {
             policyDate: dto.policyDate ? new Date(dto.policyDate) : null,
             insuredValue: dto.insuredValue,
             premiumAmount: dto.premiumAmount,
+            vatRate,
+            vatAmount,
             effectiveFrom: dto.effectiveFrom ? new Date(dto.effectiveFrom) : null,
             effectiveTo: dto.effectiveTo ? new Date(dto.effectiveTo) : null,
             fileUrl: dto.fileUrl?.trim() || null,
@@ -1221,7 +1233,7 @@ export class ShipCharterService {
 
     async saveInspectionForExisting(id: string, dto: UpsertCharterInspectionDto) {
         const existing = await this.prisma.shipCharterInspection.findUnique({ where: { id }, select: { charterOrderId: true } })
-        if (!existing) throw new NotFoundException('Không tìm thấy đăng ký giám định.')
+        if (!existing) throw new NotFoundException('Không tìm thấy giám định hàng hóa.')
         return this.saveInspection(existing.charterOrderId, dto, id)
     }
 
@@ -1264,7 +1276,8 @@ export class ShipCharterService {
             this.prisma.shipCharterInsurance.findMany({ where, ...this.page(q), include: { charterOrder: true, insuranceCompany: true }, orderBy: { createdAt: 'desc' } }),
             this.prisma.shipCharterInsurance.count({ where }),
         ])
-        return { items, total, page: q.page, pageSize: q.pageSize }
+        const payments = await this.insurancePayments.paymentsOf(items.map((item) => item.id))
+        return { items: items.map((item) => ({ ...item, paymentRequest: payments.get(item.id) ?? null })), total, page: q.page, pageSize: q.pageSize }
     }
 
     async listInspections(q: PageQueryDto) {
@@ -1473,6 +1486,8 @@ export class ShipCharterService {
             type: TermLogisticsCostType
             before: Prisma.Decimal
             vatRate: Prisma.Decimal
+            /** Tiền thuế theo chứng từ; bỏ trống thì tính từ thuế suất. */
+            vatAmount?: Prisma.Decimal
             vendorCustomerId?: string | null
             documentNo?: string | null
             note: string
@@ -1509,7 +1524,9 @@ export class ShipCharterService {
                 sourceType: OperationalCostSourceType.SHIP_CHARTER_INSURANCE,
                 sourceId: x.id,
                 type: TermLogisticsCostType.INSURANCE,
-                ...flat(x.premiumAmount),
+                before: new Prisma.Decimal(x.premiumAmount),
+                vatRate: new Prisma.Decimal(x.vatRate ?? 0),
+                vatAmount: new Prisma.Decimal(x.vatAmount ?? 0),
                 vendorCustomerId: x.insuranceCompanyId,
                 documentNo: x.policyNo,
                 note: 'Phí bảo hiểm theo đăng ký',
@@ -1540,7 +1557,7 @@ export class ShipCharterService {
         return this.prisma.$transaction(async (tx) => {
             const posted: string[] = []
             for (const source of sources.filter((x) => x.before.greaterThan(0))) {
-                const vatAmount = source.before.mul(source.vatRate).div(100).toDecimalPlaces(0)
+                const vatAmount = source.vatAmount ?? source.before.mul(source.vatRate).div(100).toDecimalPlaces(0)
                 const after = source.before.add(vatAmount)
                 const amounts = { totalBeforeVat: source.before, totalVat: vatAmount, totalAfterVat: after }
                 const lineAmounts = {

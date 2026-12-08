@@ -1,9 +1,17 @@
+import { SalesDocumentsPrintService } from './print-templates/sales-documents-print.service'
+import { SalesDocumentsPrintController, SalesPrintTemplatesController } from './print-templates/sales-print-templates.controller'
+import { SalesPrintTemplatesService } from './print-templates/sales-print-templates.service'
 import { Module } from '@nestjs/common'
 import { SalesQuotaController } from './sales-quota.controller'
 import { SalesQuotaService } from './sales-quota.service'
 import { DocumentSigningModule } from '../document-signing/document-signing.module'
-import { SalesOrderSigningController } from './sales-order-signing.controller'
-import { SalesOrderSigningService } from './sales-order-signing.service'
+import { SalesSigningController } from './signing/sales-signing.controller'
+import { SalesSignableProviders } from './signing/sales-signable.providers'
+import { DocumentCheckController } from './document-check/document-check.controller'
+import { DocumentCheckService } from './document-check/document-check.service'
+import { DocumentCheckQueryService } from './document-check/document-check-query.service'
+import { DocumentCheckPrintService } from './document-check/document-check-print.service'
+import { DocumentCheckSweeper } from './document-check/document-check.sweeper'
 import { BackgroundJobsModule } from '../background-jobs/background-jobs.module'
 import { SalesInvoiceBatchesService } from './sales-invoice-batches.service'
 import { SalesInvoiceBatchesController } from './sales-invoice-batches.controller'
@@ -33,6 +41,10 @@ import { ReceivablesController } from './receivables.controller'
 import { ReceivablesService } from './receivables.service'
 import { ReceivableInterestController } from './receivable-interest.controller'
 import { ReceivableInterestService } from './receivable-interest.service'
+import { SalesPaymentPlansController } from './sales-payment-plans.controller'
+import { SalesPaymentPlansService } from './sales-payment-plans.service'
+import { Customer360Controller } from './customer-360.controller'
+import { Customer360Service } from './customer-360.service'
 import { SalesCreditController } from './sales-credit.controller'
 import { SalesCreditService } from './sales-credit.service'
 import { SalesOrderPrintService } from './sales-order-print.service'
@@ -73,7 +85,9 @@ import { SalesHoldReallocationService } from './sales-hold-reallocation.service'
 @Module({
     imports: [ContractsModule, BackgroundJobsModule, DocumentSigningModule],
     controllers: [
-        SalesOrderSigningController,
+        SalesPrintTemplatesController,
+        SalesDocumentsPrintController,
+        SalesSigningController,
         SalesInvoiceBatchesController,
         SalesOrdersController,
         SalesApprovalsController,
@@ -90,6 +104,8 @@ import { SalesHoldReallocationService } from './sales-hold-reallocation.service'
         SalesQuickEntryController,
         ReceivablesController,
         ReceivableInterestController,
+        SalesPaymentPlansController,
+        Customer360Controller,
         SalesCreditController,
         SalesDiscountController,
         SalesOrderAdjustmentsController,
@@ -97,9 +113,14 @@ import { SalesHoldReallocationService } from './sales-hold-reallocation.service'
         SalesManagementReportController,
         SalesHoldReallocationController,
         SalesQuotaController,
+        DocumentCheckController,
     ],
     providers: [
-        SalesOrderSigningService,
+        SalesSignableProviders,
+        DocumentCheckService,
+        DocumentCheckQueryService,
+        DocumentCheckPrintService,
+        DocumentCheckSweeper,
         SalesInvoiceBatchesService,
         InventoryCoreService,
         AccountingInventoryService,
@@ -107,6 +128,8 @@ import { SalesHoldReallocationService } from './sales-hold-reallocation.service'
         SalesIssuePostingService,
         SalesOrdersService,
         SalesOrderPrintService,
+        SalesPrintTemplatesService,
+        SalesDocumentsPrintService,
         SalesConsignmentStatementService,
         ConsignmentLedgerService,
         SalesInvoiceRegisterService,
@@ -123,6 +146,8 @@ import { SalesHoldReallocationService } from './sales-hold-reallocation.service'
         SalesWithdrawalsService,
         ReceivablesService,
         ReceivableInterestService,
+        SalesPaymentPlansService,
+        Customer360Service,
         SalesCreditService,
         SalesDiscountService,
         PartyMerchantService,

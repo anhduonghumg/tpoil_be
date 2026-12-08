@@ -1,15 +1,30 @@
 /**
  * Mẫu "BẢNG KÊ CHI TIẾT GIAO NHẬN HÀNG KIÊM ĐỐI CHIẾU HÀNG GỬI" theo tháng, đúng bố cục mẫu giấy
- * phòng kinh doanh đang dùng: phần I tổng hợp theo chủng loại, phần II kê từng chuyến xuất trả.
+ * phòng kinh doanh đang dùng: phần I tổng hợp hàng gửi theo chủng loại (chỉ khi khách có hàng gửi), phần II kê
+ * từng chuyến giao trong tháng — giao đơn lẻ lẫn rút hàng lô. Khách chỉ mua lẻ: chỉ còn phần kê chuyến (đánh số I).
+ * Câu chữ (tiêu đề, căn cứ, câu kết, ô ký) lấy theo Mẫu in bán hàng.
  */
+import {
+    documentHtml,
+    escapeHtml,
+    headerHtml,
+    linesHtml,
+    partyBlockHtml,
+    type PrintParty,
+    qtyText,
+    signatureBlockHtml,
+    type PrintRenderOptions,
+    titleHtml,
+} from '../print-templates/print-common'
+import {
+    fillContent,
+    SALES_PRINT_DEFINITIONS,
+    type SalesPrintContent,
+    vnDateShort,
+    vnDateWords,
+} from '../print-templates/sales-print-template.definitions'
 
-export type ConsignmentParty = {
-    name: string
-    address: string
-    taxCode: string
-    representativeName: string
-    representativeTitle: string
-}
+export type ConsignmentParty = PrintParty
 
 export type ConsignmentSummaryRow = {
     productName: string
@@ -26,6 +41,8 @@ export type ConsignmentDeliveryRow = {
     warehouseName: string
     productName: string
     qty: number
+    /** Số đơn của chuyến: đơn lẻ được giao, hoặc đơn lô được rút. */
+    orderNo: string
 }
 
 export type ConsignmentStatementData = {
@@ -37,21 +54,26 @@ export type ConsignmentStatementData = {
     partyB: ConsignmentParty
     summary: ConsignmentSummaryRow[]
     deliveries: ConsignmentDeliveryRow[]
+    /** Khách có hàng gửi trong kỳ (tồn đầu, mua lô hoặc rút khác 0) — không thì bỏ phần đối chiếu hàng gửi. */
+    hasConsignment: boolean
 }
 
-const escapeHtml = (value: string) =>
-    value.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]!)
+const qty = (value: number) => qtyText(Math.round(value))
 
-const qty = (value: number) => Math.round(value).toLocaleString('vi-VN')
-const dmy = (date: Date) =>
-    `${String(date.getUTCDate()).padStart(2, '0')}-${String(date.getUTCMonth() + 1).padStart(2, '0')}-${date.getUTCFullYear()}`
-const dotted = (value: string, width = 38) => (value.trim() ? escapeHtml(value) : '.'.repeat(width))
-
-export function renderConsignmentStatementHtml(data: ConsignmentStatementData) {
+export function renderConsignmentStatementHtml(data: ConsignmentStatementData, template?: SalesPrintContent, options: PrintRenderOptions = {}) {
     const mm = String(data.month).padStart(2, '0')
+    const { partyA: a, partyB: b } = data
+    const content = fillContent(template ?? SALES_PRINT_DEFINITIONS.CONSIGNMENT_STATEMENT.defaults, {
+        ben_ban: a.name.toUpperCase(),
+        ben_mua: b.name.toUpperCase(),
+        thang: mm,
+        nam: String(data.year),
+        tu_ngay: vnDateWords(data.periodFrom),
+        den_ngay: vnDateWords(data.periodTo),
+        ngay_lap: vnDateWords(data.periodTo),
+    })
     const total = (pick: (row: ConsignmentSummaryRow) => number) => data.summary.reduce((sum, row) => sum + pick(row), 0)
     const deliveredTotal = data.deliveries.reduce((sum, row) => sum + row.qty, 0)
-    const { partyA: a, partyB: b } = data
 
     const summaryRows = data.summary
         .map(
@@ -66,72 +88,50 @@ export function renderConsignmentStatementHtml(data: ConsignmentStatementData) {
         ? data.deliveries
               .map(
                   (row) => `<tr>
-        <td class="c">${dmy(row.date)}</td><td class="c">${escapeHtml(row.vehiclePlate)}</td>
+        <td class="c nowrap">${vnDateShort(row.date)}</td><td class="c" style="font-size:11px;word-break:break-all">${escapeHtml(row.orderNo)}</td><td class="c">${escapeHtml(row.vehiclePlate)}</td>
         <td>${escapeHtml(row.driverName)}</td><td>${escapeHtml(row.warehouseName)}</td>
         <td>${escapeHtml(row.productName)}</td><td class="r">${qty(row.qty)}</td></tr>`,
               )
               .join('')
-        : `<tr><td colspan="6" class="c muted">Không có chuyến xuất trả trong kỳ</td></tr>`
+        : `<tr><td colspan="7" class="c muted">Không có chuyến giao hàng trong kỳ</td></tr>`
 
-    const partyBlock = (label: string, party: ConsignmentParty) => `
-  <p class="party"><b>${label}: ${escapeHtml(party.name.toUpperCase())}</b></p>
-  <p>Địa chỉ: ${escapeHtml(party.address)}</p>
-  <p>Mã số thuế: ${escapeHtml(party.taxCode)}</p>
-  <p class="rep"><span>Đại diện: ${party.representativeName.trim() ? escapeHtml(party.representativeName) : `Ông/Bà ${dotted('')}`}</span>
-     <span>Chức vụ: ${dotted(party.representativeTitle)}</span></p>`
+    // Dòng tổng để trong tbody, không dùng tfoot: Chrome in lặp tfoot ở cuối mọi trang.
+    const summaryTotal = `<tr class="total-row"><td class="c" colspan="2">Tổng cộng</td>
+        <td class="r">${qty(total((r) => r.openingQty))}</td><td class="r">${qty(total((r) => r.purchasedQty))}</td>
+        <td class="r">${qty(total((r) => r.deliveredQty))}</td><td class="r">${qty(total((r) => r.closingQty))}</td></tr>`
+    const deliveryTotal = data.deliveries.length
+        ? `<tr class="total-row"><td class="c" colspan="6">Tổng cộng</td><td class="r">${qty(deliveredTotal)}</td></tr>`
+        : ''
 
-    return `<!doctype html><html lang="vi"><head><meta charset="utf-8">
-<title>Bảng kê giao nhận kiêm đối chiếu hàng gửi ${mm}/${data.year}</title>
-<style>
-  body { font-family: "Times New Roman", serif; font-size: 13px; color: #000; margin: 0; }
-  p { margin: 4px 0; line-height: 1.45; }
-  .nation { text-align: right; margin-right: 24px; }
-  .nation b { display: block; }
-  .nation span { display: block; margin-right: 46px; }
-  .title { text-align: center; font-weight: bold; font-size: 16px; margin: 18px 0 2px; line-height: 1.3; }
-  .period { text-align: center; margin-bottom: 14px; }
-  .party { margin-top: 10px; }
-  .rep { display: flex; justify-content: space-between; }
-  .rep span:last-child { margin-right: 40px; }
-  table { width: 100%; border-collapse: collapse; margin-top: 6px; page-break-inside: auto; }
-  tr { page-break-inside: avoid; }
-  th, td { border: 1px solid #000; padding: 5px 6px; }
-  th { font-weight: bold; text-align: center; }
-  .c { text-align: center; } .r { text-align: right; } .muted { color: #666; }
-  .summary-table { width: 88%; margin-left: 6%; }
-  .totals { text-align: right; font-size: 11px; font-weight: bold; margin-top: 6px; }
-  .section { margin-top: 18px; }
-  .signs { display: flex; justify-content: space-around; margin-top: 14px; font-weight: bold; }
-</style></head><body>
-  <div class="nation"><b>CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM</b><span>Độc lập - Tự do - Hạnh phúc</span></div>
-  <div class="title">BẢNG KÊ CHI TIẾT GIAO NHẬN HÀNG<br>KIÊM ĐỐI CHIẾU HÀNG GỬI THÁNG ${mm} NĂM ${data.year}</div>
-  <div class="period">(Từ ngày ${dmy(data.periodFrom)} đến ngày ${dmy(data.periodTo)} )</div>
+    const body = `
+  ${headerHtml(null)}
+  <div class="doc-title">${titleHtml(content.title)}</div>
+  ${content.subtitle ? `<div class="doc-subtitle">${titleHtml(content.subtitle)}</div>` : ''}
+  ${linesHtml(content.bases)}
+  ${partyBlockHtml('ĐẠI DIỆN BÊN GIAO (BÊN A)', a)}
+  ${partyBlockHtml('ĐẠI DIỆN BÊN NHẬN (BÊN B)', b)}
+  ${linesHtml(content.intro)}
 
-  <p>Căn cứ vào hợp đồng và các phụ lục hợp đồng đã ký giữa ${escapeHtml(a.name.toUpperCase())} và ${escapeHtml(b.name.toUpperCase())};</p>
-  <p>Căn cứ vào tình hình mua bán hàng hóa;</p>
-  <p>Hôm nay, ngày ${String(data.periodTo.getUTCDate()).padStart(2, '0')} tháng ${mm} năm ${data.year}, chúng tôi gồm:</p>
-  ${partyBlock('ĐẠI DIỆN BÊN GIAO (BÊN A)', a)}
-  ${partyBlock('ĐẠI DIỆN BÊN NHẬN (BÊN B)', b)}
-  <p>Hai bên cùng tiến hành đối chiếu hàng hóa mua bán giao nhận hàng trong kỳ và tồn hàng gửi cuối kỳ, cụ thể như sau:</p>
+  ${
+      data.hasConsignment
+          ? `<p class="section">I. Bên A đồng ý cho bên B gửi hàng với số lượng và chủng loại:</p>
+  <table class="grid">
+    <colgroup><col style="width:8%"><col><col style="width:15%"><col style="width:18%"><col style="width:18%"><col style="width:17%"></colgroup>
+    <thead><tr><th class="nowrap">STT</th><th>Chủng loại</th><th>Tồn đầu kỳ</th><th>Số lượng mua bán</th><th>Số lượng giao nhận</th><th>Số lượng gửi lại</th></tr></thead>
+    <tbody>${summaryRows}${summaryTotal}</tbody>
+  </table>`
+          : ''
+  }
 
-  <p class="section">I. Bên A đồng ý cho bên B gửi hàng với số lượng và chủng loại:</p>
-  <table class="summary-table">
-    <thead><tr><th style="width:7%">STT</th><th>Chủng loại</th><th style="width:15%">Tồn đầu kỳ</th>
-      <th style="width:18%">Số lượng mua bán</th><th style="width:18%">Số lượng giao nhận</th><th style="width:17%">Số lượng gửi lại</th></tr></thead>
-    <tbody>${summaryRows}</tbody>
+  <p class="section">${data.hasConsignment ? 'II' : 'I'}. Bảng kê chi tiết giao nhận hàng</p>
+  <table class="grid" style="font-size:12px">
+    <colgroup><col style="width:11%"><col style="width:22%"><col style="width:11%"><col><col style="width:12%"><col style="width:16%"><col style="width:10%"></colgroup>
+    <thead><tr><th>Ngày</th><th>Số đơn</th><th>Phương tiện</th><th>Lái xe</th><th>Kho nhận hàng</th><th>Chủng loại</th><th>Số lượng</th></tr></thead>
+    <tbody>${deliveryRows}${deliveryTotal}</tbody>
   </table>
-  <div class="totals">Tổng tồn đầu kỳ: ${qty(total((r) => r.openingQty))} , Tổng SL mua bán: ${qty(total((r) => r.purchasedQty))} ,
-    Tổng SL giao nhận: ${qty(total((r) => r.deliveredQty))} , Tổng SL gửi lại: ${qty(total((r) => r.closingQty))}</div>
 
-  <p class="section">II. Bảng kê chi tiết xuất trả hàng</p>
-  <table>
-    <thead><tr><th style="width:12%">Ngày</th><th style="width:13%">Phương tiện</th><th>Lái xe</th>
-      <th style="width:15%">Kho nhận hàng</th><th style="width:27%">Chủng loại</th><th style="width:11%">Số lượng</th></tr></thead>
-    <tbody>${deliveryRows}</tbody>
-  </table>
-  <div class="totals">Tổng số lượng: ${qty(deliveredTotal)}</div>
+  <div class="section">${linesHtml(content.clauses)}</div>
+  ${signatureBlockHtml(content, options)}`
 
-  <p class="section">Biên bản này được lập thành 02 bản, mỗi bên giữ 01 bản và có giá trị về pháp lý như nhau.</p>
-  <div class="signs"><span>ĐẠI DIỆN BÊN A</span><span>ĐẠI DIỆN BÊN B</span></div>
-</body></html>`
+    return documentHtml(`Bảng kê giao nhận kiêm đối chiếu hàng gửi ${mm}/${data.year}`, body)
 }

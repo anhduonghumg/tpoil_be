@@ -1,6 +1,6 @@
 // src/modules/price-bulletins/price-bulletins.controller.ts
-import { BadRequestException, Body, Controller, Get, Header, Param, ParseIntPipe, Patch, Post, Query, Res, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common'
-import type { Response } from 'express'
+import { BadRequestException, Body, Controller, Get, Header, Param, ParseIntPipe, Patch, Post, Put, Query, Req, Res, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common'
+import type { Request, Response } from 'express'
 import { ListPriceBulletinsDto, ListPriceItemsDto } from './dto/list-price-bulletins.dto'
 import { PriceBulletinsService } from './price-bulletins.service'
 import { PriceBulletinPrintService } from './price-bulletin-print.service'
@@ -13,6 +13,11 @@ import { LoggedInGuard } from '../auth/guards/logged-in.guard'
 import { AuditInterceptor } from 'src/audit/audit.interceptor'
 import { ModuleName } from 'src/common/decorators/module-name.decorator'
 import { MODULE_CODES } from 'src/common/constants/modules'
+import { PermissionsGuard } from 'src/common/auth/permissions.guard'
+import { RequirePermissions } from 'src/common/auth/permissions.decorator'
+import { PERMISSIONS } from 'src/common/auth/permissions.constant'
+import { PriceBulletinMoitMailService } from './price-bulletin-moit-mail.service'
+import { MoitEmailSettingDto, MoitSenderDto, SendMoitEmailDto } from './dto/moit-email.dto'
 
 @UseGuards(LoggedInGuard)
 // @UseInterceptors(AuditInterceptor)
@@ -22,7 +27,43 @@ export class PriceBulletinsController {
     constructor(
         private readonly service: PriceBulletinsService,
         private readonly print: PriceBulletinPrintService,
+        private readonly moitMail: PriceBulletinMoitMailService,
     ) {}
+
+    // ===== Gửi quyết định điều chỉnh giá tới email Bộ Công Thương =====
+    // Gửi ra cơ quan nhà nước là việc không rút lại được: chỉ người được sửa bảng giá mới gửi / đổi người nhận.
+
+    @Get('moit-email/setting')
+    moitSetting() {
+        return this.moitMail.getSetting()
+    }
+
+    @Put('moit-email/setting')
+    @UseGuards(PermissionsGuard)
+    @RequirePermissions(PERMISSIONS.priceBulletins.update)
+    saveMoitSetting(@Body() dto: MoitEmailSettingDto, @Req() req: Request) {
+        return this.moitMail.saveSetting(dto, (req as any).user?.id)
+    }
+
+    /** Đăng nhập thử hộp thư gửi (không gửi thư) trước khi lưu cài đặt. */
+    @Post('moit-email/setting/test-sender')
+    @UseGuards(PermissionsGuard)
+    @RequirePermissions(PERMISSIONS.priceBulletins.update)
+    testMoitSender(@Body() dto: MoitSenderDto) {
+        return this.moitMail.testSender(dto)
+    }
+
+    @Get(':id/moit-email')
+    moitDraft(@Param('id') id: string) {
+        return this.moitMail.draft(id)
+    }
+
+    @Post(':id/moit-email')
+    @UseGuards(PermissionsGuard)
+    @RequirePermissions(PERMISSIONS.priceBulletins.update)
+    sendMoit(@Param('id') id: string, @Body() dto: SendMoitEmailDto, @Req() req: Request) {
+        return this.moitMail.send(id, dto, (req as any).user?.id)
+    }
 
     /**
      * Ảnh thông báo giá để gửi khách và đại lý. Đặt TRƯỚC route ':id' vì Nest khớp theo

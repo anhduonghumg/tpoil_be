@@ -63,17 +63,18 @@ export class PurchaseTermPricingService {
     ) {}
 
     /**
-     * Hồ sơ TERM thuê tàu: mua hàng nhập bảo hiểm/giám định trên bảng tạm thì báo vận hành để đăng ký
-     * thật trên lệnh thuê tàu. Mỗi cặp số tiền chỉ báo một lần; sửa số thì báo lại.
+     * Hồ sơ TERM thuê tàu: mua hàng nhập phí giám định trên bảng tạm thì báo vận hành để đăng ký
+     * thật trên lệnh thuê tàu. Mỗi số tiền chỉ báo một lần; sửa số thì báo lại.
+     * Bảo hiểm hàng hóa không còn trên bảng giá NCC (chỉ ở Bảng sếp): vận hành mua bảo hiểm theo cờ
+     * "Mua bảo hiểm hàng hóa" của lệnh thuê tàu, đã có việc riêng nhắc đăng ký.
      */
     private async notifyCharterCostsEstimated(
         tx: Prisma.TransactionClient,
         order: any,
         dto: CalculateTermPricingDto,
     ) {
-        const insurance = Number(dto.insuranceAmountVnd ?? 0)
         const inspection = Number(dto.inspectionFeeVnd ?? 0)
-        if (!order.termProfile?.charterRequired || (insurance <= 0 && inspection <= 0)) return
+        if (!order.termProfile?.charterRequired || inspection <= 0) return
 
         const charter = await tx.shipCharterOrder.findFirst({
             where: { purchaseOrderId: order.id, status: { notIn: ['CANCELLED', 'COMPLETED'] } },
@@ -89,15 +90,13 @@ export class PurchaseTermPricingService {
                 eventType: event,
                 aggregateType: 'SHIP_CHARTER_ORDER',
                 aggregateId: charter.id,
-                dedupeKey: `${event}:${charter.id}:${Math.round(insurance)}:${Math.round(inspection)}`,
+                dedupeKey: `${event}:${charter.id}:0:${Math.round(inspection)}`,
                 payload: {
                     entityType: 'SHIP_CHARTER_ORDER',
                     entityId: charter.id,
                     orderNo: order.orderNo,
                     charterOrderNo: charter.charterOrderNo,
-                    insuranceText: money(insurance),
                     inspectionText: money(inspection),
-                    insuranceVnd: insurance,
                     inspectionVnd: inspection,
                     actionRequired: true,
                     recipientPermissionCodes: ['operations.charter.manage'],
@@ -700,7 +699,8 @@ export class PurchaseTermPricingService {
 
                 insuranceRate: dto.insuranceRate !== undefined && dto.insuranceRate !== null ? new Prisma.Decimal(dto.insuranceRate) : null,
 
-                insuranceAmountVnd: dto.insuranceAmountVnd !== undefined && dto.insuranceAmountVnd !== null ? new Prisma.Decimal(dto.insuranceAmountVnd) : null,
+                // Bảo hiểm chỉ thuộc Bảng sếp, bảng giá NCC không nhận số bảo hiểm.
+                insuranceAmountVnd: null,
 
                 inspectionFeeVnd: dto.inspectionFeeVnd !== undefined && dto.inspectionFeeVnd !== null ? new Prisma.Decimal(dto.inspectionFeeVnd) : null,
 
@@ -909,9 +909,10 @@ export class PurchaseTermPricingService {
 
         const fxRate = this.toNumber(stage.fxRate)
 
-        const insuranceRate = this.toNumber(stage.insuranceRate)
-        const inputInsuranceAmountVnd = stage.insuranceAmountVnd === null || stage.insuranceAmountVnd === undefined ? null : this.toNumber(stage.insuranceAmountVnd)
-        const insuranceAmountVnd = inputInsuranceAmountVnd ?? paymentAmountUsd * fxRate * insuranceRate
+        // Bảo hiểm hàng hóa do công ty tự mua và trả cho công ty bảo hiểm, không nằm trong giá NCC.
+        // Chỉ có ở Bảng sếp (lấy theo số vận hành đăng ký), nên bảng giá NCC luôn để 0 — kể cả khi
+        // bảng cũ còn lưu số bảo hiểm hay tỷ lệ bảo hiểm.
+        const insuranceAmountVnd = 0
 
         const inspectionFeeVnd = this.toNumber(stage.inspectionFeeVnd)
         const transportFeeVnd = this.toNumber(stage.transportFeeVnd)
@@ -1474,14 +1475,6 @@ export class PurchaseTermPricingService {
             unit: 'VND/USD',
             rowType: PricingSheetRowType.INPUT,
             isInput: true,
-        })
-
-        addRow({
-            code: 'INSURANCE',
-            label: 'Bảo hiểm hàng hóa',
-            value: stage.insuranceAmountVnd,
-            unit: 'VND',
-            rowType: PricingSheetRowType.COST,
         })
 
         for (const cost of stage.costs) {

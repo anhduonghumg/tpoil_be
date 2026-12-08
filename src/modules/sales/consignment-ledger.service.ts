@@ -25,7 +25,7 @@ export type ConsignmentEvent = {
     /** Pháp nhân bán trên đơn lô (chỉ có ở phát sinh mua). */
     legalEntityId?: string
     /** Thông tin chuyến hàng (chỉ có ở phát sinh rút / trả lại). */
-    trip?: { vehiclePlate: string; driverName: string; warehouseName: string; isReturn: boolean }
+    trip?: { vehiclePlate: string; driverName: string; warehouseName: string; isReturn: boolean; orderNo: string }
 }
 
 /**
@@ -93,7 +93,7 @@ export class ConsignmentLedgerService {
                     vehicle: { select: { licensePlate: true } },
                     driver: { select: { fullName: true } },
                     warehouse: { select: { name: true } },
-                    salesOrder: { select: { customerPartyId: true } },
+                    salesOrder: { select: { customerPartyId: true, orderNo: true } },
                     lines: {
                         orderBy: { lineNo: 'asc' },
                         select: { actualQty: true, orderLine: { select: { productId: true, supplySource: true, product: { select: { name: true } } } } },
@@ -106,7 +106,7 @@ export class ConsignmentLedgerService {
                     receivedAt: true,
                     confirmedAt: true,
                     warehouse: { select: { name: true } },
-                    salesOrder: { select: { customerPartyId: true } },
+                    salesOrder: { select: { customerPartyId: true, orderNo: true } },
                     delivery: { select: { vehiclePlate: true, driverName: true } },
                     lines: { select: { actualQty: true, orderLine: { select: { productId: true, supplySource: true, product: { select: { name: true } } } } } },
                 },
@@ -158,6 +158,7 @@ export class ConsignmentLedgerService {
                         driverName: delivery.driverName ?? delivery.driver?.fullName ?? '',
                         warehouseName: delivery.warehouse.name,
                         isReturn: false,
+                        orderNo: delivery.salesOrder.orderNo,
                     },
                 })
             }
@@ -183,6 +184,7 @@ export class ConsignmentLedgerService {
                         driverName: salesReturn.delivery.driverName ?? '',
                         warehouseName: salesReturn.warehouse.name,
                         isReturn: true,
+                        orderNo: salesReturn.salesOrder.orderNo,
                     },
                 })
             }

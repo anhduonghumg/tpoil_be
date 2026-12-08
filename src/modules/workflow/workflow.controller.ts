@@ -21,6 +21,7 @@ class UpdateTaskStatusDto {
 }
 
 const PERIODS: PeriodKind[] = ['day', 'week', 'month']
+const FOCUSES = ['late', 'carried', 'projected'] as const
 
 @UseGuards(LoggedInGuard, PermissionsGuard)
 @Controller('workflow')
@@ -55,9 +56,32 @@ export class WorkflowController {
 
     /** Việc của tôi: các phòng mình phụ trách + việc ở phòng khác mà phòng mình đang chờ. */
     @Get('my-tasks')
-    async myTasks(@Req() req: Request, @Query('period') period?: string, @Query('date') date?: string, @Query('departments') departments?: string) {
+    async myTasks(
+        @Req() req: Request,
+        @Query('period') period?: string,
+        @Query('date') date?: string,
+        @Query('departments') departments?: string,
+        /** Số dòng mỗi khối, dạng "PURCHASE:40,BANKING:20"; không có thì mỗi khối 20 dòng. */
+        @Query('limits') limits?: string,
+        /** Các khối bật hiện việc đã xong, dạng "PURCHASE,BANKING". */
+        @Query('withDone') withDone?: string,
+        @Query('flow') flow?: string,
+        @Query('focus') focus?: string,
+        @Query('q') q?: string,
+    ) {
         const deps = await this.departments(req, departments)
-        return this.query.myTasks(deps, this.period(period), parseVnDate(date, new Date()))
+        const limitMap: Record<string, number> = {}
+        for (const part of (limits ?? '').split(',')) {
+            const [dep, n] = part.split(':')
+            if (dep && Number(n) > 0) limitMap[dep] = Math.floor(Number(n))
+        }
+        return this.query.myTasks(deps, this.period(period), parseVnDate(date, new Date()), {
+            limits: limitMap,
+            withDone: withDone ? withDone.split(',').filter(Boolean) : [],
+            flow: flow || undefined,
+            focus: FOCUSES.includes(focus as (typeof FOCUSES)[number]) ? (focus as (typeof FOCUSES)[number]) : undefined,
+            q: q?.slice(0, 100) || undefined,
+        })
     }
 
     @Get('performance')

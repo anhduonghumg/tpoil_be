@@ -1,3 +1,4 @@
+import { AuditAction, AuditEntity } from 'src/audit/audit.decorator'
 import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UseGuards, UseInterceptors } from '@nestjs/common'
 import { EmployeesService } from './employees.service'
 import { MODULE_CODES } from 'src/common/constants/modules'
@@ -86,6 +87,7 @@ export class EmployeesController {
     }
 
     @Post('bulk-delete')
+    @AuditAction('DELETE')
     async deleteMany(@Body('ids') ids: string[]) {
         const data = await this.svc.deleteMany(ids)
         return success(data, 'Deleted', 200)

@@ -6,6 +6,7 @@ import { UpdateSupplierLocationDto } from './dto/update-supplier-location.dto'
 import { SupplierLocationsSelectQueryDto } from './dto/supplier-locations-select.dto'
 import { CreateWarehouseAreaDto, UpdateWarehouseAreaDto } from './dto/warehouse-area.dto'
 import { SaveWarehouseLossRatesDto } from './dto/warehouse-loss-rate.dto'
+import { SetPartyWarehousesDto } from './dto/party-warehouses.dto'
 
 @Controller('supplier-locations')
 export class SupplierLocationsController {
@@ -44,6 +45,16 @@ export class SupplierLocationsController {
     @Put('loss-rates')
     saveLossRates(@Body() dto: SaveWarehouseLossRatesDto) {
         return this.service.saveLossRates(dto)
+    }
+
+    @Get('by-party/:partyId')
+    partyWarehouses(@Param('partyId') partyId: string) {
+        return this.service.partyWarehouses(partyId)
+    }
+
+    @Put('by-party/:partyId')
+    setPartyWarehouses(@Param('partyId') partyId: string, @Body() dto: SetPartyWarehousesDto) {
+        return this.service.setPartyWarehouses(partyId, dto)
     }
 
     @Get(':id')

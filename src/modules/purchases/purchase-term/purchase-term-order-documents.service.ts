@@ -4,6 +4,8 @@ import { createHash } from 'crypto'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { GenerateTermOrderDocumentDto, PrintTermOrderDocumentsDto } from './dto/print-term-order-documents.dto'
 import { TERM_ORDER_TEMPLATES, termOrderTemplateOf } from './pricing/order-templates'
+import { PurchaseOrderTemplatesService } from '../order-templates/purchase-order-templates.service'
+import { fillPlaceholders, renderOrderTemplate, type OrderTemplateContent } from '../order-templates/order-template.definitions'
 
 @Injectable()
 export class PurchaseTermOrderDocumentsService {
@@ -14,7 +16,72 @@ export class PurchaseTermOrderDocumentsService {
         fax: '0373.722038',
     }
 
-    constructor(private readonly prisma: PrismaService) {}
+    constructor(
+        private readonly prisma: PrismaService,
+        private readonly templates: PurchaseOrderTemplatesService,
+    ) {}
+
+    /**
+     * Xem trước đơn đặt hàng theo mẫu của NCC (không lưu): danh sách mẫu dùng được, mẫu đang chọn và câu chữ đã điền.
+     * NCC chưa có mẫu riêng thì content = null (in theo mẫu viết sẵn trong hệ thống).
+     */
+    async preview(purchaseOrderId: string, options: GenerateTermOrderDocumentDto = {}) {
+        const order = await this.getOrder(purchaseOrderId)
+        const snapshot = this.buildSnapshot(order, options)
+        const templates = await this.templates.forSupplier(order.supplierCustomerId, 'TERM')
+        const content = await this.resolveContent(order, snapshot.header, options, templates)
+        return {
+            templates: templates.map((t) => ({ id: t.id, name: t.name, scope: t.scope, isDefault: t.isDefault, sourceSheet: t.sourceSheet })),
+            templateId: content?.templateId ?? 'SYSTEM',
+            content,
+        }
+    }
+
+    /** Điền mẫu đơn của NCC bằng số liệu của đơn, rồi chồng câu chữ người lập đã sửa riêng cho đơn này. */
+    private async resolveContent(order: any, header: any, options: GenerateTermOrderDocumentDto, preloaded?: Awaited<ReturnType<PurchaseOrderTemplatesService['forSupplier']>>): Promise<OrderTemplateContent | null> {
+        if (options.templateId === 'SYSTEM') return null
+        const list = preloaded ?? (await this.templates.forSupplier(order.supplierCustomerId, 'TERM'))
+        const t = options.templateId ? list.find((x) => x.id === options.templateId) : list[0]
+        if (!t) return null
+        const day = (v: any) => (v ? this.formatFullDate(new Date(v)) : null)
+        const profile = order.termProfile ?? {}
+        const factory = this.originText(order, options.originSource)
+        const warehouses = [...new Set((order.lines ?? []).map((l: any) => l.receivingWarehouse?.name).filter(Boolean))].join(', ')
+        const nf = (v: number) => v.toLocaleString('vi-VN', { maximumFractionDigits: 0 })
+        const vars: Record<string, string | null> = {
+            ncc: order.supplier?.name ?? null,
+            hop_dong: header.contractNo ?? null,
+            ngay_hop_dong: day(header.contractDate),
+            phu_luc: header.appendixNo ?? null,
+            kho_nhan: warehouses || null,
+            dia_diem_nhan: header.deliveryLocation ?? (warehouses || null),
+            ngay_nhan: day(order.expectedDate),
+            nha_may: factory,
+            laycan: options.laycan?.trim() || null,
+            tau: profile.cargoVesselName ?? null,
+            bill: day(profile.cargoBillDate),
+            thanh_toan: header.paymentMethodText ?? null,
+            so_luong: nf(this.toNumber(header.totalQtyLiter)),
+            tong_tien: nf(this.toNumber(header.totalAmountVnd)),
+            tong_tien_105: nf(Math.round(this.toNumber(header.totalAmountVnd) * 1.05)),
+            so_don: header.documentNo ?? null,
+            ngay_don: day(header.documentDate),
+        }
+        const content = renderOrderTemplate(PurchaseOrderTemplatesService.shape(t), vars)
+        // Câu chữ sửa riêng cho đơn: vẫn điền các chỗ {…} còn lại (VD laycan nhập sau).
+        const o = options.content ?? {}
+        const fill = (x: string) => fillPlaceholders(x, vars)
+        return {
+            ...content,
+            title: o.title?.trim() ? fill(o.title.trim()) : content.title,
+            bases: o.bases ? o.bases.filter((x) => x.trim()).map(fill) : content.bases,
+            intro: o.intro !== undefined ? (o.intro?.trim() ? fill(o.intro.trim()) : null) : content.intro,
+            clauses: o.clauses ? o.clauses.filter((x) => x.trim()).map(fill) : content.clauses,
+            signLeft: o.signLeft?.trim() ? fill(o.signLeft.trim()) : content.signLeft,
+            signRight: o.signRight?.trim() ? fill(o.signRight.trim()) : content.signRight,
+            laycan: options.laycan?.trim() || null,
+        }
+    }
 
     /** Lập đơn và trả bản để in (Hải Linh: gộp các sản phẩm cùng đề nghị mua hàng). */
     async generate(purchaseOrderId: string, options: GenerateTermOrderDocumentDto = {}) {
@@ -24,6 +91,13 @@ export class PurchaseTermOrderDocumentsService {
 
     private async createDocument(purchaseOrderId: string, options: GenerateTermOrderDocumentDto = {}) {
         const order = await this.getOrder(purchaseOrderId)
+        // Câu chữ theo mẫu đơn của NCC (nếu có); không có thì in theo mẫu viết sẵn (templateCode).
+        const snapshot = this.buildSnapshot(order, options)
+        const content = await this.resolveContent(order, snapshot.header, options)
+        if (content) {
+            snapshot.header.templateCode = 'CUSTOM'
+            ;(snapshot.header as any).content = content as unknown as Prisma.InputJsonValue
+        }
 
         return this.prisma.$transaction(async (tx) => {
             await tx.purchaseTermOrderDocument.updateMany({
@@ -43,8 +117,6 @@ export class PurchaseTermOrderDocumentsService {
                     data: { status: PurchaseOrderStatus.APPROVED },
                 })
             }
-
-            const snapshot = this.buildSnapshot(order, options)
 
             return tx.purchaseTermOrderDocument.create({
                 data: {
@@ -95,7 +167,8 @@ export class PurchaseTermOrderDocumentsService {
      */
     private async printable(document: any): Promise<{ doc: any; groupId: string | null }> {
         const base = this.toPrintDocument(document)
-        if (base.templateCode !== 'HAI_LINH') return { doc: base, groupId: null }
+        // Chỉ hồ sơ Hải Linh có nhóm đề nghị (orderGroupId); in theo mẫu viết sẵn hay mẫu của NCC đều gộp.
+        if (base.templateCode !== 'HAI_LINH' && base.templateCode !== 'CUSTOM') return { doc: base, groupId: null }
         const profile = await this.prisma.termPurchaseProfile.findUnique({ where: { purchaseOrderId: document.purchaseOrderId }, select: { orderGroupId: true } })
         const groupId = profile?.orderGroupId ?? null
         if (!groupId) return { doc: base, groupId: null }
@@ -208,7 +281,7 @@ export class PurchaseTermOrderDocumentsService {
             include: {
                 supplier: true,
                 contract: true,
-                termProfile: true,
+                termProfile: { include: { goodsOrigin: { select: { code: true, name: true } } } },
                 lines: {
                     include: {
                         product: true,
@@ -398,7 +471,8 @@ export class PurchaseTermOrderDocumentsService {
 
         // Câu chữ theo mẫu đề nghị mua hàng của Hải Linh.
         const profile = order.termProfile ?? {}
-        const factory = options.originSource === 'NGHI_SON' ? 'NMLD Nghi Sơn' : options.originSource === 'IMPORT' ? 'hàng nhập khẩu' : 'NMLD Bình Sơn'
+        // Nguồn gốc hàng chọn ở đơn (danh mục) là chính; đơn cũ chưa chọn thì theo lựa chọn khi in, mặc định Bình Sơn.
+        const factory = this.originText(order, options.originSource) ?? 'NMLD Bình Sơn'
         const bill = [
             profile.cargoBillDate ? `bill ${this.formatFullDate(profile.cargoBillDate)}` : null,
             profile.cargoVesselName ? `tàu ${profile.cargoVesselName}` : null,
@@ -544,6 +618,16 @@ export class PurchaseTermOrderDocumentsService {
         return order.deliveryLocation ?? warehouseName ?? null
     }
 
+    /** Tên nguồn hàng in trên đơn: lấy từ danh mục Nguồn gốc hàng của đơn, không có thì theo lựa chọn cũ khi in. */
+    private originText(order: any, originSource?: GenerateTermOrderDocumentDto['originSource']): string | null {
+        const name = (order.termProfile?.goodsOrigin?.name as string | undefined)?.trim()
+        if (name) return name
+        if (originSource === 'BINH_SON') return 'NMLD Bình Sơn'
+        if (originSource === 'NGHI_SON') return 'NMLD Nghi Sơn'
+        if (originSource === 'IMPORT') return 'hàng nhập khẩu'
+        return null
+    }
+
     private buildOriginPriceBasisNote(originSource?: GenerateTermOrderDocumentDto['originSource'], fallback?: string | null) {
         if (originSource === 'BINH_SON') {
             return 'Giá thanh toán trên dựa trên giá nhập tại Nhà máy lọc dầu Bình Sơn'
@@ -568,6 +652,7 @@ export class PurchaseTermOrderDocumentsService {
             sourceType: document.sourceType,
             sourcePricingStageId: document.sourcePricingStageId,
             templateCode: document.templateCode ?? 'STANDARD',
+            content: document.content ?? null,
             documentNo: document.documentNo,
             documentDate: document.documentDate,
             buyerName: document.buyerName,

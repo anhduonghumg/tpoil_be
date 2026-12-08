@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable } from '@nestjs/common'
 import { Prisma, SalesInvoiceAdjustmentDirection, SalesInvoiceDocumentType, SalesInvoiceStatus } from '@prisma/client'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
+import { PRICE_DOC_COMPANY } from 'src/modules/price-bulletins/templates/company-profile'
 
 export type SalesInvoiceRegisterQuery = {
     dateFrom: string
@@ -249,6 +250,8 @@ export class SalesInvoiceRegisterService {
         }
 
         return {
+            // Tiêu đề bảng kê khi xuất Excel, theo mẫu MISA (tên, MST, địa chỉ người nộp thuế).
+            company: { name: PRICE_DOC_COMPANY.name, taxCode: PRICE_DOC_COMPANY.taxCode, address: PRICE_DOC_COMPANY.fullAddress },
             rows,
             truncated,
             totals: {

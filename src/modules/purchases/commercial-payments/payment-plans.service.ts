@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
+import { fromLegacyAudit, recordAudit } from 'src/audit/audit-record'
 import {
     BankTxnDirection,
     BankTxnMatchStatus,
@@ -17,6 +18,7 @@ import { NotificationOutboxService } from 'src/modules/notifications/notificatio
 import { PURCHASE_NOTIFICATION_EVENTS } from 'src/modules/notifications/notification-events'
 import { PERMISSIONS } from 'src/common/auth/permissions.constant'
 import { SavePaymentPlanDto } from './dto/payment-plan.dto'
+import { PAYABLE_REQUEST_STATUSES, PLANNABLE_REQUEST_STATUSES, REQUEST_OPEN_STATUS } from './payment-request-status'
 
 type Tx = Prisma.TransactionClient
 
@@ -77,8 +79,10 @@ type RequestWithPlan = Prisma.PurchaseTermPaymentRequestGetPayload<{ include: ty
 /**
  * Kế hoạch thanh toán cho đề nghị thanh toán đơn TE/TM.
  *
- * Mua hàng gửi đề nghị → ngân hàng lập kế hoạch (nhiều đợt, nhiều tài khoản, chuyển khoản hoặc
- * giải ngân) → giám đốc duyệt đề nghị kèm kế hoạch → chi theo từng đợt.
+ * Mua hàng gửi đề nghị (chờ chi ngay) → ngân hàng BẮT BUỘC lập kế hoạch (nhiều đợt, nhiều tài khoản,
+ * chuyển khoản hoặc giải ngân) để giám đốc biết dòng tiền → giám đốc duyệt kế hoạch chi.
+ * Kế hoạch tách khỏi luồng chi: không chặn chi tiền / bảng kê / khớp sao kê, sửa được bất cứ lúc nào
+ * (tiền không đủ thì đổi kế hoạch; đã chi trước khi lập kế hoạch vẫn khớp sao kê bình thường).
  */
 @Injectable()
 export class PaymentPlansService {
@@ -177,18 +181,20 @@ export class PaymentPlansService {
     }
 
     private assertPlannable(request: RequestWithPlan) {
-        if (
-            request.status !== TermPaymentRequestStatus.PENDING_BANK_PLAN &&
-            request.status !== TermPaymentRequestStatus.DIRECTOR_REJECTED
-        ) {
+        if (!PLANNABLE_REQUEST_STATUSES.includes(request.status)) {
             throw new BadRequestException({
-                code: 'PAYMENT_REQUEST_NOT_AWAITING_PLAN',
-                message: 'Đề nghị không ở bước lập kế hoạch thanh toán.',
+                code: 'PAYMENT_REQUEST_NOT_PLANNABLE',
+                message: 'Đề nghị đã chi xong, bị trả lại hoặc đã hủy nên không lập / sửa kế hoạch được.',
             })
         }
     }
 
-    /** Ngân hàng lưu nháp kế hoạch. Đợt đã có lần chi thì không được xóa, đổi tài khoản hay phương thức. */
+    /**
+     * Ngân hàng lưu kế hoạch (lúc nào cũng được). Kế hoạch GĐ đã duyệt thì sửa xong vẫn giữ "đã duyệt"
+     * (không trình lại), lên phiên bản mới, bản cũ ghi nhật ký và GĐ + mua hàng nhận thông báo đã đổi gì.
+     * Kế hoạch đang chờ GĐ mà sửa thì rút về nháp để trình lại. Đợt đã có lần chi thì không được xóa,
+     * đổi tài khoản hay phương thức.
+     */
     async save(requestId: string, dto: SavePaymentPlanDto, actorId?: string | null) {
         return this.prisma.$transaction(async (tx) => {
             const request = await this.lock(tx, requestId)
@@ -202,7 +208,7 @@ export class PaymentPlansService {
                 })
             }
             const accountIds = [...new Set(dto.lines.map((line) => line.bankAccountId))]
-            const accounts = await tx.bankAccount.findMany({ where: { id: { in: accountIds }, isActive: true }, select: { id: true } })
+            const accounts = await tx.bankAccount.findMany({ where: { id: { in: accountIds }, isActive: true }, select: { id: true, bankCode: true, accountNo: true } })
             if (accounts.length !== accountIds.length) throw new BadRequestException('SOURCE_BANK_ACCOUNT_INVALID')
             if (dto.lines.some((line) => line.method === PaymentPlanMethod.DISBURSEMENT && !line.lenderBankName?.trim())) {
                 throw new BadRequestException({
@@ -233,10 +239,24 @@ export class PaymentPlansService {
                 })
             }
 
-            const plan = request.plan
+            const previous = request.plan
+            const keepApproved = previous?.status === PaymentPlanStatus.APPROVED
+            if (keepApproved) {
+                await this.auditPlanVersion(tx, previous!, actorId, 'Sửa kế hoạch đã duyệt (giữ duyệt, thông báo GĐ)')
+            }
+            if (previous && previous.status === PaymentPlanStatus.PENDING_APPROVAL) {
+                // Kế hoạch đang chờ GĐ mà ngân hàng sửa: rút lại, việc duyệt của GĐ đóng; gửi lại thì có việc mới.
+                await this.notify(tx, PURCHASE_NOTIFICATION_EVENTS.PAYMENT_PLAN_REVISED, request, `withdraw:v${previous.version}:${Date.now()}`, {
+                    silent: true,
+                    resolvedActions: ['REVIEW_PURCHASE_PAYMENT'],
+                })
+            }
+            const plan = previous
                 ? await tx.paymentRequestPlan.update({
-                      where: { id: request.plan.id },
-                      data: { status: PaymentPlanStatus.DRAFT, note: dto.note?.trim() || null },
+                      where: { id: previous.id },
+                      data: keepApproved
+                          ? { note: dto.note?.trim() || null, version: { increment: 1 } }
+                          : { status: PaymentPlanStatus.DRAFT, note: dto.note?.trim() || null },
                   })
                 : await tx.paymentRequestPlan.create({
                       data: { paymentRequestId: request.id, note: dto.note?.trim() || null, createdById: actorId ?? null },
@@ -305,6 +325,20 @@ export class PaymentPlansService {
                     data: { ...data, status: this.lineStatus(amount, paid) },
                 })
             }
+            if (keepApproved) {
+                const accountText = new Map(accounts.map((account) => [account.id, `${account.bankCode} ${account.accountNo}`]))
+                const changeText = this.describePlanChange(previous!.lines, dto.lines, accountText)
+                if (changeText) {
+                    // Chỉ để biết: GĐ đã duyệt kế hoạch trước đó nên không cần duyệt lại.
+                    await this.notify(tx, PURCHASE_NOTIFICATION_EVENTS.PAYMENT_PLAN_CHANGED, request, `v${previous!.version + 1}:${Date.now()}`, {
+                        changeText,
+                        actionRequired: false,
+                        recipientUserIds: request.purchaseOrder.createdById ? [request.purchaseOrder.createdById] : [],
+                        recipientPermissionCodes: [PERMISSIONS.purchases.approvePaymentRequest],
+                        excludeUserIds: actorId ? [actorId] : [],
+                    })
+                }
+            }
             return this.response(await this.lock(tx, requestId))
         })
     }
@@ -317,6 +351,10 @@ export class PaymentPlansService {
             const plan = request.plan
             if (!plan?.lines.length) {
                 throw new BadRequestException({ code: 'PAYMENT_PLAN_REQUIRED', message: 'Chưa có kế hoạch thanh toán.' })
+            }
+            if (plan.status === PaymentPlanStatus.APPROVED) {
+                // Đã duyệt một lần thì sửa không cần duyệt lại (chỉ báo GĐ): không trình lại.
+                throw new BadRequestException({ code: 'PAYMENT_PLAN_ALREADY_APPROVED', message: 'Kế hoạch đã được giám đốc duyệt, sửa không cần trình lại.' })
             }
             if (!this.sum(plan.lines.map((line) => line.amountVnd)).equals(request.amountVnd)) {
                 throw new BadRequestException({
@@ -342,10 +380,7 @@ export class PaymentPlansService {
                     decisionNote: null,
                 },
             })
-            await tx.purchaseTermPaymentRequest.update({
-                where: { id: request.id },
-                data: { status: TermPaymentRequestStatus.PENDING_DIRECTOR_APPROVAL, returnedReason: null },
-            })
+            // Không đổi trạng thái đề nghị: kế hoạch chỉ để GĐ biết dòng tiền, đề nghị vẫn chờ chi.
             await this.notify(tx, PURCHASE_NOTIFICATION_EVENTS.PAYMENT_APPROVAL_REQUESTED, request, `v${plan.version}:${now.toISOString()}`, {
                 actionRequired: true,
                 // Gửi duyệt cũng đóng việc "sửa đề nghị" còn treo sau lần giám đốc từ chối trước.
@@ -357,13 +392,13 @@ export class PaymentPlansService {
         })
     }
 
-    /** Giám đốc duyệt hoặc từ chối đề nghị kèm kế hoạch. Từ chối thì báo cả mua hàng và ngân hàng. */
+    /**
+     * Giám đốc duyệt hoặc từ chối KẾ HOẠCH CHI của ngân hàng. Không đổi trạng thái đề nghị (vẫn chờ chi /
+     * đang chi): duyệt hay chưa, ngân hàng vẫn chi và khớp sao kê được. Từ chối thì ngân hàng sửa kế hoạch.
+     */
     async decide(requestId: string, approve: boolean, note: string | undefined, actorId?: string | null) {
         return this.prisma.$transaction(async (tx) => {
             const request = await this.lock(tx, requestId)
-            if (request.status !== TermPaymentRequestStatus.PENDING_DIRECTOR_APPROVAL) {
-                throw new BadRequestException('COMMERCIAL_PAYMENT_REQUEST_NOT_PENDING_APPROVAL')
-            }
             const plan = request.plan
             if (!plan || plan.status !== PaymentPlanStatus.PENDING_APPROVAL) {
                 throw new BadRequestException({ code: 'PAYMENT_PLAN_REQUIRED', message: 'Đề nghị chưa có kế hoạch thanh toán chờ duyệt.' })
@@ -372,7 +407,7 @@ export class PaymentPlansService {
                 throw new BadRequestException({ code: 'REJECT_REASON_REQUIRED', message: 'Cần nhập lý do từ chối.' })
             }
             const now = new Date()
-            const hasPayments = request.payments.length > 0 || [...this.paidByLine(request).values()].some((paid) => paid.greaterThan(0))
+            const fullyPaid = this.response(request).remainingAmount.lessThanOrEqualTo(0)
             await tx.paymentRequestPlan.update({
                 where: { id: plan.id },
                 data: {
@@ -385,17 +420,8 @@ export class PaymentPlansService {
             await tx.purchaseTermPaymentRequest.update({
                 where: { id: request.id },
                 data: approve
-                    ? {
-                          status: plan.lines.every((line) => line.status === PaymentPlanLineStatus.PAID)
-                              ? TermPaymentRequestStatus.PAID
-                              : hasPayments
-                                ? TermPaymentRequestStatus.PARTIALLY_PAID
-                                : TermPaymentRequestStatus.APPROVED,
-                          approvedById: actorId ?? null,
-                          approvedAt: now,
-                          approvalNote: note?.trim() || null,
-                      }
-                    : { status: TermPaymentRequestStatus.DIRECTOR_REJECTED, approvalNote: note?.trim() || null },
+                    ? { approvedById: actorId ?? null, approvedAt: now, approvalNote: note?.trim() || null }
+                    : { approvalNote: note?.trim() || null },
             })
             const involved = [request.purchaseOrder.createdById, plan.createdById, plan.submittedById].filter((id): id is string => !!id)
             await this.notify(
@@ -405,11 +431,11 @@ export class PaymentPlansService {
                 `v${plan.version}:${now.toISOString()}`,
                 {
                     rejectReason: note?.trim() ?? '',
-                    // Duyệt: ngân hàng có việc "Chi tiền" (mua hàng liên quan chỉ nhận để biết); việc đóng khi
-                    // chi đủ (TM), bảng kê gửi đủ các đợt (TERM) hoặc đề nghị bị hủy/điều chỉnh.
-                    // Từ chối: người lập kế hoạch sửa kế hoạch.
-                    actionRequired: true,
-                    ...(approve ? { actionPermissionCodes: [PERMISSIONS.banking.update] } : {}),
+                    // Duyệt: ngân hàng có việc "Chi tiền" theo kế hoạch (mua hàng liên quan chỉ nhận để biết); đã chi đủ
+                    // thì chỉ báo. Việc đóng khi chi đủ (TM), bảng kê gửi đủ các đợt (TERM) hoặc đề nghị bị hủy.
+                    // Từ chối: ngân hàng sửa kế hoạch rồi trình lại.
+                    actionRequired: !fullyPaid,
+                    actionPermissionCodes: [PERMISSIONS.banking.update],
                     resolvedActions: ['REVIEW_PURCHASE_PAYMENT'],
                     recipientUserIds: [...new Set(involved)],
                     // Người lập kế hoạch thanh toán chi tiền (đã duyệt) hoặc sửa kế hoạch (bị từ chối); mua hàng
@@ -422,20 +448,82 @@ export class PaymentPlansService {
         })
     }
 
-    /** Điều chỉnh kế hoạch đã duyệt: lưu bản cũ vào nhật ký, mở lại để sửa và phải duyệt lại. */
+    /** Tóm tắt thay đổi kế hoạch cho thông báo: "Đợt 1: ngày 20/11 → 27/11, TK BIDV 561429 → BIDV 957037; thêm đợt 3 …". */
+    private describePlanChange(
+        before: NonNullable<RequestWithPlan['plan']>['lines'],
+        after: SavePaymentPlanDto['lines'],
+        accountText: Map<string, string>,
+    ) {
+        const day = (value: Date | string) => {
+            const iso = typeof value === 'string' ? value.slice(0, 10) : value.toISOString().slice(0, 10)
+            return `${iso.slice(8, 10)}/${iso.slice(5, 7)}`
+        }
+        const money = (value: Prisma.Decimal.Value) => `${Math.round(Number(value)).toLocaleString('vi-VN')} đ`
+        const account = (id: string, fallback?: { bankCode: string; accountNo: string } | null) =>
+            accountText.get(id) ?? (fallback ? `${fallback.bankCode} ${fallback.accountNo}` : 'TK khác')
+        const parts: string[] = []
+        after.forEach((line, index) => {
+            const old = line.id ? before.find((item) => item.id === line.id) : undefined
+            const label = `Đợt ${index + 1}`
+            if (!old) {
+                parts.push(`thêm ${label.toLowerCase()} ${day(line.plannedDate)} · ${money(line.amountVnd)} · ${account(line.bankAccountId)}`)
+                return
+            }
+            const diffs: string[] = []
+            if (day(old.plannedDate) !== day(line.plannedDate)) diffs.push(`ngày ${day(old.plannedDate)} → ${day(line.plannedDate)}`)
+            if (!new Prisma.Decimal(old.amountVnd).equals(line.amountVnd)) diffs.push(`${money(old.amountVnd)} → ${money(line.amountVnd)}`)
+            if (old.bankAccountId !== line.bankAccountId) diffs.push(`TK ${account(old.bankAccountId, old.bankAccount)} → ${account(line.bankAccountId)}`)
+            if (old.method !== line.method) diffs.push(line.method === PaymentPlanMethod.DISBURSEMENT ? 'chuyển sang giải ngân' : 'chuyển sang chuyển khoản')
+            if (old.beneficiaryBankAccountId !== line.beneficiaryBankAccountId) diffs.push('đổi TK người nhận')
+            if (diffs.length) parts.push(`${label}: ${diffs.join(', ')}`)
+        })
+        const keptIds = new Set(after.map((line) => line.id).filter(Boolean))
+        const removed = before.filter((line) => !keptIds.has(line.id))
+        if (removed.length) parts.push(`bỏ ${removed.length} đợt (${removed.map((line) => `${day(line.plannedDate)} · ${money(line.amountVnd)}`).join('; ')})`)
+        return parts.join('; ')
+    }
+
+    /** Ghi bản kế hoạch trước khi sửa vào nhật ký (sửa kế hoạch đã duyệt). */
+    private async auditPlanVersion(tx: Tx, plan: NonNullable<RequestWithPlan['plan']>, actorId: string | null | undefined, reason: string) {
+        await recordAudit(tx, fromLegacyAudit({
+            data: {
+                moduleCode: 'BANKING',
+                action: 'PAYMENT_PLAN_REVISED',
+                entityId: plan.id,
+                userId: actorId ?? null,
+                method: 'PUT',
+                path: `/banking/payment-plans/${plan.paymentRequestId}`,
+                statusCode: 200,
+                before: {
+                    version: plan.version,
+                    status: plan.status,
+                    lines: plan.lines.map((line) => ({
+                        id: line.id,
+                        plannedDate: line.plannedDate.toISOString().slice(0, 10),
+                        amountVnd: line.amountVnd.toString(),
+                        method: line.method,
+                        bankAccountId: line.bankAccountId,
+                        beneficiaryBankName: line.beneficiaryBankName,
+                        beneficiaryAccountNo: line.beneficiaryAccountNo,
+                    })),
+                },
+                after: { version: plan.version + 1, reason },
+            },
+        }))
+    }
+
+    /** Mở lại kế hoạch đã duyệt để sửa (giữ cho màn cũ); không ảnh hưởng chi tiền. */
     async revise(requestId: string, reason: string, actorId?: string | null) {
         return this.prisma.$transaction(async (tx) => {
             const request = await this.lock(tx, requestId)
             const plan = request.plan
-            const revisable =
-                request.status === TermPaymentRequestStatus.APPROVED || request.status === TermPaymentRequestStatus.PARTIALLY_PAID
-            if (!revisable || !plan || plan.status !== PaymentPlanStatus.APPROVED) {
+            if (!plan || plan.status !== PaymentPlanStatus.APPROVED || !PLANNABLE_REQUEST_STATUSES.includes(request.status)) {
                 throw new BadRequestException({
                     code: 'PAYMENT_PLAN_NOT_REVISABLE',
                     message: 'Chỉ điều chỉnh được kế hoạch đã duyệt và chưa chi xong.',
                 })
             }
-            await tx.auditLog.create({
+            await recordAudit(tx, fromLegacyAudit({
                 data: {
                     moduleCode: 'BANKING',
                     action: 'PAYMENT_PLAN_REVISED',
@@ -461,19 +549,10 @@ export class PaymentPlansService {
                     },
                     after: { version: plan.version + 1, reason: reason.trim() },
                 },
-            })
+            }))
             await tx.paymentRequestPlan.update({
                 where: { id: plan.id },
                 data: { status: PaymentPlanStatus.DRAFT, version: { increment: 1 } },
-            })
-            await tx.purchaseTermPaymentRequest.update({
-                where: { id: request.id },
-                data: { status: TermPaymentRequestStatus.PENDING_BANK_PLAN },
-            })
-            // Kế hoạch mở lại để sửa và phải duyệt lại: việc "Chi tiền" của bản đã duyệt không còn.
-            await this.notify(tx, PURCHASE_NOTIFICATION_EVENTS.PAYMENT_PLAN_REVISED, request, `v${plan.version}:${new Date().toISOString()}`, {
-                silent: true,
-                resolvedActions: ['PROCESS_PURCHASE_PAYMENT'],
             })
             return this.response(await this.lock(tx, requestId))
         })
@@ -483,7 +562,9 @@ export class PaymentPlansService {
     async returnToPurchasing(requestId: string, reason: string, actorId?: string | null) {
         return this.prisma.$transaction(async (tx) => {
             const request = await this.lock(tx, requestId)
-            this.assertPlannable(request)
+            if (!PAYABLE_REQUEST_STATUSES.includes(request.status)) {
+                throw new BadRequestException({ code: 'PAYMENT_REQUEST_NOT_RETURNABLE', message: 'Đề nghị không còn chờ chi nên không trả lại được.' })
+            }
             if (request.payments.length || request.plan?.lines.some((line) => line.batchItems.length)) {
                 throw new BadRequestException({
                     code: 'PAYMENT_REQUEST_HAS_PAYMENTS',
@@ -497,7 +578,7 @@ export class PaymentPlansService {
             await this.notify(tx, PURCHASE_NOTIFICATION_EVENTS.PAYMENT_BANK_RETURNED, request, updated.updatedAt.toISOString(), {
                 returnedReason: reason.trim(),
                 actionRequired: true,
-                resolvedActions: ['PLAN_PURCHASE_PAYMENT'],
+                resolvedActions: ['PLAN_PURCHASE_PAYMENT', 'REVIEW_PURCHASE_PAYMENT', 'PROCESS_PURCHASE_PAYMENT'],
                 // Người lập đơn sửa hồ sơ; chỉ khi đơn không còn người lập mới báo cả bộ phận mua hàng.
                 recipientUserIds: request.purchaseOrder.createdById ? [request.purchaseOrder.createdById] : [],
                 recipientPermissionCodes: request.purchaseOrder.createdById ? [] : [PERMISSIONS.purchases.update],
@@ -540,7 +621,7 @@ export class PaymentPlansService {
                 where: { id: request.id },
                 data: { status: TermPaymentRequestStatus.CANCELLED, returnedReason: reason.trim() },
             })
-            await tx.auditLog.create({
+            await recordAudit(tx, fromLegacyAudit({
                 data: {
                     moduleCode: 'BANKING',
                     action: 'PAYMENT_REQUEST_CANCELLED',
@@ -552,7 +633,7 @@ export class PaymentPlansService {
                     before: { status: request.status, amountVnd: request.amountVnd.toString() },
                     after: { status: updated.status, reason: reason.trim() },
                 },
-            })
+            }))
             const involved = [request.purchaseOrder.createdById, request.plan?.createdById, request.plan?.submittedById].filter(
                 (id): id is string => !!id,
             )
@@ -567,7 +648,7 @@ export class PaymentPlansService {
         })
     }
 
-    /** Mua hàng gửi lại đề nghị bị trả / bị từ chối: quay về bước ngân hàng lập kế hoạch. */
+    /** Mua hàng gửi lại đề nghị bị trả: về chờ chi, ngân hàng lập / sửa kế hoạch. */
     async resubmit(requestId: string, note: string | undefined, actorId?: string | null, amountVnd?: number) {
         return this.prisma.$transaction(async (tx) => {
             const request = await this.lock(tx, requestId)
@@ -602,7 +683,7 @@ export class PaymentPlansService {
             const updated = await tx.purchaseTermPaymentRequest.update({
                 where: { id: request.id },
                 data: {
-                    status: TermPaymentRequestStatus.PENDING_BANK_PLAN,
+                    status: REQUEST_OPEN_STATUS,
                     note: note?.trim() || request.note,
                     ...(amount ? { amountVnd: amount } : {}),
                     returnedReason: null,
@@ -641,9 +722,6 @@ export class PaymentPlansService {
             if (!line) throw new NotFoundException('PAYMENT_PLAN_LINE_NOT_FOUND')
             if (line.method !== PaymentPlanMethod.DISBURSEMENT) {
                 throw new BadRequestException({ code: 'PAYMENT_PLAN_LINE_NOT_DISBURSEMENT', message: 'Đợt này không phải giải ngân.' })
-            }
-            if (line.plan.status !== PaymentPlanStatus.APPROVED) {
-                throw new BadRequestException({ code: 'PAYMENT_PLAN_NOT_APPROVED', message: 'Kế hoạch thanh toán chưa được duyệt.' })
             }
             if (line.disbursementTransactionId) {
                 throw new BadRequestException({ code: 'PAYMENT_PLAN_LINE_HAS_DISBURSEMENT', message: 'Đợt này đã gắn dòng giải ngân.' })
@@ -687,7 +765,7 @@ export class PaymentPlansService {
                     confirmedBy: actorId ?? null,
                 },
             })
-            await tx.auditLog.create({
+            await recordAudit(tx, fromLegacyAudit({
                 data: {
                     moduleCode: 'BANKING',
                     action: 'PAYMENT_PLAN_DISBURSEMENT_LINKED',
@@ -698,7 +776,7 @@ export class PaymentPlansService {
                     statusCode: 200,
                     after: { bankTransactionId, amount: transaction.amount.toString() },
                 },
-            })
+            }))
             return line.plan.paymentRequestId
         })
         return this.detail(requestId)
@@ -725,7 +803,7 @@ export class PaymentPlansService {
                     confirmedBy: null,
                 },
             })
-            await tx.auditLog.create({
+            await recordAudit(tx, fromLegacyAudit({
                 data: {
                     moduleCode: 'BANKING',
                     action: 'PAYMENT_PLAN_DISBURSEMENT_UNLINKED',
@@ -736,7 +814,7 @@ export class PaymentPlansService {
                     statusCode: 200,
                     before: { bankTransactionId },
                 },
-            })
+            }))
             return line.plan.paymentRequestId
         })
         return this.detail(requestId)

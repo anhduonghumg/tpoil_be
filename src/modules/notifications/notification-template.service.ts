@@ -17,7 +17,7 @@ function notificationTab(eventType: string): string {
     if (eventType.startsWith('operations.')) return 'OPERATIONS'
     // Đơn bán đối ứng cần đi mua: việc của bộ phận mua hàng.
     if (eventType === 'sales.order.requested') return 'PURCHASES'
-    if (eventType.startsWith('purchase.payment.') || eventType.startsWith('purchase.settlement.')) return 'FINANCE'
+    if (eventType.startsWith('purchase.payment.') || eventType.startsWith('purchase.settlement.') || eventType.startsWith('payment.')) return 'FINANCE'
     if (eventType.startsWith('purchase.')) return 'PURCHASES'
     if (
         eventType.startsWith('sales.transport.') ||
@@ -74,8 +74,8 @@ const TEMPLATES: Record<string, TemplateDefinition> = {
         moduleCode: 'purchases',
         category: 'PURCHASE_PAYMENT',
         severity: 'WARNING',
-        title: 'Đề nghị {{requestNo}} cần lập kế hoạch thanh toán',
-        body: 'Mua hàng đã gửi đề nghị thanh toán của đơn {{orderNo}}. Ngân hàng lập kế hoạch thanh toán để trình duyệt.',
+        title: 'Đề nghị {{requestNo}} chờ chi, cần lập kế hoạch thanh toán',
+        body: 'Mua hàng đã gửi đề nghị thanh toán của đơn {{orderNo}}. Ngân hàng lập kế hoạch chi trình giám đốc để nắm dòng tiền; chi tiền không phải chờ kế hoạch.',
         action: 'PLAN_PURCHASE_PAYMENT',
     },
     'purchase.payment.cancelled': {
@@ -90,24 +90,32 @@ const TEMPLATES: Record<string, TemplateDefinition> = {
         moduleCode: 'purchases',
         category: 'PURCHASE_PAYMENT_APPROVAL',
         severity: 'WARNING',
-        title: 'Đề nghị thanh toán {{requestNo}} chờ duyệt',
-        body: 'Đề nghị và kế hoạch thanh toán của đơn {{orderNo}} đang chờ giám đốc duyệt.',
+        title: 'Kế hoạch chi {{requestNo}} chờ duyệt',
+        body: 'Ngân hàng đã lập kế hoạch thanh toán đơn {{orderNo}} (các đợt, ngày, tài khoản chi), đang chờ giám đốc duyệt.',
         action: 'REVIEW_PURCHASE_PAYMENT',
     },
     'purchase.payment.approved': {
         moduleCode: 'purchases',
         category: 'PURCHASE_PAYMENT',
         severity: 'SUCCESS',
-        title: 'Đề nghị {{requestNo}} đã được duyệt',
-        body: 'Đề nghị và kế hoạch thanh toán của đơn {{orderNo}} đã được duyệt, ngân hàng chi theo từng đợt.',
+        title: 'Kế hoạch chi {{requestNo}} đã được duyệt',
+        body: 'Giám đốc đã duyệt kế hoạch thanh toán đơn {{orderNo}}, ngân hàng chi theo các đợt.',
         action: 'PROCESS_PURCHASE_PAYMENT',
+    },
+    'purchase.payment.plan_changed': {
+        moduleCode: 'purchases',
+        category: 'PURCHASE_PAYMENT',
+        severity: 'INFO',
+        title: 'Kế hoạch chi {{requestNo}} đã thay đổi',
+        body: 'Ngân hàng sửa kế hoạch thanh toán đơn {{orderNo}} (đã duyệt trước đó, không cần duyệt lại): {{changeText}}.',
+        action: 'VIEW_PURCHASE_PAYMENT',
     },
     'purchase.payment.rejected': {
         moduleCode: 'purchases',
         category: 'PURCHASE_PAYMENT',
         severity: 'ERROR',
-        title: 'Đề nghị {{requestNo}} bị từ chối',
-        body: 'Đề nghị thanh toán của đơn {{orderNo}} bị từ chối: {{rejectReason}}',
+        title: 'Kế hoạch chi {{requestNo}} bị trả lại',
+        body: 'Giám đốc trả lại kế hoạch thanh toán đơn {{orderNo}}: {{rejectReason}}. Ngân hàng sửa kế hoạch rồi trình lại.',
         action: 'EDIT_PURCHASE_PAYMENT',
     },
     'purchase.payment.bank_returned': {
@@ -244,12 +252,52 @@ const TEMPLATES: Record<string, TemplateDefinition> = {
         body: 'Đơn bán cho khách {{customerName}} đã bị hủy. {{reasonSummary}}',
         action: 'VIEW_SALES_ORDER',
     },
+    'payment.insurance.approval_requested': {
+        moduleCode: 'banking',
+        category: 'INSURANCE_PAYMENT',
+        severity: 'WARNING',
+        title: 'Đề nghị thanh toán bảo hiểm {{requestNo}} chờ duyệt',
+        body: '{{requesterName}} đề nghị chi {{amountText}} đ cho {{beneficiaryName}}: {{content}}.',
+        action: 'APPROVE_INSURANCE_PAYMENT',
+    },
+    'payment.insurance.approved': {
+        moduleCode: 'banking',
+        category: 'INSURANCE_PAYMENT',
+        severity: 'WARNING',
+        title: 'Đề nghị {{requestNo}} đã duyệt — cần chuyển tiền bảo hiểm',
+        body: 'Chuyển {{amountText}} đ cho {{beneficiaryName}} ({{beneficiaryAccount}}), rồi khớp sao kê. {{content}}.',
+        action: 'PAY_INSURANCE_PAYMENT',
+    },
+    'payment.insurance.rejected': {
+        moduleCode: 'banking',
+        category: 'INSURANCE_PAYMENT',
+        severity: 'ERROR',
+        title: 'Đề nghị thanh toán bảo hiểm {{requestNo}} bị từ chối',
+        body: 'Kế toán trưởng từ chối: {{note}}. Sửa lại đề nghị rồi gửi duyệt lại.',
+        action: 'FIX_INSURANCE_PAYMENT',
+    },
+    'payment.insurance.bank_returned': {
+        moduleCode: 'banking',
+        category: 'INSURANCE_PAYMENT',
+        severity: 'ERROR',
+        title: 'Ngân hàng trả lại đề nghị bảo hiểm {{requestNo}}',
+        body: 'Lý do: {{note}}. Bổ sung rồi gửi duyệt lại.',
+        action: 'FIX_INSURANCE_PAYMENT',
+    },
+    'payment.insurance.paid': {
+        moduleCode: 'banking',
+        category: 'INSURANCE_PAYMENT',
+        severity: 'SUCCESS',
+        title: 'Đã chuyển tiền bảo hiểm {{requestNo}}',
+        body: 'Ngân hàng đã chi {{amountText}} đ cho {{beneficiaryName}}.',
+        action: 'VIEW_INSURANCE_PAYMENT',
+    },
     'operations.charter.term_costs_estimated': {
         moduleCode: 'operations',
         category: 'SHIP_CHARTER',
         severity: 'WARNING',
-        title: 'Đơn TERM {{orderNo}}: mua hàng đã dự tính bảo hiểm, giám định',
-        body: 'Bảo hiểm {{insuranceText}}, giám định {{inspectionText}}. Cần đăng ký bảo hiểm/giám định trên lệnh thuê tàu {{charterOrderNo}}.',
+        title: 'Đơn TERM {{orderNo}}: mua hàng đã dự tính phí giám định',
+        body: 'Giám định {{inspectionText}}. Cần đăng ký giám định trên lệnh thuê tàu {{charterOrderNo}}.',
         action: 'REGISTER_CHARTER_COSTS',
     },
     'operations.charter.term_ship_required': {
@@ -415,6 +463,14 @@ const TEMPLATES: Record<string, TemplateDefinition> = {
         title: 'Khách {{customerName}} có công nợ quá hạn',
         body: 'Tổng quá hạn {{overdueAmount}} — cần liên hệ thu hồi.',
         action: 'VIEW_RECEIVABLES',
+    },
+    'sales.receivable.lot_payment_plan': {
+        moduleCode: 'sales',
+        category: 'SALES_RECEIVABLE',
+        severity: 'INFO',
+        title: 'Đơn lô {{orderNo}} có lịch thanh toán riêng',
+        body: 'Khách {{customerName}} — dự kiến {{totalAmount}} (gồm VAT). {{planSummary}}.',
+        action: 'VIEW_SALES_ORDER',
     },
     'sales.adjustment.review_requested': {
         moduleCode: 'sales',

@@ -3,6 +3,7 @@ import {
     IsBoolean,
     IsDateString,
     IsEnum,
+    IsIn,
     IsInt,
     IsNotEmpty,
     IsNumber,
@@ -242,8 +243,8 @@ export class IssueSalesInvoiceDto {
 }
 
 /**
- * Cấu hình nhà cung cấp hóa đơn điện tử. User, mật khẩu và AppID để trống = giữ nguyên giá
- * trị đang lưu; màn cấu hình không bao giờ nhận được giá trị thật nên không thể gửi lại.
+ * Cấu hình nhà cung cấp hóa đơn điện tử. User, mật khẩu, ClientID và ClientSecret để trống =
+ * giữ nguyên giá trị đang lưu; màn cấu hình chỉ nhận giá trị đã che nên không thể gửi lại.
  */
 export class UpdateInvoiceProviderConfigDto {
     /** Lưu cho môi trường nào — thử nghiệm hay thật. */
@@ -270,10 +271,16 @@ export class UpdateInvoiceProviderConfigDto {
     @MaxLength(255)
     password?: string
 
+    /** ClientID MISA cấp trên Developer Portal. */
     @IsOptional()
     @IsString()
     @MaxLength(255)
-    appId?: string
+    clientId?: string
+
+    @IsOptional()
+    @IsString()
+    @MaxLength(500)
+    clientSecret?: string
 
     @IsString()
     @IsNotEmpty()
@@ -285,10 +292,10 @@ export class UpdateInvoiceProviderConfigDto {
     @MaxLength(50)
     serial!: string
 
+    /** 2 = MISA ký bằng HSM, 5 = hóa đơn máy tính tiền. */
     @IsOptional()
     @IsInt()
-    @Min(1)
-    @Max(9)
+    @IsIn([2, 5])
     signType?: number
 
     @IsOptional()
@@ -317,4 +324,35 @@ export class UpdateInvoiceProviderConfigDto {
 export class ActivateInvoiceEnvironmentDto {
     @IsEnum(InvoiceEnvironment)
     environment!: InvoiceEnvironment
+}
+
+/** Bước 2 khi tài khoản MISA bật xác thực 2 bước. */
+export class VerifyMisaOtpDto {
+    @IsEnum(InvoiceEnvironment)
+    environment!: InvoiceEnvironment
+
+    @IsString()
+    @IsNotEmpty()
+    @MaxLength(100)
+    userId!: string
+
+    @IsString()
+    @Matches(/^\d{4,8}$/)
+    code!: string
+}
+
+export class MisaTemplatesQueryDto {
+    @IsEnum(InvoiceEnvironment)
+    environment!: InvoiceEnvironment
+
+    @Type(() => Number)
+    @IsInt()
+    @Min(2020)
+    @Max(2100)
+    year!: number
+}
+
+export class InvoiceDocumentFileQueryDto {
+    @IsIn(['pdf', 'xml'])
+    type!: 'pdf' | 'xml'
 }

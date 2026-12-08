@@ -16,6 +16,7 @@ import {
 } from '@prisma/client'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { PaymentPlansService } from 'src/modules/purchases/commercial-payments/payment-plans.service'
+import { REQUEST_OPEN_STATUS } from 'src/modules/purchases/commercial-payments/payment-request-status'
 import { NotificationOutboxService } from 'src/modules/notifications/notification-outbox.service'
 import { PURCHASE_NOTIFICATION_EVENTS } from 'src/modules/notifications/notification-events'
 import { PERMISSIONS } from 'src/common/auth/permissions.constant'
@@ -144,8 +145,8 @@ export class PurchaseTermFlowDocumentsService {
                     amountVnd: new Prisma.Decimal(dto.amountVnd ?? document.totalAmountVnd ?? 0),
                     currency: 'VND',
                     paymentDeadline: dto.paymentDeadline ? this.toDate(dto.paymentDeadline) : null,
-                    // Ngân hàng lập kế hoạch thanh toán, giám đốc duyệt xong mới đưa vào bảng kê.
-                    status: TermPaymentRequestStatus.PENDING_BANK_PLAN,
+                    // Gửi là chờ chi ngay: ngân hàng lập kế hoạch cho GĐ biết dòng tiền nhưng không chặn bảng kê / khớp sao kê.
+                    status: REQUEST_OPEN_STATUS,
                     note: dto.note?.trim() || null,
                 },
             })
@@ -380,7 +381,7 @@ export class PurchaseTermFlowDocumentsService {
                         content: `Thanh toán bổ sung theo biên bản quyết toán ${adjustment.documentNo ?? ''}`.trim(),
                         amountVnd: adjustment.amountVnd,
                         currency: 'VND',
-                        status: TermPaymentRequestStatus.PENDING_BANK_PLAN,
+                        status: REQUEST_OPEN_STATUS,
                         note: 'Tạo tự động khi chốt quyết toán',
                     },
                 })

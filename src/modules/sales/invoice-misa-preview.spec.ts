@@ -11,14 +11,17 @@ const request: MisaPublishRequest = {
 describe('MISA pre-issuance PDF preview', () => {
     function client(mock = false) {
         const misa = new MisaClientService({} as any)
-        jest.spyOn(misa, 'config').mockResolvedValue({ mock, templateNo: '1', serial: '1C26TPL', paymentMethod: 'TM/CK' } as any)
+        jest.spyOn(misa, 'config').mockResolvedValue({
+            mock, templateNo: '1', serial: '1C26TPL', paymentMethod: 'TM/CK', signType: 2, environment: 'PRODUCTION',
+            baseUrl: 'https://developer.misa.vn/apis/itg/meinvoice', clientId: 'cid', clientSecret: 'secret', taxCode: '0101', username: 'u', password: 'p',
+        } as any)
         const call = jest.spyOn(misa as any, 'call').mockResolvedValue({ ok: true, raw: { success: true, data: 'https://test.download.meinvoice.vn/preview.pdf' } })
         return { misa, call }
     }
     it('renders the exact publish payload through unpublishview only, with net prices after discount', async () => {
         const { misa, call } = client()
         const result = await misa.previewUrl(request)
-        expect(result.expiresInSeconds).toBe(30)
+        expect(result.expiresInSeconds).toBe(300)
         expect(call).toHaveBeenCalledTimes(1)
         expect(call.mock.calls[0][1]).toBe('/invoice/unpublishview')
         expect(call.mock.calls[0][2]).toEqual((misa as any).buildInvoicePayload(await misa.config(), request))

@@ -1,6 +1,7 @@
+import { PAYABLE_REQUEST_STATUSES } from 'src/modules/purchases/commercial-payments/payment-request-status'
 // src/modules/app/app-bootstrap.service.ts
 import { Injectable } from '@nestjs/common'
-import { PaymentPlanStatus, PurchaseBizType, TermPaymentBatchItemStatus, TermPaymentRequestStatus } from '@prisma/client'
+import { PaymentPlanLineStatus, PaymentPlanStatus, PurchaseBizType, TermPaymentBatchItemStatus, TermPaymentRequestStatus } from '@prisma/client'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { ContractsService } from '../contracts/contracts.service'
 import { AppBootstrapResponse } from './app-bootstrap.types'
@@ -51,11 +52,11 @@ export class AppBootstrapService {
                 ? Promise.all([
                       this.prisma.paymentRequestPlanLine.count({
                           where: {
+                              status: { not: PaymentPlanLineStatus.PAID },
                               plan: {
-                                  status: PaymentPlanStatus.APPROVED,
                                   paymentRequest: {
                                       purchaseOrder: { bizType: PurchaseBizType.TERM },
-                                      status: { in: [TermPaymentRequestStatus.APPROVED, TermPaymentRequestStatus.PARTIALLY_PAID] },
+                                      status: { in: PAYABLE_REQUEST_STATUSES },
                                   },
                               },
                               batchItems: { none: { status: { in: ACTIVE_BATCH_ITEM_STATUSES } } },
@@ -64,8 +65,8 @@ export class AppBootstrapService {
                       this.prisma.purchaseTermPaymentRequest.count({
                           where: {
                               purchaseOrder: { bizType: PurchaseBizType.TERM },
-                              plan: null,
-                              status: { in: [TermPaymentRequestStatus.DRAFT, TermPaymentRequestStatus.SUBMITTED] },
+                              OR: [{ plan: null }, { plan: { lines: { none: {} } } }],
+                              status: { in: [...PAYABLE_REQUEST_STATUSES, TermPaymentRequestStatus.DRAFT, TermPaymentRequestStatus.SUBMITTED] },
                               batchItems: { none: { status: { in: ACTIVE_BATCH_ITEM_STATUSES } } },
                           },
                       }),
@@ -86,16 +87,19 @@ export class AppBootstrapService {
                 : Promise.resolve(0),
             canApprovePayments
                 ? this.prisma.purchaseTermPaymentRequest.count({
-                      // Giám đốc duyệt đề nghị kèm kế hoạch thanh toán, cả đơn TE lẫn TM.
-                      where: { status: TermPaymentRequestStatus.PENDING_DIRECTOR_APPROVAL },
+                      // Giám đốc duyệt kế hoạch chi của ngân hàng, cả đơn TE lẫn TM.
+                      where: { status: { in: PAYABLE_REQUEST_STATUSES }, plan: { status: PaymentPlanStatus.PENDING_APPROVAL } },
                   })
                 : Promise.resolve(0),
             canSeeBankingNotifications
                 ? this.prisma.purchaseTermPaymentRequest.count({
-                      // Việc của ngân hàng: lập kế hoạch cho đề nghị mới, chi các đề nghị TM đã duyệt.
+                      // Việc của ngân hàng: lập kế hoạch cho đề nghị chưa có / bị trả kế hoạch, chi các đề nghị TM chờ chi.
                       where: {
                           OR: [
-                              { status: TermPaymentRequestStatus.PENDING_BANK_PLAN },
+                              {
+                                  status: { in: PAYABLE_REQUEST_STATUSES },
+                                  OR: [{ plan: null }, { plan: { status: { in: [PaymentPlanStatus.DRAFT, PaymentPlanStatus.REJECTED] } } }],
+                              },
                               { purchaseOrder: { bizType: PurchaseBizType.COMMERCIAL }, status: TermPaymentRequestStatus.APPROVED },
                           ],
                       },
@@ -110,7 +114,7 @@ export class AppBootstrapService {
                 ? this.prisma.purchaseTermPaymentRequest.count({
                       where: {
                           purchaseOrder: { bizType: PurchaseBizType.COMMERCIAL },
-                          status: { in: [TermPaymentRequestStatus.DIRECTOR_REJECTED, TermPaymentRequestStatus.BANK_RETURNED] },
+                          status: TermPaymentRequestStatus.BANK_RETURNED,
                       },
                   })
                 : Promise.resolve(0),

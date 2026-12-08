@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common'
 import { SalesInvoicesWorkerModule } from './modules/sales/sales-invoices.worker.module'
 import { PrismaModule } from './infra/prisma/prisma.module'
 import { QueueModule } from './infra/queue/queue.module'
+import { PdfModule } from './infra/pdf/pdf.module'
 import { AppLoggingModule } from './infra/logging/logging.module'
 
 import { BackgroundJobsModule } from './modules/background-jobs/background-jobs.module'
@@ -16,12 +17,14 @@ import { SupplierInvoicesWorkerModule } from './modules/purchases/supplier-invoi
 import { PurchaseOrdersWorkerModule } from './modules/purchases/purchase-orders/purchase-orders.worker.module'
 import { NotificationsModule } from './modules/notifications/notifications.module'
 import { WorkflowWorkerModule } from './modules/workflow/workflow.worker.module'
+import { BackupsWorkerModule } from './modules/backups/backups.worker.module'
 
 @Module({
     imports: [
         SalesInvoicesWorkerModule,
         PrismaModule,
         QueueModule,
+        PdfModule,
         AppLoggingModule,
         PriceBulletinsModule,
         CronWorkerModule,
@@ -36,6 +39,7 @@ import { WorkflowWorkerModule } from './modules/workflow/workflow.worker.module'
         PurchaseOrdersWorkerModule,
         NotificationsModule,
         WorkflowWorkerModule,
+        BackupsWorkerModule,
     ],
 })
 export class WorkerModule {}

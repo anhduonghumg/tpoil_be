@@ -4,6 +4,7 @@ import { join } from 'path'
 
 import { PrismaModule } from './infra/prisma/prisma.module'
 import { QueueModule } from './infra/queue/queue.module'
+import { PdfModule } from './infra/pdf/pdf.module'
 
 import { AppLoggingModule } from './infra/logging/logging.module'
 
@@ -52,11 +53,13 @@ import { DailyReconciliationModule } from './modules/stock-reconciliation/daily-
 import { VatRatesModule } from './modules/vat-rates/vat-rates.module'
 import { NotificationsModule } from './modules/notifications/notifications.module'
 import { OpeningBalancesModule } from './modules/opening-balances/opening-balances.module'
+import { BackupsModule } from './modules/backups/backups.module'
 
 @Module({
     imports: [
         PrismaModule,
         QueueModule,
+        PdfModule,
         AppLoggingModule,
 
         ServeStaticModule.forRoot({
@@ -89,6 +92,7 @@ import { OpeningBalancesModule } from './modules/opening-balances/opening-balanc
         VatRatesModule,
         NotificationsModule,
         OpeningBalancesModule,
+        BackupsModule,
 
         BankingModule,
         BankPurposesModule,

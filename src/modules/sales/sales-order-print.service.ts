@@ -1,38 +1,37 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
 import { Prisma, SalesLotInvoiceMode, SalesOrderKind } from '@prisma/client'
-import { PDFDocument } from 'pdf-lib'
-import * as puppeteer from 'puppeteer-core'
-import { Browser } from 'puppeteer-core'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
-import { renderSalesOrderPrintHtml } from './templates/sales-order-print.template'
+import { companyParty, type PrintRenderOptions } from './print-templates/print-common'
+import { PdfRendererService } from 'src/infra/pdf/pdf-renderer.service'
+import { SalesPrintTemplatesService } from './print-templates/sales-print-templates.service'
+import { ORDER_VARIANT_KIND, renderSalesOrderPrintHtml } from './templates/sales-order-print.template'
 import { SalesOrderPrintData, SalesOrderPrintVariant } from './templates/sales-order-print.types'
 
-const PDF_OPTIONS = {
-    format: 'A4' as const,
-    printBackground: true,
-    margin: { top: '12mm', right: '10mm', bottom: '12mm', left: '10mm' },
-}
-
 /** Chặn trên để một lần bấm nhầm không dựng hàng nghìn trang. */
-const PRINT_BATCH_LIMIT = 300
+export const PRINT_BATCH_LIMIT = 300
 
 @Injectable()
 export class SalesOrderPrintService {
-    constructor(private readonly prisma: PrismaService) {}
+    constructor(
+        private readonly prisma: PrismaService,
+        private readonly templates: SalesPrintTemplatesService,
+        private readonly pdf: PdfRendererService,
+    ) {}
 
     private decimal(value: Prisma.Decimal | null | undefined) {
         return new Prisma.Decimal(value ?? 0)
     }
 
     /**
-     * Mẫu in do loại đơn quyết định; riêng đơn lô còn tách theo cách xuất hóa đơn —
-     * hai mẫu giấy chỉ khác nhau đúng dòng "Thời gian xuất hóa đơn".
+     * Mẫu in do loại đơn quyết định: đơn lô tách theo cách xuất hóa đơn, đơn lẻ tách theo có thu
+     * cước vận chuyển hay không.
      */
     private variantOf(order: {
         kind: SalesOrderKind
         lotInvoiceMode: SalesLotInvoiceMode | null
+        hasTransportFee: boolean
     }): SalesOrderPrintVariant {
-        if (order.kind !== SalesOrderKind.LOT) return 'RETAIL'
+        if (order.kind !== SalesOrderKind.LOT) return order.hasTransportFee ? 'RETAIL_FREIGHT' : 'RETAIL'
         return order.lotInvoiceMode === SalesLotInvoiceMode.ON_WITHDRAWAL ? 'LOT_BY_PROGRESS' : 'LOT'
     }
 
@@ -48,8 +47,9 @@ export class SalesOrderPrintService {
                     orderBy: { lineNo: 'asc' },
                     include: {
                         product: { select: { name: true, uom: true } },
-                        issueWarehouse: { select: { name: true } },
-                        receivingWarehouse: { select: { name: true } },
+                        issueWarehouse: { select: { name: true, address: true, area: { select: { name: true } } } },
+                        receivingWarehouse: { select: { name: true, address: true, area: { select: { name: true } } } },
+                        receivingWarehouseArea: { select: { name: true } },
                     },
                 },
                 paymentPlans: { orderBy: [{ dueDate: 'asc' }, { sortOrder: 'asc' }] },
@@ -77,7 +77,8 @@ export class SalesOrderPrintService {
                 lineTotal: lineTotal.toNumber(),
                 vehiclePlate: line.vehiclePlate ?? '',
                 driverName: line.driverName ?? '',
-                warehouseName: line.issueWarehouse?.name ?? line.receivingWarehouse?.name ?? '',
+                // Đơn lô có thể chỉ chọn khu vực nhận, chưa chọn kho cụ thể.
+                warehouseName: line.issueWarehouse?.name ?? line.receivingWarehouse?.name ?? line.receivingWarehouseArea?.name ?? '',
             }
         })
 
@@ -87,8 +88,24 @@ export class SalesOrderPrintService {
             amount: plan.amount?.toNumber() ?? totalAmount.mul(plan.percent ?? 0).div(100).toNumber(),
         }))
 
+        const variant = this.variantOf(order)
+        // Chỉ đơn có cước mới in hai dòng này; đơn khác để trống để dữ liệu ký số không đổi.
+        const unique = (values: string[]) => [...new Set(values.map((value) => value.trim()).filter(Boolean))].join(', ')
+        const freight =
+            variant === 'RETAIL_FREIGHT'
+                ? {
+                      deliveryLocation: unique(
+                          order.lines.map((line) => {
+                              const warehouse = line.issueWarehouse ?? line.receivingWarehouse
+                              return provinceOf(warehouse?.address, warehouse?.area?.name ?? line.receivingWarehouseArea?.name)
+                          }),
+                      ),
+                      driverNames: unique(order.lines.map((line) => line.driverName ?? '')),
+                  }
+                : {}
+
         return {
-            variant: this.variantOf(order),
+            variant,
             orderNo: order.orderNo,
             orderDate: order.orderDate,
             buyerName: order.customer.name,
@@ -100,64 +117,61 @@ export class SalesOrderPrintService {
             paymentTermType: order.paymentTermType,
             receiveDateText: this.receiveDateText(order.orderDate),
             totalAmount: totalAmount.toNumber(),
+            ...freight,
             lines,
             paymentPlans,
         }
     }
 
+    /** HTML bản in đơn theo mẫu đang dùng của khách (hoặc mẫu được chọn). */
+    async orderHtml(
+        salesOrderId: string,
+        data?: SalesOrderPrintData,
+        templateId?: string | null,
+        options: PrintRenderOptions = {},
+    ) {
+        const printData = data ?? (await this.buildPrintData(salesOrderId))
+        const order = await this.prisma.salesOrder.findUnique({ where: { id: salesOrderId }, select: { customerPartyId: true } })
+        const content = await this.templates.resolve(ORDER_VARIANT_KIND[printData.variant], order?.customerPartyId, templateId)
+        // Tên bên bán đổi lúc in, không đổi trong printData: printData nằm trong mã băm của đơn đã ký số.
+        return renderSalesOrderPrintHtml({ ...printData, sellerName: companyParty().name }, content, options)
+    }
+
+    /**
+     * Đơn để ký số: dữ liệu in + câu chữ mẫu (cả hai nằm trong mã băm) và HTML có ô ký.
+     * `db` cho phép đọc trong transaction lúc lưu bản ký (đối chiếu nội dung chưa đổi).
+     */
+    async signableOrder(salesOrderId: string, templateId?: string | null, db: Prisma.TransactionClient = this.prisma) {
+        const printData = await this.buildPrintData(salesOrderId, db)
+        const order = await db.salesOrder.findUnique({ where: { id: salesOrderId }, select: { customerPartyId: true } })
+        const content = await this.templates.resolve(ORDER_VARIANT_KIND[printData.variant], order?.customerPartyId, templateId)
+        const html = () => renderSalesOrderPrintHtml({ ...printData, sellerName: companyParty().name }, content, { signature: true })
+        return { printData, content, html }
+    }
+
+    /** Giữ nguyên dạng cũ: dữ liệu này nằm trong mã băm của đơn đã ký số. Bản in tự ghi ngày bằng chữ. */
     private receiveDateText(orderDate: Date) {
         const dd = String(orderDate.getDate()).padStart(2, '0')
         const mm = String(orderDate.getMonth() + 1).padStart(2, '0')
         return `Ngày ${dd}-${mm}-${orderDate.getFullYear()}`
     }
 
-    /**
-     * Một lần mở Chromium cho cả tập đơn, rồi ghép thành một file.
-     *
-     * Kế toán thường in cả tháng của một khách, nên mở/đóng trình duyệt cho từng đơn là
-     * chỗ tốn thời gian nhất — gom lại giúp in 50 đơn nhanh gần bằng in 1 đơn.
-     */
-    /** Dùng chung cho các mẫu in khác của bán hàng (vd. bảng kê giao nhận kiêm đối chiếu hàng gửi). */
-    async renderMergedPdf(htmls: string[]): Promise<Buffer> {
-        let browser: Browser | null = null
-        try {
-            browser = await puppeteer.launch({
-                executablePath: process.env.CHROME_PATH,
-                headless: true,
-                args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'],
-            })
-
-            if (htmls.length === 1) {
-                const page = await browser.newPage()
-                try {
-                    await page.setContent(htmls[0], { waitUntil: 'networkidle0' })
-                    return Buffer.from(await page.pdf(PDF_OPTIONS))
-                } finally {
-                    await page.close()
-                }
-            }
-
-            const merged = await PDFDocument.create()
-            for (const html of htmls) {
-                const page = await browser.newPage()
-                try {
-                    await page.setContent(html, { waitUntil: 'networkidle0' })
-                    const part = await PDFDocument.load(await page.pdf(PDF_OPTIONS))
-                    const pages = await merged.copyPages(part, part.getPageIndices())
-                    for (const one of pages) merged.addPage(one)
-                } finally {
-                    await page.close()
-                }
-            }
-            return Buffer.from(await merged.save())
-        } finally {
-            if (browser) await browser.close()
-        }
+    /** Dựng PDF cho mọi mẫu in bán hàng (đơn, bảng kê, biên bản); xếp hàng và gộp trang ở PdfRendererService. */
+    renderMergedPdf(htmls: string[]): Promise<Buffer> {
+        return this.pdf.render(htmls, { combine: true })
     }
 
-    async renderPdf(salesOrderId: string): Promise<{ buffer: Buffer; orderNo: string }> {
+    /** Các đơn theo đúng thứ tự truyền vào; mỗi đơn dùng mẫu của loại đơn đó. */
+    /** `decorate`: chèn dấu để đóng mã QR bản in giấy (Theo dõi chứng từ), theo id đơn. */
+    async renderOrdersPdf(ids: string[], templateId?: string | null, decorate: HtmlDecorator = keep): Promise<Buffer> {
+        const htmls: string[] = []
+        for (const id of ids) htmls.push(decorate(id, await this.orderHtml(id, undefined, templateId)))
+        return this.renderMergedPdf(htmls)
+    }
+
+    async renderPdf(salesOrderId: string, templateId?: string | null, decorate: HtmlDecorator = keep): Promise<{ buffer: Buffer; orderNo: string }> {
         const data = await this.buildPrintData(salesOrderId)
-        const buffer = await this.renderMergedPdf([renderSalesOrderPrintHtml(data)])
+        const buffer = await this.renderMergedPdf([decorate(salesOrderId, await this.orderHtml(salesOrderId, data, templateId))])
         return { buffer, orderNo: data.orderNo }
     }
 
@@ -165,13 +179,13 @@ export class SalesOrderPrintService {
      * In hàng loạt: theo danh sách đơn đã chọn, hoặc theo khách + khoảng ngày.
      * Sắp theo ngày rồi số đơn để tập in ra đúng thứ tự sổ sách.
      */
-    async renderBatchPdf(filter: {
-        ids?: string[]
-        customerPartyId?: string
-        dateFrom?: string
-        dateTo?: string
-        kind?: SalesOrderKind
-    }): Promise<{ buffer: Buffer; count: number }> {
+    async renderBatchPdf(filter: BatchPrintFilter): Promise<{ buffer: Buffer; count: number }> {
+        const ids = await this.batchOrderIds(filter)
+        return { buffer: await this.renderOrdersPdf(ids, filter.templateId), count: ids.length }
+    }
+
+    /** Các đơn của một lệnh in hàng loạt, theo thứ tự in (để ghi lần in trước khi dựng PDF). */
+    async batchOrderIds(filter: BatchPrintFilter): Promise<string[]> {
         const hasIds = !!filter.ids?.length
         const hasFilter = !!(filter.customerPartyId || filter.dateFrom || filter.dateTo)
         if (!hasIds && !hasFilter) {
@@ -181,23 +195,32 @@ export class SalesOrderPrintService {
             })
         }
 
+        const where: Prisma.SalesOrderWhereInput = {
+            ...(hasIds ? { id: { in: filter.ids } } : {}),
+            customerPartyId: filter.customerPartyId ?? undefined,
+            kind: filter.kind ?? undefined,
+            ...(filter.dateFrom || filter.dateTo
+                ? {
+                      orderDate: {
+                          gte: filter.dateFrom ? new Date(filter.dateFrom) : undefined,
+                          lte: filter.dateTo ? new Date(filter.dateTo) : undefined,
+                      },
+                  }
+                : {}),
+        }
+        // Báo rõ thay vì cắt im lặng: in thiếu mà tưởng đủ là sai sổ sách.
+        const matched = await this.prisma.salesOrder.count({ where })
+        if (matched > PRINT_BATCH_LIMIT) {
+            throw new BadRequestException({
+                code: 'PRINT_BATCH_TOO_LARGE',
+                message: `Có ${matched} đơn khớp điều kiện, mỗi lần in tối đa ${PRINT_BATCH_LIMIT} đơn. Hãy chọn khoảng ngày ngắn hơn hoặc lọc theo khách.`,
+            })
+        }
+
         const orders = await this.prisma.salesOrder.findMany({
-            where: {
-                ...(hasIds ? { id: { in: filter.ids } } : {}),
-                customerPartyId: filter.customerPartyId ?? undefined,
-                kind: filter.kind ?? undefined,
-                ...(filter.dateFrom || filter.dateTo
-                    ? {
-                          orderDate: {
-                              gte: filter.dateFrom ? new Date(filter.dateFrom) : undefined,
-                              lte: filter.dateTo ? new Date(filter.dateTo) : undefined,
-                          },
-                      }
-                    : {}),
-            },
+            where,
             orderBy: [{ orderDate: 'asc' }, { orderNo: 'asc' }],
             select: { id: true },
-            take: PRINT_BATCH_LIMIT,
         })
         if (!orders.length) {
             throw new BadRequestException({
@@ -205,11 +228,35 @@ export class SalesOrderPrintService {
                 message: 'Không có đơn nào khớp điều kiện in.',
             })
         }
-
-        const htmls: string[] = []
-        for (const order of orders) {
-            htmls.push(renderSalesOrderPrintHtml(await this.buildPrintData(order.id)))
-        }
-        return { buffer: await this.renderMergedPdf(htmls), count: orders.length }
+        return orders.map((order) => order.id)
     }
+}
+
+/** Sửa HTML một chứng từ trước khi dựng PDF, theo định danh (id đơn, "<khách>:<tháng>"). */
+export type HtmlDecorator = (sourceKey: string, html: string) => string
+const keep: HtmlDecorator = (_key, html) => html
+
+type BatchPrintFilter = {
+    ids?: string[]
+    customerPartyId?: string
+    dateFrom?: string
+    dateTo?: string
+    kind?: SalesOrderKind
+    templateId?: string
+}
+
+/**
+ * Tỉnh/thành của kho từ địa chỉ ("…, Phường Đông Hải, TP Hải Phòng, Việt Nam" → "Hải Phòng").
+ * Địa chỉ không ghi rõ tỉnh thì lấy khu vực của kho, rồi mới tới phần cuối địa chỉ.
+ */
+export function provinceOf(address?: string | null, areaName?: string | null) {
+    const parts = (address ?? '')
+        .split(',')
+        .map((part) => part.trim().replace(/\.$/, ''))
+        .filter((part) => part && !/^vi[eệ]t\s*nam$/i.test(part))
+    for (let index = parts.length - 1; index >= 0; index -= 1) {
+        const match = /^(tỉnh|thành phố|tp\.?)\s+(.+)$/i.exec(parts[index])
+        if (match) return match[2].trim()
+    }
+    return areaName?.trim() || parts[parts.length - 1] || ''
 }

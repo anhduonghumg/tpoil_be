@@ -61,3 +61,6 @@ report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 # Thu muc tam / ket qua chay thu
 /tmp
 /outputs
+
+# File ky so (du lieu khach) — chi nam tren VPS + ban sao luu, khong dua vao git
+/storage/signing/

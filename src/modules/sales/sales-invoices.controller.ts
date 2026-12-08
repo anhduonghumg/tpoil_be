@@ -1,5 +1,5 @@
-import { Body, Controller, Get, Param, Post, Put, Query, Req, UseGuards } from '@nestjs/common'
-import type { Request } from 'express'
+import { Body, Controller, Get, Param, Post, Put, Query, Req, Res, UseGuards } from '@nestjs/common'
+import type { Request, Response } from 'express'
 import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
 import { PermissionsGuard } from 'src/common/auth/permissions.guard'
 import { RequirePermissions } from 'src/common/auth/permissions.decorator'
@@ -14,7 +14,10 @@ import {
     ListSalesInvoicesQueryDto,
     ListUnissuedSalesInvoicesQueryDto,
     ActivateInvoiceEnvironmentDto,
+    InvoiceDocumentFileQueryDto,
+    MisaTemplatesQueryDto,
     UpdateInvoiceProviderConfigDto,
+    VerifyMisaOtpDto,
     ReviewInvoiceChangeDto,
     UpdateAdjustReplaceReasonDto,
 } from './dto/sales-invoice.dto'
@@ -85,11 +88,40 @@ export class SalesInvoicesController {
         return this.service.activateMisaEnvironment(dto.environment)
     }
 
+    /** Kiểm tra kết nối MISA của một môi trường: đăng nhập + lấy ký hiệu. Không phát hành gì. */
+    @Post('settings/test-connection')
+    @RequirePermissions(PERMISSIONS.sales.invoiceIssue)
+    testConnection(@Body() dto: ActivateInvoiceEnvironmentDto) {
+        return this.service.testMisaConnection(dto.environment)
+    }
+
+    @Post('settings/otp')
+    @RequirePermissions(PERMISSIONS.sales.invoiceIssue)
+    verifyOtp(@Body() dto: VerifyMisaOtpDto) {
+        return this.service.verifyMisaOtp(dto.environment, dto.userId, dto.code)
+    }
+
+    @Get('settings/templates')
+    @RequirePermissions(PERMISSIONS.sales.invoiceIssue)
+    templates(@Query() query: MisaTemplatesQueryDto) {
+        return this.service.misaTemplates(query.environment, query.year)
+    }
+
     /** Link xem bản PDF trên meInvoice — chỉ hóa đơn đã phát hành. */
     @Get(':id/document')
     @RequirePermissions(PERMISSIONS.sales.invoiceView, PERMISSIONS.sales.invoiceIssue)
     document(@Param('id') id: string) {
         return this.service.documentUrl(id)
+    }
+
+    /** Tải file gốc từ MISA: PDF có chữ ký số hoặc XML. */
+    @Get(':id/document/file')
+    @RequirePermissions(PERMISSIONS.sales.invoiceView, PERMISSIONS.sales.invoiceIssue)
+    async documentFile(@Param('id') id: string, @Query() query: InvoiceDocumentFileQueryDto, @Res() res: Response) {
+        const file = await this.service.documentFile(id, query.type)
+        res.setHeader('Content-Type', file.mimeType)
+        res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(file.fileName)}"`)
+        return res.send(file.content)
     }
 
     @Get(':id/accounting-change')

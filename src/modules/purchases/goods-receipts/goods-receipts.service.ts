@@ -213,50 +213,128 @@ export class GoodsReceiptsService {
         return status ? { status: status as GoodsReceiptStatus } : {}
     }
 
+    /** Phiếu rút chưa xác nhận là việc chờ nhập, chưa phải phiếu nhập hoặc bút toán kho. */
+    private mapPendingWithdrawal(withdrawal: any) {
+        const warehouses = [...new Map<string, any>(withdrawal.lines.map((line: any) => [line.destinationWarehouse.id, line.destinationWarehouse])).values()]
+        return {
+            id: `withdrawal:${withdrawal.id}`,
+            receiptNo: withdrawal.withdrawalNo,
+            receiptDate: withdrawal.withdrawalDate,
+            status: GoodsReceiptStatus.DRAFT,
+            note: withdrawal.note,
+            sourceType: 'COMMERCIAL_LOT_WITHDRAWAL',
+            sourceNo: withdrawal.withdrawalNo,
+            warehouse: withdrawal.destinationWarehouse,
+            destinationWarehouses: warehouses,
+            supplier: withdrawal.purchaseOrder.supplier,
+            purchaseOrder: withdrawal.purchaseOrder,
+            posting: null,
+            pendingWithdrawal: { id: withdrawal.id, purchaseOrderId: withdrawal.purchaseOrderId },
+            totalActualQty: withdrawal.lines.reduce((sum: Prisma.Decimal, line: any) => sum.plus(line.actualQty), new Prisma.Decimal(0)),
+            totalV15Qty: withdrawal.lines.reduce((sum: Prisma.Decimal, line: any) => sum.plus(line.v15Qty ?? 0), new Prisma.Decimal(0)),
+            lines: withdrawal.lines.map((line: any) => ({
+                id: line.id,
+                lineNo: line.lineNo,
+                actualQty: line.actualQty,
+                v15Qty: line.v15Qty,
+                temperatureC: line.temperatureC,
+                density: line.density,
+                product: line.commercialLotPosition.product,
+                destinationWarehouse: line.destinationWarehouse,
+                lot: null,
+                owner: null,
+            })),
+        }
+    }
+
     async list(q: ListGoodsReceiptsQueryDto) {
         const page = Math.max(1, q.page ?? 1)
         const limit = Math.min(200, Math.max(1, q.limit ?? 20))
         const skip = (page - 1) * limit
-
+        const keyword = q.keyword?.trim()
+        const dateRange = {
+            gte: q.dateFrom ? new Date(q.dateFrom) : undefined,
+            lte: q.dateTo ? new Date(`${q.dateTo}T23:59:59.999Z`) : undefined,
+        }
         const where: Prisma.GoodsReceiptWhereInput = {
             purchaseOrderId: q.purchaseOrderId ?? undefined,
             supplierCustomerId: q.supplierCustomerId ?? undefined,
             warehouseId: q.warehouseId ?? undefined,
-            // Phiếu giao nhận TERM mua hàng chưa gửi kho (chưa yêu cầu, chưa nhập) không phải việc của kho.
             AND: [
                 this.statusWhere(q.status),
                 { NOT: { purchaseOrder: { is: { bizType: PurchaseBizType.TERM } }, stockInRequestedAt: null, stockPostedAt: null } },
             ],
-            receiptDate: {
-                gte: q.dateFrom ? new Date(q.dateFrom) : undefined,
-                lte: q.dateTo ? new Date(`${q.dateTo}T23:59:59.999Z`) : undefined,
-            },
+            receiptDate: dateRange,
             lines: q.productId ? { some: { productId: q.productId } } : undefined,
-            ...(q.keyword?.trim()
-                ? {
-                      OR: [
-                          { receiptNo: { contains: q.keyword.trim(), mode: 'insensitive' } },
-                          { purchaseOrder: { orderNo: { contains: q.keyword.trim(), mode: 'insensitive' } } },
-                          { supplier: { code: { contains: q.keyword.trim(), mode: 'insensitive' } } },
-                          { supplier: { name: { contains: q.keyword.trim(), mode: 'insensitive' } } },
-                      ],
-                  }
-                : {}),
+            ...(keyword ? {
+                OR: [
+                    { receiptNo: { contains: keyword, mode: 'insensitive' as const } },
+                    { purchaseOrder: { orderNo: { contains: keyword, mode: 'insensitive' as const } } },
+                    { supplier: { code: { contains: keyword, mode: 'insensitive' as const } } },
+                    { supplier: { name: { contains: keyword, mode: 'insensitive' as const } } },
+                ],
+            } : {}),
+        }
+        const orderBy = [{ receiptDate: 'desc' as const }, { id: 'desc' as const }]
+        if (q.status && q.status !== GoodsReceiptStatus.DRAFT) {
+            const [items, total] = await this.prisma.$transaction([
+                this.prisma.goodsReceipt.findMany({ where, orderBy, skip, take: limit, include: this.receiptInclude }),
+                this.prisma.goodsReceipt.count({ where }),
+            ])
+            return { items: items.map((item) => this.mapReceipt(item)), total, page, limit }
         }
 
-        const [items, total] = await this.prisma.$transaction([
-            this.prisma.goodsReceipt.findMany({
-                where,
-                orderBy: { receiptDate: 'desc' },
-                skip,
-                take: limit,
-                include: this.receiptInclude,
-            }),
+        const pendingWhere: Prisma.CommercialLotWithdrawalWhereInput = {
+            status: 'DRAFT',
+            purchaseOrderId: q.purchaseOrderId ?? undefined,
+            purchaseOrder: {
+                orderType: PurchaseOrderType.LOT,
+                bizType: PurchaseBizType.COMMERCIAL,
+                status: { in: [PurchaseOrderStatus.APPROVED, PurchaseOrderStatus.IN_PROGRESS] },
+                supplierCustomerId: q.supplierCustomerId ?? undefined,
+            },
+            withdrawalDate: dateRange,
+            lines: q.warehouseId || q.productId ? { some: {
+                destinationWarehouseId: q.warehouseId ?? undefined,
+                commercialLotPosition: q.productId ? { productId: q.productId } : undefined,
+            } } : undefined,
+            ...(keyword ? {
+                OR: [
+                    { withdrawalNo: { contains: keyword, mode: 'insensitive' as const } },
+                    { purchaseOrder: { orderNo: { contains: keyword, mode: 'insensitive' as const } } },
+                    { purchaseOrder: { supplier: { code: { contains: keyword, mode: 'insensitive' as const } } } },
+                    { purchaseOrder: { supplier: { name: { contains: keyword, mode: 'insensitive' as const } } } },
+                ],
+            } : {}),
+        }
+        // Lấy đủ phần đầu từ mỗi nguồn rồi gộp/sắp xếp trước phân trang, không lọc trên một trang con.
+        // Cùng snapshot để phiếu vừa xác nhận không xuất hiện hai lần ở hai nguồn.
+        const [receipts, receiptTotal, withdrawals, withdrawalTotal] = await this.prisma.$transaction([
+            this.prisma.goodsReceipt.findMany({ where, orderBy, take: skip + limit, include: this.receiptInclude }),
             this.prisma.goodsReceipt.count({ where }),
-        ])
-
-        return { items: items.map((item) => this.mapReceipt(item)), total, page, limit }
+            this.prisma.commercialLotWithdrawal.findMany({
+                where: pendingWhere,
+                orderBy: [{ withdrawalDate: 'desc' }, { id: 'desc' }],
+                take: skip + limit,
+                include: {
+                    destinationWarehouse: { select: { id: true, code: true, name: true } },
+                    purchaseOrder: { select: { id: true, orderNo: true, orderType: true, bizType: true, supplier: { select: { id: true, code: true, name: true } } } },
+                    lines: {
+                        orderBy: { lineNo: 'asc' },
+                        include: {
+                            destinationWarehouse: { select: { id: true, code: true, name: true } },
+                            commercialLotPosition: { select: { product: { select: { id: true, code: true, name: true, uom: true } } } },
+                        },
+                    },
+                },
+            }),
+            this.prisma.commercialLotWithdrawal.count({ where: pendingWhere }),
+        ], { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead })
+        const items = [...receipts.map((item) => this.mapReceipt(item)), ...withdrawals.map((item) => this.mapPendingWithdrawal(item))]
+        items.sort((a, b) => new Date(b.receiptDate).getTime() - new Date(a.receiptDate).getTime() || b.id.localeCompare(a.id))
+        return { items: items.slice(skip, skip + limit), total: receiptTotal + withdrawalTotal, page, limit }
     }
+
 
     async detail(id: string) {
         const receipt = await this.prisma.goodsReceipt.findUnique({

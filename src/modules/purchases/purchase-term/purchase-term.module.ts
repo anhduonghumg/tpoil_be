@@ -32,9 +32,11 @@ import { CommercialPaymentsModule } from 'src/modules/purchases/commercial-payme
 import { GoodsReceiptPostingService } from 'src/modules/inventory/goods-receipt-posting.service'
 import { InventoryCoreService } from 'src/modules/inventory/inventory-core.service'
 import { SalesWarehouseScopeService } from 'src/modules/sales/sales-warehouse-scope.service'
+import { PurchaseOrderTemplatesModule } from 'src/modules/purchases/order-templates/purchase-order-templates.module'
+import { GoodsOriginsModule } from 'src/modules/purchases/goods-origins/goods-origins.module'
 
 @Module({
-    imports: [PrismaModule, VcbFxRatesModule, EnvironmentTaxesModule, UploadModule, GoogleDriveModule, CommercialPaymentsModule],
+    imports: [PrismaModule, VcbFxRatesModule, EnvironmentTaxesModule, UploadModule, GoogleDriveModule, CommercialPaymentsModule, PurchaseOrderTemplatesModule, GoodsOriginsModule],
     controllers: [
         PurchaseTermOrdersController,
         PurchaseTermOrderDocumentsController,

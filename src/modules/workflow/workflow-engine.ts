@@ -43,6 +43,7 @@ export function resolveCase(flow: WorkflowFlowDef, facts: WorkflowCaseFacts, opt
             const f = finishAt.get(r.def.key)
             if (f && f > startAt) startAt = f
         }
+        if (fact.availableAt && fact.availableAt > startAt) startAt = fact.availableAt
 
         let resolved: ResolvedStep
         if (!fact.applicable) {
@@ -79,7 +80,8 @@ export function resolveCase(flow: WorkflowFlowDef, facts: WorkflowCaseFacts, opt
     return flow.steps.map((s) => out.get(s.key)!)
 }
 
-function plannedEnd(startAt: Date, key: string, fact: { expectedAt?: Date | null }, opts: ResolveOptions) {
+function plannedEnd(startAt: Date, key: string, fact: { expectedAt?: Date | null; dueAt?: Date | null }, opts: ResolveOptions) {
+    if (fact.dueAt) return fact.dueAt
     const byHours = new Date(startAt.getTime() + opts.hoursOf(key) * HOUR)
     // Mốc riêng của bước (ví dụ ETA tàu) chỉ đẩy ngày dự kiến ra sau, không kéo lại sớm hơn.
     return fact.expectedAt && fact.expectedAt > byHours ? fact.expectedAt : byHours

@@ -21,8 +21,8 @@ export const TERM_PURCHASE_FLOW: WorkflowFlowDef = {
         { key: 'orderDoc', track: 'DOC', department: 'PURCHASE', title: 'Sinh đơn đặt hàng', label: 'Đơn đặt hàng', requires: ['estimate'], expectedHours: 24, action: { label: 'Sinh đơn', path: '/purchase-terms/:caseId?tab=contract' } },
         { key: 'payReq', track: 'MONEY', department: 'PURCHASE', title: 'Lập đề nghị thanh toán', label: 'Đề nghị TT', requires: ['orderDoc'], expectedHours: 24, action: { label: 'Lập đề nghị', path: '/purchase-terms/:caseId?tab=payment' } },
         { key: 'bankPlan', track: 'MONEY', department: 'BANKING', title: 'Lập kế hoạch thanh toán TERM', label: 'Kế hoạch TT', requires: ['payReq'], expectedHours: 24, action: { label: 'Lập kế hoạch', path: '/banking/payments?stage=PLAN' } },
-        { key: 'directorApprove', track: 'MONEY', department: 'EXECUTIVE', title: 'Duyệt đề nghị chi TERM', label: 'GĐ duyệt chi', requires: ['bankPlan'], expectedHours: 24, action: { label: 'Duyệt chi', path: '/banking/approvals' } },
-        { key: 'pay', track: 'MONEY', department: 'BANKING', title: 'Lập bảng kê chi, gửi ngân hàng', label: 'Chi tiền', requires: ['directorApprove'], expectedHours: 24, action: { label: 'Lập bảng kê', path: '/banking/payments?stage=PAY&source=TERM' } },
+        { key: 'directorApprove', track: 'MONEY', department: 'EXECUTIVE', title: 'Duyệt kế hoạch chi TERM', label: 'GĐ duyệt KH chi', requires: ['bankPlan'], expectedHours: 24, action: { label: 'Duyệt chi', path: '/banking/approvals' } },
+        { key: 'pay', track: 'MONEY', department: 'BANKING', title: 'Lập bảng kê chi, gửi ngân hàng', label: 'Chi tiền', requires: ['payReq'], expectedHours: 24, action: { label: 'Lập bảng kê', path: '/banking/payments?stage=PAY&source=TERM' } },
         { key: 'match', track: 'MONEY', department: 'BANKING', title: 'Khớp sao kê khoản chi TERM', label: 'Khớp sao kê', requires: ['pay'], expectedHours: 24, action: { label: 'Khớp sao kê', path: '/banking/reconcile' } },
         { key: 'charter', track: 'SHIP', department: 'OPERATIONS', title: 'Tạo đơn thuê tàu', label: 'Thuê tàu', requires: [], expectedHours: 48, action: { label: 'Tạo đơn thuê tàu', path: '/operations/charter-orders' } },
         { key: 'confirm', track: 'SHIP', department: 'OPERATIONS', title: 'Xác nhận tàu, bảo hiểm, giám định', label: 'Xác nhận tàu', requires: ['charter'], expectedHours: 72, action: { label: 'Xác nhận tàu', path: '/operations/charter-orders' } },
@@ -100,8 +100,11 @@ export function termCaseFacts(order: TermCaseRecord): WorkflowCaseFacts {
 
     const requests = order.termPaymentRequests.filter((r) => r.status !== 'CANCELLED')
     const submitted = requests.filter((r) => PAY_SUBMITTED.includes(r.status))
-    const planned = requests.filter((r) => PAY_PLANNED.includes(r.status))
-    const approved = requests.filter((r) => PAY_APPROVED.includes(r.status))
+    // Kế hoạch (bắt buộc với NH để GĐ biết dòng tiền) không chặn chi. Đề nghị đã chi đủ / bị trả thì thôi cần.
+    const openRequests = requests.filter((r) => r.status !== 'PAID' && r.status !== 'BANK_RETURNED')
+    const planNeeded = (r: (typeof requests)[number]) => !r.plan || r.plan.status === 'DRAFT' || r.plan.status === 'REJECTED'
+    const planned = requests.filter((r) => r.plan && !planNeeded(r))
+    const approved = requests.filter((r) => r.plan?.status === 'APPROVED')
     const batchItems = requests.flatMap((r) => r.batchItems).filter((i) => i.status !== 'CANCELLED' && i.status !== 'FAILED')
     const sentItems = batchItems.filter((i) => i.status !== 'PENDING' || !!i.bankTransactionId)
     const instructions = order.termBankInstructions.filter((i) => i.status !== 'CANCELLED')
@@ -128,7 +131,7 @@ export function termCaseFacts(order: TermCaseRecord): WorkflowCaseFacts {
     const confirmedAdj = adjustments.filter((a) => a.status === 'CONFIRMED')
     const refunds = confirmedAdj.filter((a) => a.adjustmentType === 'REFUND')
 
-    const rejected = requests.find((r) => r.status === 'DIRECTOR_REJECTED')
+    const rejected = openRequests.find((r) => r.plan?.status === 'REJECTED')
     const returned = requests.find((r) => r.status === 'BANK_RETURNED')
     const eta = earliest([...shipments.map((s) => s.eta), ...charters.map((c) => c.laycanTo)])
     const arrivedAt = earliest(shipments.map((s) => s.arrivedAt))
@@ -148,13 +151,14 @@ export function termCaseFacts(order: TermCaseRecord): WorkflowCaseFacts {
         },
         bankPlan: {
             applicable: true,
-            done: planned.length > 0,
+            // Mọi đề nghị còn chờ chi đều đã có kế hoạch gửi GĐ (đề nghị đã chi đủ không cần nữa).
+            done: submitted.length > 0 && openRequests.every((r) => !planNeeded(r)),
             doneAt: earliest(planned.map((r) => r.plan?.submittedAt ?? r.bankCheckedAt)),
             note: rejected ? `Giám đốc trả lại kế hoạch${rejected.plan?.decisionNote ? ': ' + rejected.plan.decisionNote : ''}` : null,
         },
         directorApprove: {
             applicable: true,
-            done: approved.length > 0,
+            done: submitted.length > 0 && openRequests.every((r) => r.plan?.status === 'APPROVED'),
             doneAt: earliest(approved.map((r) => r.plan?.decidedAt ?? r.approvedAt)),
         },
         pay: { applicable: true, done: paidOut, doneAt: earliest([...sentItems.map((i) => i.updatedAt), ...instructions.map((i) => i.updatedAt)]) },

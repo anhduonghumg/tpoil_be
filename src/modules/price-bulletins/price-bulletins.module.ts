@@ -8,13 +8,16 @@ import { PricePdfStorage } from './price-file.storage'
 import { ProductMatcher } from './matching/product-matcher'
 import { RegionMatcher } from './matching/region-matcher'
 import { PrismaModule } from 'src/infra/prisma/prisma.module'
+import { MailModule } from 'src/mail/mail.module'
+import { PriceBulletinMoitMailService } from './price-bulletin-moit-mail.service'
 
 @Module({
-    imports: [PrismaModule, BackgroundJobsModule, JobArtifactsModule],
+    imports: [PrismaModule, BackgroundJobsModule, JobArtifactsModule, MailModule],
     controllers: [PriceBulletinsController],
     providers: [
         PriceBulletinsService,
         PriceBulletinPrintService,
+        PriceBulletinMoitMailService,
         PricePdfStorage,
         ProductMatcher,
         RegionMatcher,

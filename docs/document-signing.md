@@ -1,121 +1,219 @@
-# Ký số dùng chung và thử nghiệm đơn đặt hàng lẻ
+# Ký số tài liệu (EasySign – HSM)
 
-**Trạng thái hiện tại:** tạm ẩn ký số trên giao diện trong thời gian chờ license
-VNPT. Cờ `DOCUMENT_SIGNING_ENABLED = false` trong `SalesOrderDetailPage.tsx` chặn
-cả nút mở và hộp thoại ký; chưa cần xóa phần tích hợp. Khi sẵn sàng thử lại, bật cờ
-này và kiểm tra cấu hình/plugin trước khi đưa vào sử dụng.
+Ký số chạy trên máy chủ qua **EasySign** (EasyCA): chứng thư nằm trên HSM của nhà cung cấp, hệ thống gọi
+Web API để ký. Không cần USB token, plugin hay license theo tên miền. Tài liệu tích hợp gốc:
+`docs/Tài liệu tích hợp EasySign.docx`.
 
-Đã triển khai lõi `DocumentSigningModule`, giao diện `DocumentSigningModal`, kết nối
-VNPT-CA Plugin và adapter cho đơn bán `SINGLE`. Không ký hóa đơn điện tử và không
-thay đổi quy trình duyệt đơn hiện tại.
+Thay cho bản VNPT-CA Plugin cũ (đã gỡ ngày 05/12/2026).
 
-## Bật để thử
+## Hai kiểu in
 
-1. Migration `20261028090000_document_signing` tạo bảng riêng và quyền `sales.sign`.
-   Cập nhật Prisma Client bằng `npx prisma generate`. Migration đã được áp dụng vào
-   database local trong phiên triển khai này.
-2. Lấy license VNPT-CA Plugin dùng được cho hostname triển khai từ VNPT và cấu hình
-   backend rồi khởi động lại web:
+Mọi chứng từ bán hàng in được theo hai kiểu. Quy tắc tên: **in đóng dấu giữ nguyên tên, in ký số thêm "(KS)"**
+(chỉ ở tên mục menu / nút / tên file — tiêu đề trên tờ chứng từ không đổi).
 
-   ```dotenv
-   VNPT_SIGNING_LICENSE_KEY=<license-base64-do-VNPT-cap>
-   # Tùy chọn: chỉ chấp nhận các chứng thư đã được quản trị xác nhận.
-   # Danh sách SHA-256 của chứng thư, ngăn cách bởi dấu phẩy; có/không dấu : đều được.
-   DOCUMENT_SIGNING_CERT_SHA256=<fingerprint-sha256>
-   ```
+- **In** (đóng dấu): như cũ — mở bản in, in nhiều đơn thì gộp một file.
+- **In (KS)**: dựng PDF **từng chứng từ một** (gộp file sẽ làm hỏng chữ ký) rồi đưa vào **hàng chờ ký** ở màn
+  **Ký số → Danh sách chờ ký**. Người có quyền ký + chứng thư thấy thêm nút **Tạo & ký luôn**.
 
-   Không dùng license được nhúng trong trang demo VNPT: license đó khai báo domain
-   của VNPT. License plugin được trình duyệt gửi xuống dịch vụ local nên không phải
-   bí mật server và không phải PIN token. Chưa có license thì giao diện vẫn mở được
-   để xem hướng dẫn và lịch sử, nhưng không tạo phiên ký.
+Chỗ bấm: màn khách hàng có **hai nút** — **In ▾** (như cũ) và **In (KS) ▾** (cùng danh sách, mỗi mục thêm "(KS)");
+chi tiết đơn (**In đơn / In đơn (KS)**); danh sách đơn khi chọn nhiều (**In N đơn / In N đơn (KS)**).
 
-3. Cài driver phù hợp token và VNPT-CA Plugin từ
-   <https://smartca.vnpt.vn/download>. Giữ kết nối TLS của plugin hoạt động bình thường;
-   không tắt kiểm tra chứng chỉ trình duyệt. Nếu trình duyệt có chính sách chặn
-   mạng local/WebSocket hoặc CSP thì quản trị cần cấu hình phù hợp.
-4. Cấp quyền **Ký số tài liệu đơn bán** (`sales.sign`) cho người ký, kèm `sales.view`.
-   Không tự động cấp quyền này cho mọi người sửa đơn. Quản trị có
-   `system.rbac.admin` được guard hiện tại cho phép. Đăng nhập lại để cập nhật session
-   sau khi đổi quyền.
-5. Vào **Bán hàng → đơn bán lẻ / Lấy 1 lần → chi tiết → Ký số / bản đã ký**.
-   Chọn đơn đã duyệt, chưa hủy → **Tạo bản ký** → xem PDF → **Ký bằng USB VNPT** →
-   chọn chứng thư và nhập PIN trong cửa sổ VNPT → mở PDF đã ký.
+Loại chứng từ ký được (`sales-signable.providers.ts`):
 
-Chưa thử trên USB token thật. Cần kiểm tra trên máy người ký: phiên bản plugin,
-license/domain, kết nối WebSocket local, thuật toán CMS và trình đọc PDF. Backend
-chỉ chấp nhận SHA-256/384/512; plugin cũ ký SHA-1 sẽ bị từ chối, cần VNPT hướng dẫn
-bật thuật toán phù hợp/cập nhật plugin.
+| Loại | Định danh | Bản sao Drive (`BAN HANG / <mã KH> / … / <năm> / <tháng>`) |
+|---|---|---|
+| Đơn đặt hàng (lẻ, lẻ theo cước, lô xuất ngay, lô theo tiến độ) | id đơn | `… / DON HANG / …` (tháng theo ngày đơn) |
+| Bảng kê đơn đặt hàng (chỉ đơn đã duyệt) | khách + kỳ + loại đơn | `… / BANG KE DON HANG / …` (tháng cuối kỳ) |
+| Bảng kê giao nhận kiêm đối chiếu hàng gửi | khách + tháng | `… / BANG KE GIAO NHAN / …` |
+| Biên bản đối chiếu công nợ (cần quyền xem công nợ) | khách + kỳ | `… / DOI CHIEU CONG NO / …` (tháng cuối kỳ) |
+| Bảng kê chi tiết giao nhận hàng (lô) | id hóa đơn | `… / BANG KE GIAO NHAN LO / …` (tháng hóa đơn) |
 
-## Quy tắc và giới hạn của bản thử
+Cột ký: mẫu in có **"Chữ ký số của công ty ở"** (cột trái / phải; mặc định trái, riêng biên bản đối chiếu công
+nợ là phải vì "ĐẠI DIỆN BÊN BÁN" nằm bên phải). Cột còn lại là **ô ký trống của khách**: PDF có sẵn một trường
+chữ ký (`KhachHangKy`) để khách bấm vào ký bằng Adobe/Foxit — đặt trước khi công ty ký.
 
-- Mỗi lần ký tạo PDF cố định, hash SHA-256 và phiên 30 phút, gắn với người khởi tạo.
-- Backend tạo trường chữ ký và ByteRange; browser chỉ ký CMS trên chính bytes đó.
-  Backend xác minh CMS, chứng thư người ký, thời hạn chứng thư và đối chiếu snapshot
-  nội dung đơn, sau đó nhúng CMS vào vùng đã chừa sẵn. Không nhận PDF tùy ý từ browser.
-- Chỉ người khởi tạo phiên được hoàn tất phiên. Hoàn tất lặp lại với cùng CMS là
-  idempotent; CMS khác không được thay thế bản đã ký. Đơn cùng nội dung đã ký không
-  được tạo thêm phiên từ UI/API. Khi dữ liệu đổi thì tạo phiên bản mới; lịch sử cũ
-  giữ nguyên và đánh dấu khác nội dung hiện tại.
-- File PDF, hash, chứng thư và người/thời điểm ký lưu trong DB, có kiểm tra quyền
-  khi tải. Không đặt file trong thư mục public/static. Cần đưa bảng này vào backup.
-  Giới hạn PDF đầu vào 8 MiB; CMS tối đa 12 MiB (có thể chứa content đính kèm).
-- Giao diện giữ kết quả CMS trong bộ nhớ để thử lưu lại khi mất mạng, không yêu cầu
-  ký lại ngay. Đóng hộp thoại sẽ bỏ bản tạm này. PIN/private key không được gửi lên
-  backend, không lưu trong DB/log.
-- `SIGNED` nghĩa là đã kiểm tra chữ ký mật mã và nội dung. Chưa tích hợp xác minh
-  chuỗi CA, CRL/OCSP hoặc dấu thời gian TSA/LTV. Giao diện và metadata ghi rõ các
-  trạng thái chưa kiểm tra này. Fingerprint allowlist là ghim chứng thư được cho phép,
-  không thay thế kiểm tra thu hồi. Không coi ngày giờ máy chủ là dấu thời gian tin cậy.
-- Chữ ký hiện được nhúng dưới dạng trường ký không hiển thị. Xem thông tin qua
-  **Signatures** của trình đọc PDF; chưa có hình chữ ký/con dấu trên trang.
-- Bản thử hỗ trợ một chữ ký bên bán trên một tài liệu. Chưa có luồng mời bên mua
-  ký tiếp, nhiều chữ ký nối tiếp hoặc ký hàng loạt.
-- Phiên chưa hoàn tất vẫn được giữ trong DB để có lịch sử; chưa có job dọn bytes
-  của phiên hết hạn. Danh sách hiển thị 30 phiên gần nhất; bản cũ vẫn tải được qua ID.
+## Lưu trữ
 
-## API cho đơn lẻ
+**Bản gốc nằm trên VPS**, thư mục riêng tư `storage/signing` (Docker: `/srv/tpoil/storage/signing`, đổi bằng
+`SIGNING_STORAGE_DIR`), nằm trong bản sao lưu mã hóa hằng đêm (`files.tar.gz`) — `signing-storage.service.ts`:
+- mỗi file đặt tên theo mã băm (`ab/<sha256>.pdf.br`), **nén brotli**, ghi một lần (file tạm → đổi tên, chỉ đọc);
+- **bản khách ký chỉ lưu phần nối thêm** sau bản công ty ký (`<sha256>.delta.br`), đọc ra thì ghép lại;
+- đọc ra luôn đối chiếu mã băm với DB (`storageKey` = `blob:<sha>` hoặc `delta:<sha gốc>:<sha>`).
 
-Base: `/api/sales-orders/:id/signing-documents`.
+Đo trên đơn 1 trang: bản công ty ký 170 KB → lưu ~120 KB (ô chữ ký 32 KB chỉ dùng 3 KB, phần đệm số 0 nén gần
+hết); bản đủ hai bên 230 KB → chỉ thêm ~30 KB. Phần còn lại chủ yếu là phông chữ nhúng (~87 KB) và ảnh chữ ký
+(mẫu mặc định EasySign ~27 KB, có mẫu ~7 KB — màn cấu hình hiện dung lượng từng mẫu, mẫu nhẹ đứng đầu).
 
-| Method | Đường dẫn               | Quyền        | Chức năng                             |
-| ------ | ----------------------- | ------------ | ------------------------------------- |
-| GET    | `/`                     | `sales.view` | Cấu hình và 30 phiên gần nhất         |
-| POST   | `/`                     | `sales.sign` | Chuẩn bị PDF, trả `dataToSign` base64 |
-| GET    | `/:documentId/preview`  | `sales.view` | PDF cố định để xem trước              |
-| POST   | `/:documentId/complete` | `sales.sign` | Multipart `file` là CMS DER           |
-| GET    | `/:documentId/pdf`      | `sales.view` | Bản đã ký nguyên trạng                |
+**Google Drive là bản sao** để nhân viên tra: `BAN HANG / <mã khách> / <loại chứng từ> / <năm> / <tháng> / file` — năm,
+tháng theo ngày của chứng từ, không theo ngày ký; bản khách ký nằm cùng thư mục bản công ty ký; tự ký file:
+`KY SO / TU KY / <năm> / <tháng>`. Worker đẩy lên sau khi ký
+(hàng đợi `signing-drive-sync`, lần lượt, tối đa 3 file/giây, lỗi tự thử lại 8 lần, quét lại mỗi 5 phút) —
+việc ký không chờ Drive. Cột `driveSyncedAt` / `driveError` cho biết đã lên Drive chưa.
 
-Nguồn khác có thể tái sử dụng `DocumentSigningService` và `DocumentSigningModal`.
-Adapter nghiệp vụ chịu trách nhiệm kiểm tra quyền, trạng thái, khóa bản ghi và hash
-snapshot của mình; lõi ký không phụ thuộc module bán hàng.
+Tên file: `<số chứng từ>_KS_BenBanKy_<yyyymmdd_HHmm>.pdf`, `<số chứng từ>_KS_KhachKy_<…>.pdf`. Lần ký/tải hỏng chỉ ghi
+lý do, không lưu file. Không có chức năng xóa bản ký.
 
-## Nguồn giao thức VNPT
+## Cấu hình (Cài đặt → Ký số HSM)
 
-Tham chiếu trang mẫu chính thức <https://kyso.vnpt-ca.vn/> và
-<https://kyso.vnpt-ca.vn/Scripts/Plugin/vnpt-plugin_v692020.js>.
-Adapter triển khai các yêu cầu WebSocket local theo mẫu: `functionID=6` thiết lập
-license, `35` chọn chứng thư USB token, `4` ký CMS; `funcCallback=callbackDefault`
-và `domain=location.hostname`. Không tải JavaScript bên thứ ba vào trang nghiệp vụ
-và không gửi PDF tới website demo. Cần xác nhận tương thích với plugin thực tế.
+Quyền `system.signing.configure` (quản trị hệ thống có sẵn). Quyền ký của nghiệp vụ (`sales.sign`) không
+đủ để xem hay sửa cấu hình.
 
-## Kiểm tra đã chạy
+1. **Kết nối** theo môi trường Thử / Thật: địa chỉ API, tài khoản, mật khẩu. Mật khẩu mã hóa bằng
+   secret-box (`SETTINGS_SECRET`), không trả về trình duyệt. Đúng một môi trường đang dùng, chuyển bằng nút
+   riêng có xác nhận.
+   - Thử: `http://demosign.easyca.vn:8080`, tài khoản demo trong tài liệu (nút "Điền tài khoản demo").
+   - Thật: `https://sign.easyca.vn`.
+2. **Chứng thư số**: tên gợi nhớ, serial, PIN, mẫu chữ ký (tùy chọn), người được ký.
+   - Lúc lưu, máy chủ gọi `/api/certificate/get` bằng serial + PIN: sai là báo ngay, đúng thì tự lấy
+     chủ thể / nhà cấp / hạn dùng.
+   - PIN mã hóa và lưu trên máy chủ → **ký một chạm**. Chốt chặn là danh sách người được ký của từng
+     chứng thư, cộng quyền ký của nghiệp vụ. Mọi lần ký (kể cả hỏng) ghi Nhật ký hệ thống.
+   - Nút "Ký thử" ký một trang PDF mẫu rồi mở ra xem — không lưu gì.
 
-- Backend build; Prisma validate; áp dụng migration local.
-- Jest: kiểm tra chữ ký thật bằng chứng thư thử sinh tại chỗ, CMS attached/detached,
-  chữ ký/nội dung sai, chứng thư hết hạn, thuật toán yếu, allowlist, retry, quyền chủ
-  phiên, hạn phiên và checksum; không dùng khóa/token thật để chạy test.
-- Frontend build và lint. Typecheck toàn frontend còn lỗi ở các phần có sẵn ngoài
-  thay đổi này; không có lỗi trong các tệp ký số mới.
-- Chưa xác nhận giao diện trực tiếp trong trình duyệt hoặc ký bằng token thật.
+Đổi `SETTINGS_SECRET` thì mật khẩu/PIN cũ không giải mã được: màn báo nhập lại.
 
-Các lệnh kiểm tra tập trung:
+## Module Ký số (menu riêng "Ký số", có ở mọi khu làm việc)
+
+Hai phần:
+- **Danh sách chờ ký** (`/signing/queue`): yêu cầu ký từ các màn khác (In (KS)) — chi tiết dưới đây.
+- **Tự ký file** (`/signing/upload`): tải một PDF bất kỳ (≤ 8 MB), xem từng trang ngay trên trình duyệt (pdf.js),
+  bấm / kéo để đặt ô ký (cỡ Nhỏ / Vừa / Lớn), chọn chứng thư → **Ký số**. Ký nối thêm nên PDF đã có chữ ký khác
+  vẫn ký tiếp được. Lưu Drive `KY SO / TU KY / <năm> / <tháng> / <tên file>_KS_<ngày giờ>.pdf`; dòng ký có loại
+  "Tài liệu tự tải lên", xem lại ở tab Đã ký. Không đòi quyền nghiệp vụ — chốt chặn là danh sách người được ký
+  của chứng thư.
+
+### Danh sách chờ ký
+
+- **Chờ ký**: chứng từ "In (KS)" chưa ký. Chọn nhiều → chọn chứng thư → **Ký** (≤ 3 cái ký ngay; nhiều hơn giao cho
+  worker — hàng đợi `signing-batch`, ký song song 3 cái; danh sách tự cập nhật). Lỗi thì dòng quay về chờ ký kèm lý do. **Bỏ khỏi hàng chờ** cho dòng in nhầm.
+  Bấm số chứng từ để xem trước bản sẽ ký.
+- **Đã ký**: mở file, xem trạng thái bản khách ký; chọn nhiều → **Tải ZIP** (mỗi khách một thư mục) để gửi Zalo.
+- **Đã bỏ**: các dòng đã bỏ / tự bỏ vì nội dung đó đã có bản ký.
+
+Mỗi chứng từ chỉ có một dòng đang chờ (chỉ mục riêng phần trong DB): bấm "In (KS)" lần nữa không tạo thêm;
+nội dung đã có bản ký thì báo lại. Dòng kẹt ở "Đang ký" quá 15 phút (máy chủ khởi động lại) tự về chờ ký.
+
+## Lúc ký, máy chủ làm gì
+
+1. Dựng lại chứng từ từ tham số đã lưu (`params`) theo **nội dung hiện tại**. Khác lúc tạo bản chờ thì vẫn ký
+   bản mới nhất và ghi lưu ý "đã cập nhật".
+2. Tìm ô ký: mẫu in chèn dấu chữ ẩn (trắng, 2px) ở hai góc ô ký công ty và ô ký khách (`signature-slot.ts`),
+   đọc tọa độ bằng pdfjs. Đặt trường chữ ký trống ở ô khách.
+3. Gọi EasySign `/api/sign/pdf` (SHA-256, ký hiện, mẫu chữ ký nếu có) — **ngoài** transaction.
+4. Tự kiểm tra (`pdf-signature-check.ts`): bản ký bắt đầu đúng bằng PDF gửi đi; đúng một chữ ký mới phủ cả
+   file; mã băm + chữ ký RSA đúng; người ký đúng serial đã chọn.
+5. EasySign `/api/verification/pdf` cho trạng thái chứng thư. **Thật**: hết hạn / thu hồi / không phủ cả file
+   → không lưu. **Thử**: chỉ ghi cảnh báo.
+6. Lưu bản gốc vào kho VPS (nén), rồi trong transaction ngắn: (đơn thì khóa dòng đơn) tính lại mã băm, chắc chưa
+   đổi và chưa ai ký nội dung đó → đánh dấu đã ký → xếp việc đẩy bản sao lên Drive.
+
+## Hai cách làm thực tế
+
+**Gửi từng đơn trong ngày** → chi tiết đơn → **In đơn (KS)** → **Ký số bên bán** → **Tải file gửi khách** (gửi Zalo) →
+khách ký gửi lại 1 file → **Ký số → Danh sách chờ ký → Nhận bản khách ký** (kéo file vào, không cần tìm đơn).
+
+**Cuối tháng gửi cả tháng** → màn khách hàng → **In (KS) → Tất cả loại đơn** (tháng) → **Đưa vào Ký số** (+ Bảng kê
+đơn đặt hàng (KS) nếu muốn chốt tổng) → người ký chọn tất cả → **Ký** → tab **Đã ký**, lọc khách + kỳ chứng từ →
+**Tải ZIP tất cả theo bộ lọc** → gửi khách → khách gửi lại ZIP/RAR/nhiều PDF → **Nhận bản khách ký** (kéo cả gói) →
+tab Đã ký lọc **"Khách chưa ký"** để đòi phần còn thiếu; dòng tiến độ "Khách đã ký x/y".
+
+## Bản khách ký (bên mua)
+
+**Nhận bản khách ký** (màn Danh sách chờ ký, quyền `sales.update` hoặc `sales.sign`) nhận một lúc nhiều file:
+PDF, **ZIP**, **RAR** (RAR4/RAR5; `buyer-intake.ts`). Chỉ lấy file PDF (kể cả trong thư mục con); file khác, file nén
+lồng nhau, file có mật khẩu → bỏ qua kèm lý do. Chặn file nén bom: tối đa 300 PDF, 200 MB sau giải nén (kiểm tra
+theo kích thước ghi trong file nén trước khi giải nén), mỗi PDF 15 MB; giải nén trong bộ nhớ. 7z chưa nhận.
+
+**Tự nhận chứng từ, không cần tên file**: ở mỗi chỗ kết thúc một lần lưu (`%%EOF`) của file khách gửi, tính mã băm
+phần đầu file và tra trong các bản công ty đã ký. Kết quả từng file: Đã nhận (hợp lệ / cần xem lại), Không hợp lệ,
+Không khớp chứng từ, Đã nhận trước đó, Bỏ qua.
+
+Khách nhận PDF đã có chữ ký công ty, ký bằng công cụ của nhà cung cấp chứng thư của họ (Adobe, Foxit, phần
+mềm VNPT/Viettel/FPT…) rồi gửi lại qua Zalo/email. Nhân viên (`sales.update` hoặc `sales.sign`) bấm
+**Tải lên bản khách đã ký** trong hộp thoại ký số của đơn. Kiểm tra (`buyer-signature.service.ts`):
+
+1. File bắt đầu đúng bằng một bản bên bán đã ký của đơn (so mã băm phần đầu file) — loại bản in, bản chưa
+   ký, bản của đơn khác.
+2. Phần nối thêm chỉ thêm chữ ký / ô ký (`pdf-revision-check.ts`): so từng đối tượng PDF, không cho đổi
+   nội dung trang, phông, thứ tự trang, thêm chú thích/chữ đè lên trang.
+3. Chữ ký mới đúng mật mã.
+4. Chuỗi chứng thư nối lên **chứng thư gốc tin cậy** (Cài đặt → Ký số HSM → Chứng thư gốc tin cậy; thiếu
+   chứng thư trung gian thì tải theo địa chỉ CA Issuers trong chứng thư).
+5. Chứng thư còn hiệu lực lúc ký; hỏi **OCSP** xem bị thu hồi chưa (không hỏi được thì thử kết quả kiểm
+   tra của EasySign).
+6. MST trong chứng thư (`UID=MST:`) trùng MST khách trên đơn.
+
+Kết quả: trượt 1–3, chứng thư hết hạn lúc ký hoặc bị thu hồi → **Không hợp lệ** (không lưu file, báo lý do).
+Chỉ vướng 4, 6 hoặc không hỏi được thu hồi → **Cần xem lại**: người có `sales.sign` chấp nhận / từ chối,
+bắt buộc ghi lý do. Còn lại → **Hợp lệ**. Thời điểm ký do khách tự ghi nên hệ thống lưu thêm thời điểm nhận file.
+
+**Chưa có chứng thư gốc quốc gia trong hệ thống** — quản trị cần lấy Root CA của NEAC (rootca.gov.vn) và
+đối chiếu mã SHA-256 họ công bố trước khi tải lên. Chưa có gốc thì mọi bản khách ký đều "Cần xem lại".
+
+## Điều đã biết khi thử bản demo (05/12/2026)
+
+- Chứng thư demo (`540110beffa622f3ca84bd2f93f0122c`) **đã hết hạn từ 19/04/2026** nhưng EasySign vẫn ký;
+  vì vậy bản ký thử luôn có cảnh báo "chứng thư đã hết hạn".
+- EasySign đóng gói DigestInfo **thiếu tham số NULL** (RFC 4055 cho phép). `crypto.verify` của Node báo sai
+  với dạng này nên phần RSA tự giải mã rồi so mã băm.
+- `/api/verification/pdf` của EasySign trả `integrity: false` cả với chữ ký của chính nó trên demo. Cờ này chỉ
+  là cảnh báo; toàn vẹn do hệ thống tự kiểm tra. Cần xem lại khi có tài khoản thật.
+- `extraInfo.pageNum` bắt buộc dù tài liệu ghi không bắt buộc. Tọa độ ô ký là góc dưới-trái, đơn vị point.
+- Lỗi trả HTTP 400 kèm `{ status: -1, errorCode, msg }`, `msg` tiếng Việt (VD 51004 sai PIN, 51001 không
+  thấy chứng thư). Token JWT sống 24 giờ, giữ trong bộ nhớ tiến trình.
+- Demo là máy chủ dùng chung công khai: không ký đơn có dữ liệu khách thật trên môi trường Thử.
+
+## API
+
+Cấu hình — `/api/signing/settings`, quyền `system.signing.configure`:
+
+| Method | Đường dẫn                         | Chức năng                                  |
+| ------ | --------------------------------- | ------------------------------------------ |
+| GET    | `/`                               | Kết nối hai môi trường, chứng thư, người dùng |
+| PUT    | `/connection`                     | Lưu kết nối một môi trường                 |
+| PUT    | `/active`                         | Chuyển môi trường đang dùng                |
+| POST   | `/test-connection`                | Đăng nhập thử                              |
+| GET    | `/templates?environment=`         | Mẫu chữ ký trên EasySign                   |
+| POST   | `/certificates`                   | Thêm chứng thư (kiểm tra serial + PIN)     |
+| PUT    | `/certificates/:id`               | Sửa tên / PIN / mẫu / người được ký / bật tắt |
+| POST   | `/certificates/:id/test-sign`     | Ký thử trang mẫu, trả PDF                  |
+| GET    | `/trusted-roots`                  | Chứng thư gốc tin cậy                      |
+| POST   | `/trusted-roots`                  | Thêm gốc (multipart `file`, .cer/.crt)    |
+| DELETE | `/trusted-roots/:id`              | Bỏ gốc                                     |
+
+Bán hàng — `/api/sales-signing`:
+
+| Method | Đường dẫn | Quyền | Chức năng |
+| --- | --- | --- | --- |
+| GET | `/meta` | `sales.view` | Loại chứng từ, môi trường, chứng thư mình được ký |
+| GET | `/items?tab=pending|signed|cancelled` | `sales.view` | Danh sách (lọc loại, khách, số chứng từ, kỳ chứng từ `dateFrom/dateTo`, `buyer=none|signed|review`) |
+| POST | `/queue` | `sales.view` | `{ items: [{ type, params }], signNow? }` — "In (KS)" |
+| POST | `/queue/orders` | `sales.view` | Như hộp in đơn theo khách (lọc / `ids`), mỗi đơn đã duyệt một bản |
+| POST | `/sign` | `sales.sign` | `{ ids, certificateId, otpCode? }` |
+| POST | `/cancel` | `sales.view` | Bỏ dòng chờ ký |
+| GET | `/items/:id/preview` · `/items/:id/pdf` | `sales.view` | Bản xem trước / file đã ký (từ Drive) |
+| POST | `/zip` | `sales.view` | `{ ids }` hoặc `{ filter }` (tối đa 500) → ZIP, mỗi khách một thư mục |
+| POST | `/intake` | `sales.update` / `sales.sign` | Multipart `files` (PDF/ZIP/RAR, ≤ 50 file) → kết quả từng file |
+| GET | `/source?type&key` | `sales.view` | Mọi bản ký của một chứng từ (hộp thoại trên chi tiết đơn) |
+| POST | `/source/buyer-upload?type&key` | `sales.update` / `sales.sign` | Multipart `file`: bản khách đã ký |
+| POST | `/items/:id/review` | `sales.sign` | `{ accept, note }` cho bản "cần xem lại" |
+
+Tự ký file — `/api/signing/files` (chỉ cần đăng nhập):
+
+| Method | Đường dẫn | Chức năng |
+| --- | --- | --- |
+| GET | `/meta` | Môi trường + chứng thư mình được ký |
+| POST | `/sign` | Multipart `file` + `certificateId, page, x, y, width, height, otpCode?` (point PDF, gốc dưới-trái) |
+
+Thêm loại chứng từ khác: viết một `SignableProvider` (`resolve(params)` trả mã băm, tiêu đề, số chứng từ, thư
+mục Drive và hàm dựng PDF có ô ký — gọi `render…Html(data, content, { signature: true })`), đăng ký bằng
+`DocumentSigningService.register()`.
+
+## Kiểm tra
 
 ```powershell
-npm test -- --runInBand src/modules/document-signing src/modules/sales/sales-order-signing.spec.ts
-node scripts/check-document-signing-db.cjs
-node scripts/check-vnpt-plugin.cjs
+npm test -- --runInBand src/modules/document-signing src/modules/sales/signing
 ```
 
-Bài DB chạy trên database đang cấu hình nhưng luôn rollback mọi bản ghi thử. Bài
-plugin dùng WebSocket giả lập, đọc mã adapter ở repo frontend bên cạnh; không gọi
-USB token hoặc dịch vụ VNPT thực tế.
+Test dùng bản ký thật lấy từ EasySign demo trên trang PDF tự tạo (`__fixtures__/`): bản bên bán, và chính
+bản đó được ký thêm lần nữa để giả bản khách ký. Không gọi mạng, không ghi Drive.

@@ -1,6 +1,8 @@
 import { Body, Controller, Get, Param, Post, Query, Req, Res, UseGuards } from '@nestjs/common'
 import type { Request, Response } from 'express'
 import { SalesConsignmentStatementService } from './sales-consignment-statement.service'
+import { DocumentCheckService } from './document-check/document-check.service'
+import { sessionUserId } from 'src/modules/document-signing/signing-settings.controller'
 import { ConsignmentStatementBatchQueryDto, ConsignmentStatementListQueryDto, ConsignmentStatementQueryDto } from './dto/consignment-statement.dto'
 import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
 import { PermissionsGuard } from 'src/common/auth/permissions.guard'
@@ -127,6 +129,7 @@ export class SalesCustomerStockController {
     constructor(
         private readonly service: SalesLotService,
         private readonly statement: SalesConsignmentStatementService,
+        private readonly documentCheck: DocumentCheckService,
     ) {}
 
     /** Commercial stock each customer still holds, per product. */
@@ -146,9 +149,13 @@ export class SalesCustomerStockController {
     /** In gộp bảng kê của nhiều khách vào một file PDF. */
     @Get('statements.pdf')
     @RequirePermissions(PERMISSIONS.sales.view)
-    async consignmentStatementsPdf(@Query() query: ConsignmentStatementBatchQueryDto, @Res() res: Response) {
+    async consignmentStatementsPdf(@Query() query: ConsignmentStatementBatchQueryDto, @Req() req: Request, @Res() res: Response) {
         const customerPartyIds = query.customerPartyIds.split(',').map((id) => id.trim()).filter(Boolean)
-        const { buffer, fileName } = await this.statement.renderBatchPdf({ ...query, customerPartyIds })
+        const { buffer, fileName } = await this.documentCheck.paperPrint(
+            customerPartyIds.map((id) => ({ sourceType: 'CONSIGNMENT_STATEMENT' as const, sourceKey: `${id}:${query.month}` })),
+            { userId: sessionUserId(req), reason: query.reason, note: query.note },
+            (decorate) => this.statement.renderBatchPdf({ ...query, customerPartyIds }, decorate),
+        )
         res.setHeader('Content-Type', 'application/pdf')
         res.setHeader('Content-Disposition', `inline; filename="${fileName}"`)
         res.end(buffer)
@@ -164,8 +171,13 @@ export class SalesCustomerStockController {
     /** Bảng kê giao nhận kiêm đối chiếu hàng gửi theo tháng, bản PDF để in và ký. */
     @Get('statement.pdf')
     @RequirePermissions(PERMISSIONS.sales.view)
-    async consignmentStatementPdf(@Query() query: ConsignmentStatementQueryDto, @Res() res: Response) {
-        const { buffer, fileName } = await this.statement.renderPdf(query)
+    async consignmentStatementPdf(@Query() query: ConsignmentStatementQueryDto, @Req() req: Request, @Res() res: Response) {
+        // In giấy: ghi lần in, bảng kê đã in / đã gửi khách phải có lý do in lại (Theo dõi chứng từ).
+        const { buffer, fileName } = await this.documentCheck.paperPrint(
+            [{ sourceType: 'CONSIGNMENT_STATEMENT', sourceKey: `${query.customerPartyId}:${query.month}` }],
+            { userId: sessionUserId(req), reason: query.reason, note: query.note },
+            (decorate) => this.statement.renderPdf(query, decorate),
+        )
         res.setHeader('Content-Type', 'application/pdf')
         res.setHeader('Content-Disposition', `inline; filename="${fileName}"`)
         res.end(buffer)

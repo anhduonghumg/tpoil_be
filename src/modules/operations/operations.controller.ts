@@ -50,6 +50,7 @@ import {
     WarehouseOwnerType,
     WarehouseReservationStatus,
     DailyStockReportQueryDto,
+    WarehouseTankDetailsQueryDto,
 } from './dto/operations.dto'
 import { OperationsDashboardService } from './operations-dashboard.service'
 import { WarehouseDashboardService } from './warehouse-dashboard.service'
@@ -57,6 +58,7 @@ import { RoadOperationsService } from './road-operations.service'
 import { ShipCharterService } from './ship-charter.service'
 import { WarehouseOperationsService } from './warehouse-operations.service'
 import { DailyStockReportService } from './daily-stock-report.service'
+import { WarehouseTanksService } from './warehouse-tanks.service'
 import { renderDailyStockReportWorkbook } from './daily-stock-report.workbook'
 
 /**
@@ -85,6 +87,7 @@ export class OperationsController {
         private readonly warehouse: WarehouseOperationsService,
         private readonly road: RoadOperationsService,
         private readonly dailyStockReport: DailyStockReportService,
+        private readonly tanks: WarehouseTanksService,
     ) {}
 
     @Get('dashboard')
@@ -95,6 +98,18 @@ export class OperationsController {
     @Get('warehouse-dashboard')
     getWarehouseDashboard(@Query('warehouseId') warehouseId?: string) {
         return this.warehouseDashboard.get(warehouseId)
+    }
+
+    /** Bồn kho: mỗi kho một bồn, chia theo mặt hàng và trạng thái tồn. */
+    @Get('warehouse-tanks')
+    getWarehouseTanks() {
+        return this.tanks.overview()
+    }
+
+    /** Lô, đơn, khách đứng sau con số trên một bồn. */
+    @Get('warehouse-tanks/details')
+    getWarehouseTankDetails(@Query() q: WarehouseTankDetailsQueryDto, @Req() req: Request) {
+        return this.tanks.details({ ...q, permissions: actorFrom(req).permissions ?? [] })
     }
 
     /** Báo cáo tồn hằng ngày cho sếp — bản xem trước trên màn hình. */

@@ -1,9 +1,9 @@
+import { PLAN_SUMMARY_INCLUDE } from 'src/modules/purchases/commercial-payments/payment-request-status';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import {
   CommercialLotWithdrawalStatus,
   GoodsReceiptStatus,
   MasterStatus,
-  PayableOpenItemStatus,
   Prisma,
   PurchaseOrderStatus,
   PurchaseOrderType,
@@ -54,6 +54,7 @@ const detailInclude = Prisma.validator<Prisma.PurchaseOrderInclude>()({
   termPaymentRequests: {
     orderBy: { createdAt: 'desc' },
     include: {
+      plan: PLAN_SUMMARY_INCLUDE,
       supplierInvoice: { select: { id: true, invoiceNo: true, invoiceDate: true } },
       payments: {
         orderBy: { paidAt: 'desc' },
@@ -118,7 +119,7 @@ export class CommercialLotsService {
       withdrawnQty,
       /** Còn phải rút theo số đặt (kể cả phần chưa có hóa đơn). */
       remainingToWithdraw: Math.max(orderedQty - withdrawnQty, 0),
-      /** Đã có hóa đơn nhưng chưa rút: phần rút được khi hóa đơn đã trả đủ. */
+      /** Đã có hóa đơn nhưng chưa rút: không phụ thuộc tình trạng thanh toán. */
       withdrawableQty: Math.max(invoicedQty - withdrawnQty, 0),
       /** Chưa có hóa đơn. */
       uninvoicedQty: Math.max(orderedQty - invoicedQty, 0),
@@ -138,8 +139,8 @@ export class CommercialLotsService {
   }
 
   /**
-   * Thứ tự bước: Duyệt → Thanh toán → Hóa đơn → Rút lô. Phần nào đã có hóa đơn và đã trả đủ thì
-   * rút được ngay, nên "Sẵn sàng rút / Đang rút" ưu tiên hơn các bước đang dở của phần còn lại.
+   * Hàng và tiền chạy riêng sau duyệt: phần đã có hóa đơn được rút dù còn công nợ.
+   * Chỉ hoàn tất hồ sơ khi đã rút đủ và thanh toán đủ; hết hàng vẫn theo dõi khoản nợ.
    */
   private lifecycle(order: any) {
     if (order.status === PurchaseOrderStatus.CANCELLED) return 'CANCELLED';
@@ -148,20 +149,15 @@ export class CommercialLotsService {
     const postedInvoices = this.postedInvoices(order);
     const totals = this.quantityTotals(order);
     const payment = this.paymentTotals(order);
-    // Cùng điều kiện với tạo phiếu rút: mọi hóa đơn đã ghi sổ đều đã trả đủ.
-    const invoicesSettled =
-      postedInvoices.length > 0 &&
-      postedInvoices.every(
-        (invoice: any) => invoice.openItem?.status === PayableOpenItemStatus.SETTLED,
-      );
 
     if (
       postedInvoices.length > 0 &&
       totals.withdrawableQty <= 0 &&
-      totals.invoicedQty >= totals.orderedQty
+      totals.invoicedQty >= totals.orderedQty &&
+      payment.isPaid
     )
       return 'COMPLETED';
-    if (invoicesSettled && totals.withdrawableQty > 0)
+    if (postedInvoices.length > 0 && totals.withdrawableQty > 0)
       return totals.withdrawnQty > 0 ? 'WITHDRAWING' : 'READY_TO_WITHDRAW';
     if (!payment.isPaid) return 'PENDING_PAYMENT';
     if (totals.invoicedQty < totals.orderedQty) return 'PENDING_INVOICE';
@@ -218,13 +214,20 @@ export class CommercialLotsService {
       item.openTasks.some((task) => departments.includes(task.departmentKey));
     const isWithdraw = (item: (typeof items)[number]) =>
       item.lifecycle === 'READY_TO_WITHDRAW' || item.lifecycle === 'WITHDRAWING';
+    const isPendingPayment = (item: (typeof items)[number]) =>
+      item.status !== PurchaseOrderStatus.DRAFT &&
+      item.status !== PurchaseOrderStatus.CANCELLED &&
+      item.payment.outstandingAmount > 0;
     const counts: Record<string, number> = { ALL: items.length, MINE: items.filter(mine).length, WITHDRAW: items.filter(isWithdraw).length };
     for (const item of items) counts[item.lifecycle] = (counts[item.lifecycle] ?? 0) + 1;
+    // Một đơn có thể vừa còn nợ vừa rút được: hai nhóm theo dõi độc lập.
+    counts.PENDING_PAYMENT = items.filter(isPendingPayment).length;
 
     const matching = items.filter((item) => {
       if (!query.lifecycle || query.lifecycle === 'ALL') return true;
       if (query.lifecycle === 'MINE') return mine(item);
       if (query.lifecycle === 'WITHDRAW') return isWithdraw(item);
+      if (query.lifecycle === 'PENDING_PAYMENT') return isPendingPayment(item);
       return item.lifecycle === query.lifecycle;
     });
     return {
@@ -326,16 +329,6 @@ export class CommercialLotsService {
       if (!order) throw new BadRequestException('COMMERCIAL_LOT_PURCHASE_NOT_WITHDRAWABLE');
       if (!order.supplierInvoices.length)
         throw new BadRequestException('POSTED_SUPPLIER_INVOICE_REQUIRED');
-      if (
-        order.supplierInvoices.some(
-          (invoice) => invoice.openItem?.status !== PayableOpenItemStatus.SETTLED,
-        )
-      ) {
-        throw new BadRequestException({
-          code: 'LOT_PAYMENT_REQUIRED_BEFORE_WITHDRAWAL',
-          message: 'Đơn lô phải hoàn tất thanh toán trước khi xác nhận rút hàng.',
-        });
-      }
 
       const destinationWarehouseIds = Array.from(
         new Set(dto.lines.map((line) => line.destinationWarehouseId ?? dto.destinationWarehouseId)),

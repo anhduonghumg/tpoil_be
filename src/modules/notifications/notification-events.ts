@@ -15,6 +15,8 @@ export const PURCHASE_NOTIFICATION_EVENTS = {
     PAYMENT_SENT_TO_BANK: 'purchase.payment.sent_to_bank',
     /** Kế hoạch đã duyệt được mở lại để điều chỉnh: sự kiện lặng, đóng việc "Chi tiền" cũ. */
     PAYMENT_PLAN_REVISED: 'purchase.payment.plan_revised',
+    /** Ngân hàng sửa kế hoạch GĐ đã duyệt: giữ duyệt, chỉ báo GĐ + mua hàng đã đổi gì. */
+    PAYMENT_PLAN_CHANGED: 'purchase.payment.plan_changed',
     /** Quyết toán TERM: NCC phải hoàn tiền chênh lệch, ngân hàng theo dõi tiền về. */
     SETTLEMENT_REFUND_EXPECTED: 'purchase.settlement.refund_expected',
     SETTLEMENT_REFUND_RECEIVED: 'purchase.settlement.refund_received',
@@ -39,6 +41,18 @@ export const OPERATIONS_NOTIFICATION_EVENTS = {
     CHARTER_TERM_COSTS_ESTIMATED: 'operations.charter.term_costs_estimated',
     /** Đơn TERM có thuê tàu: vận hành hoàn thiện lệnh thuê tàu (chọn tàu, xác nhận, bảo hiểm, giám định). */
     CHARTER_TERM_SHIP_REQUIRED: 'operations.charter.term_ship_required',
+} as const
+
+/**
+ * Đề nghị thanh toán phí bảo hiểm hàng hóa (luồng "Chi khác" gắn nguồn bảo hiểm):
+ * Mua hàng/Vận hành lập → kế toán trưởng duyệt → ngân hàng chi + khớp sao kê.
+ */
+export const INSURANCE_PAYMENT_EVENTS = {
+    APPROVAL_REQUESTED: 'payment.insurance.approval_requested',
+    APPROVED: 'payment.insurance.approved',
+    REJECTED: 'payment.insurance.rejected',
+    BANK_RETURNED: 'payment.insurance.bank_returned',
+    PAID: 'payment.insurance.paid',
 } as const
 
 export type OperationsNotificationEvent =
@@ -67,6 +81,8 @@ export const SALES_NOTIFICATION_EVENTS = {
     WITHDRAWAL_REJECTED: 'sales.withdrawal.rejected',
     WITHDRAWAL_CANCELLED: 'sales.withdrawal.cancelled',
     RECEIVABLE_OVERDUE: 'sales.receivable.overdue',
+    /** Đơn lô có lịch thanh toán riêng vừa được duyệt: báo kế toán công nợ để theo dõi. */
+    LOT_PAYMENT_PLAN: 'sales.receivable.lot_payment_plan',
     INVOICE_ISSUED: 'sales.invoice.issued',
     INVOICE_ISSUE_FAILED: 'sales.invoice.issue_failed',
     INVOICE_CANCELLED: 'sales.invoice.cancelled',

@@ -1,3 +1,4 @@
+import { PAYABLE_REQUEST_STATUSES } from 'src/modules/purchases/commercial-payments/payment-request-status'
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
 import {
     BankTxnDirection,
@@ -118,8 +119,9 @@ export class BankCashPositionService {
     }
 
     /**
-     * Tiền sắp chi theo các đợt của kế hoạch thanh toán đã duyệt, đến hạn trong `days` ngày tới (gồm cả
-     * đợt đã quá hạn chưa chi). Đợt giải ngân tách riêng: tiền vay về rồi chuyển đi, không rút tiền sẵn có.
+     * Tiền sắp chi theo các đợt kế hoạch thanh toán của ngân hàng (duyệt hay chưa — kế hoạch là để GĐ thấy
+     * dòng tiền; bỏ kế hoạch bị GĐ trả lại), đến hạn trong `days` ngày tới (gồm cả đợt quá hạn chưa chi), của
+     * đề nghị còn chờ chi. Đợt giải ngân tách riêng: tiền vay về rồi chuyển đi, không rút tiền sẵn có.
      */
     private async upcomingPayments(accountIds: string[], until: Day) {
         const lines = await this.prisma.paymentRequestPlanLine.findMany({
@@ -128,8 +130,8 @@ export class BankCashPositionService {
                 status: { not: PaymentPlanLineStatus.PAID },
                 plannedDate: { lte: new Date(`${until}T00:00:00.000Z`) },
                 plan: {
-                    status: PaymentPlanStatus.APPROVED,
-                    paymentRequest: { status: { in: [TermPaymentRequestStatus.APPROVED, TermPaymentRequestStatus.PARTIALLY_PAID] } },
+                    status: { not: PaymentPlanStatus.REJECTED },
+                    paymentRequest: { status: { in: PAYABLE_REQUEST_STATUSES } },
                 },
             },
             select: {

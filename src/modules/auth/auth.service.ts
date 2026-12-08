@@ -5,6 +5,7 @@ import { AppException } from 'src/common/errors/app-exception'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { AuthSessionData } from 'src/common/auth/auth-session.types'
 import { RbacService } from '../rbac/rbac.service'
+import { recordAudit } from 'src/audit/audit-record'
 
 @Injectable()
 export class AuthService {
@@ -70,6 +71,36 @@ export class AuthService {
         }
 
         return user
+    }
+
+    /**
+     * Nhật ký hệ thống cho đăng nhập / đăng nhập sai / đăng xuất / đổi mật khẩu. Lỗi ghi không chặn đăng nhập.
+     * Đăng nhập sai mà tên đăng nhập có thật thì gắn vào tài khoản đó (xem được trong lịch sử tài khoản).
+     */
+    async auditAuth(
+        action: 'LOGIN' | 'LOGIN_FAILED' | 'LOGOUT' | 'PASSWORD_CHANGE',
+        p: { userId?: string | null; identifier?: string; ip?: string; ua?: string; path?: string },
+    ): Promise<void> {
+        try {
+            const idf = p.identifier?.trim()
+            const user = p.userId
+                ? await this.prisma.user.findUnique({ where: { id: p.userId }, select: { id: true, username: true, name: true } })
+                : idf
+                  ? await this.prisma.user.findFirst({ where: { OR: [{ email: idf }, { username: idf }] }, select: { id: true, username: true, name: true } })
+                  : null
+            await recordAudit(this.prisma, {
+                entityType: 'USER',
+                action,
+                entityId: user?.id ?? null,
+                entityCode: user?.username ?? idf ?? null,
+                entityName: user?.name ?? null,
+                actorId: action === 'LOGIN_FAILED' ? null : (p.userId ?? null),
+                summary: action === 'LOGIN_FAILED' ? (user ? 'Sai mật khẩu hoặc tài khoản bị khóa' : `Tên đăng nhập không tồn tại: ${idf ?? ''}`) : null,
+                request: { method: 'POST', path: p.path, ip: p.ip, ua: p.ua },
+            })
+        } catch (e: unknown) {
+            this.logger.warn({ msg: 'audit_auth_failed', action, err: e instanceof Error ? e.message : String(e) })
+        }
     }
 
     async recordAttempt(email: string, ok: boolean, username: string, ip?: string, ua?: string): Promise<void> {

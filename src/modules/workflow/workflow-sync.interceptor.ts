@@ -14,6 +14,15 @@ const LOT_ORDER = new RegExp(`/(?:purchase-orders|commercial-lot-purchases|comme
 const ORDER_CREATE = /\/purchase-orders\/?(\?|$)/i
 const SUPPLIER_INVOICE = new RegExp(`/supplier-invoices/(${UUID})`, 'i')
 const SUPPLIER_INVOICE_CREATE = /\/supplier-invoices\/?(\?|$)/i
+/** Hợp đồng (hộp việc Pháp chế): sửa / xóa hợp đồng, phụ lục, file đính kèm. */
+const CONTRACT = new RegExp(`/contracts/(${UUID})`, 'i')
+const CONTRACT_ANY = /\/(contracts|contract-attachments)(\/|\?|$)/i
+const CONTRACT_CREATE = /\/contracts\/?(\?|$)/i
+/** Bán hàng: đơn bán, yêu cầu rút lô có id ngay sau tiền tố; các màn khác (lệnh xuất, hóa đơn, công nợ...) soát lại hồ sơ bán hàng. */
+const SALES_ORDER = new RegExp(`/sales-(?:orders|lot-orders)/(${UUID})`, 'i')
+const SALES_WITHDRAWAL = new RegExp(`/sales-withdrawals/(${UUID})`, 'i')
+const SALES_ORDER_CREATE = /\/sales-orders\/?(\?|$)/i
+const SALES_ANY = /\/(sales-[a-z-]+|receivables|customer-receipts)(\/|\?|$)/i
 /** Các thao tác ở phòng khác có thể làm đổi bước của hồ sơ TERM / đơn lô. */
 const OTHER_PATHS = [/\/banking\//i, /\/ship-charter/i, /\/charter-orders/i, /\/goods-receipts/i, /\/purchase-orders\//i]
 
@@ -41,6 +50,19 @@ export class WorkflowSyncInterceptor implements NestInterceptor {
                 const b = body as Record<string, any> | null
                 return (b?.[key] ?? b?.data?.[key]) as string | undefined
             }
+            if (SALES_ANY.test(path)) {
+                const orderId = SALES_ORDER.exec(path)?.[1] ?? (SALES_ORDER_CREATE.test(path) ? field('id') : undefined)
+                const withdrawalId = SALES_WITHDRAWAL.exec(path)?.[1]
+                if (orderId || withdrawalId) this.sync.scheduleSales({ orderId, withdrawalId })
+                // Một thao tác có thể chạm nhiều chứng từ (duyệt hàng loạt, lệnh xuất, hóa đơn): soát thêm cả lượt bán hàng.
+                else this.sync.scheduleSales()
+                return
+            }
+            if (CONTRACT_ANY.test(path)) {
+                const b = body as Record<string, any> | null
+                const id = CONTRACT.exec(path)?.[1] ?? b?.contractId ?? b?.data?.contractId ?? (CONTRACT_CREATE.test(path) ? field('id') : undefined)
+                return this.sync.scheduleContract(id)
+            }
             // Vừa tạo đơn TERM / đơn mua lô: id nằm trong phản hồi.
             if (TERM_CREATE.test(path) || ORDER_CREATE.test(path)) {
                 const id = field('id')
@@ -67,6 +89,8 @@ export class WorkflowSyncInterceptor implements NestInterceptor {
             if (order) return this.sync.schedule(order)
             // Bảng kê chi, kế hoạch thanh toán, thuê tàu...: không rõ hồ sơ nào, soát lại cả lượt.
             if (OTHER_PATHS.some((re) => re.test(path))) this.sync.scheduleAll()
+            // Thu tiền khách khớp qua sao kê ngân hàng: công nợ đổi, soát lại việc thu tiền.
+            if (/\/banking\//i.test(path)) this.sync.scheduleSales()
         } catch {
             // Bỏ qua: vòng soát định kỳ sẽ đồng bộ lại.
         }

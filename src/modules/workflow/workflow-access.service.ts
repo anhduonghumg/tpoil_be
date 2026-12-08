@@ -7,7 +7,12 @@ import { WORKFLOW_DEPARTMENTS, type WorkflowDepartmentKey } from './workflow.typ
  * TP vận hành lo tàu/xe, việc kho (nhập kho, mở xuất) giao riêng cho Kho & Giám định (VH-KGD).
  */
 const ORG_DEPARTMENT_MAP: Record<string, WorkflowDepartmentKey[]> = {
+    'KD': ['PURCHASE', 'SALES'],
     'KD-MH': ['PURCHASE'],
+    'KD-BB': ['SALES'],
+    'KD-BL': ['SALES'],
+    'KD-BL-TH': ['SALES'],
+    'KD-BL-HP': ['SALES'],
     'TCKT': ['BANKING', 'ACCOUNTING'],
     'TCKT-NH': ['BANKING'],
     'TCKT-TH': ['ACCOUNTING'],
@@ -17,17 +22,22 @@ const ORG_DEPARTMENT_MAP: Record<string, WorkflowDepartmentKey[]> = {
     'VH-KGD': ['WAREHOUSE'],
     'VH-TX': ['OPERATIONS'],
     'BGD': ['EXECUTIVE'],
+    'PC': ['LEGAL'],
 }
 
 /** Tài khoản chưa gắn nhân viên/phòng ban thì suy ra phòng từ quyền nghiệp vụ. */
 const PERMISSION_MAP: [string, WorkflowDepartmentKey][] = [
     ['purchases.create', 'PURCHASE'],
     ['purchases.update', 'PURCHASE'],
+    ['sales.create', 'SALES'],
+    ['sales.update', 'SALES'],
     ['banking.create', 'BANKING'],
     ['banking.update', 'BANKING'],
     ['operations.warehouse.manage', 'WAREHOUSE'],
     ['operations.charter.manage', 'OPERATIONS'],
     ['purchases.payment_requests.approve', 'EXECUTIVE'],
+    // Chỉ pháp chế được xóa hợp đồng; sửa/tạo thì Kinh doanh, Mua hàng cũng có.
+    ['contracts.delete', 'LEGAL'],
 ]
 
 @Injectable()

@@ -1,7 +1,7 @@
 import { Injectable, NotFoundException } from '@nestjs/common'
 import { PriceBulletinStatus } from '@prisma/client'
-import * as puppeteer from 'puppeteer-core'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
+import { PdfRendererService } from 'src/infra/pdf/pdf-renderer.service'
 import { PRICE_NOTICE_WIDTH, renderPriceNoticeHtml } from './templates/price-notice.template'
 import { renderPriceDecisionHtml } from './templates/price-decision.template'
 import type { PriceDocData, PriceDocRow } from './templates/price-doc.types'
@@ -13,15 +13,14 @@ import {
     priceNoticeProductName,
 } from './templates/price-doc-products'
 
-const PDF_OPTIONS = {
-    format: 'A4' as const,
-    printBackground: true,
-    margin: { top: '8mm', right: '9mm', bottom: '6mm', left: '9mm' },
-}
+const DECISION_MARGIN = { top: '8mm', right: '9mm', bottom: '6mm', left: '9mm' }
 
 @Injectable()
 export class PriceBulletinPrintService {
-    constructor(private readonly prisma: PrismaService) {}
+    constructor(
+        private readonly prisma: PrismaService,
+        private readonly pdf: PdfRendererService,
+    ) {}
 
     /**
      * Gom dữ liệu để in: bảng giá này, cộng thêm bảng công bố liền TRƯỚC nó để tính giá cũ
@@ -118,33 +117,11 @@ export class PriceBulletinPrintService {
         }
     }
 
-    /** Một trình duyệt cho mỗi lần dựng; đóng trong `finally` để không rò tiến trình. */
-    private async withPage<T>(html: string, run: (page: puppeteer.Page) => Promise<T>) {
-        let browser: puppeteer.Browser | undefined
-        try {
-            // Cùng cách khởi chạy với bản in đơn bán: Chrome của máy chủ qua CHROME_PATH.
-            browser = await puppeteer.launch({
-                executablePath: process.env.CHROME_PATH,
-                headless: true,
-                args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'],
-            })
-            const page = await browser.newPage()
-            try {
-                await page.setContent(html, { waitUntil: 'networkidle0' })
-                return await run(page)
-            } finally {
-                await page.close()
-            }
-        } finally {
-            await browser?.close()
-        }
-    }
-
     /** Ảnh thông báo giá — dạng gửi Zalo/Facebook cho khách và đại lý. */
     async renderNoticePng(bulletinId: string) {
         const data = await this.buildPrintData(bulletinId)
         const html = renderPriceNoticeHtml(data)
-        const buffer = await this.withPage(html, async (page) => {
+        const buffer = await this.pdf.withPage(html, async (page) => {
             // deviceScaleFactor 2 để ảnh còn nét khi khách phóng to trên điện thoại.
             await page.setViewport({ width: PRICE_NOTICE_WIDTH, height: PRICE_NOTICE_WIDTH, deviceScaleFactor: 2 })
             // Font nhúng tải bất đồng bộ; chụp trước khi xong thì tiêu đề rơi về font hệ thống.
@@ -162,9 +139,7 @@ export class PriceBulletinPrintService {
     async renderDecisionPdf(bulletinId: string) {
         const data = await this.buildPrintData(bulletinId)
         const html = renderPriceDecisionHtml(data)
-        const buffer = await this.withPage(html, async (page) =>
-            Buffer.from(await page.pdf(PDF_OPTIONS)),
-        )
+        const buffer = await this.pdf.render([html], { margin: DECISION_MARGIN })
         return { buffer, data }
     }
 

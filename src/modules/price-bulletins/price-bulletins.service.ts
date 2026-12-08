@@ -105,16 +105,36 @@ export class PriceBulletinsService {
         }
     }
 
-    async list(q: { keyword?: string; status?: PriceBulletinStatus; page?: number; pageSize?: number }) {
+    async list(q: {
+        keyword?: string
+        status?: PriceBulletinStatus
+        page?: number
+        pageSize?: number
+        dateFrom?: string
+        dateTo?: string
+        productIds?: string[]
+        moitStatus?: 'SENT' | 'FAILED' | 'NOT_SENT'
+    }) {
         const page = q.page ?? 1
         const pageSize = q.pageSize ?? 50
         const keyword = (q.keyword ?? '').trim()
+        const productIds = q.productIds?.filter(Boolean) ?? []
+        // Ngày người dùng chọn là ngày Việt Nam: 00:00 +07:00, "đến" tính hết ngày đó.
+        const vnDay = (day: string) => new Date(`${day}T00:00:00+07:00`)
+        const effectiveFrom: Prisma.DateTimeFilter = {
+            ...(q.dateFrom ? { gte: vnDay(q.dateFrom) } : {}),
+            ...(q.dateTo ? { lt: new Date(vnDay(q.dateTo).getTime() + 24 * 3_600_000) } : {}),
+        }
 
         const where: Prisma.PriceBulletinWhereInput = {
             ...(q.status ? { status: q.status } : {}),
+            ...(q.moitStatus ? await this.moitStatusWhere(q.moitStatus) : {}),
+            ...(q.dateFrom || q.dateTo ? { effectiveFrom } : {}),
+            ...(productIds.length ? { items: { some: { productId: { in: productIds } } } } : {}),
             ...(keyword
                 ? {
                       OR: [
+                          { decisionNo: { contains: keyword, mode: 'insensitive' } },
                           { note: { contains: keyword, mode: 'insensitive' } },
                           { source: { contains: keyword, mode: 'insensitive' } },
                           { fileChecksum: { contains: keyword, mode: 'insensitive' } },
@@ -132,17 +152,44 @@ export class PriceBulletinsService {
                 take: pageSize,
                 include: {
                     items: {
+                        ...(productIds.length ? { where: { productId: { in: productIds } } } : {}),
                         include: {
                             product: { select: { id: true, code: true, name: true } },
                             region: { select: { id: true, code: true, name: true } },
                         },
                         orderBy: [{ productId: 'asc' }, { regionId: 'asc' }],
                     },
+                    // Lần gửi Bộ Công Thương gần nhất (cả lỗi) cho cột "Gửi Bộ" của danh sách.
+                    emailLogs: {
+                        orderBy: { createdAt: 'desc' },
+                        take: 1,
+                        select: { status: true, createdAt: true, error: true },
+                    },
                 },
             }),
         ])
 
         return { items, total, page, pageSize }
+    }
+
+    /**
+     * Lọc theo trạng thái gửi Bộ, cùng quy tắc với nhãn cột "Gửi Bộ": lần bấm gửi gần nhất lỗi thì là
+     * "Gửi lỗi" (kể cả trước đó đã gửi được); "Đã gửi" = đã gửi được và lần gần nhất không lỗi;
+     * "Chưa gửi" = bảng đã phát hành, chưa gửi được lần nào và cũng chưa từng bấm gửi lỗi.
+     */
+    private async moitStatusWhere(status: 'SENT' | 'FAILED' | 'NOT_SENT'): Promise<Prisma.PriceBulletinWhereInput> {
+        const rows = await this.prisma.$queryRaw<{ bulletinId: string }[]>`
+            SELECT "bulletinId" FROM (
+                SELECT DISTINCT ON ("bulletinId") "bulletinId", "status"
+                FROM "PriceBulletinEmailLog"
+                ORDER BY "bulletinId", "createdAt" DESC
+            ) last
+            WHERE last."status" = 'FAILED'
+        `
+        const failedIds = rows.map((r) => r.bulletinId)
+        if (status === 'FAILED') return { id: { in: failedIds } }
+        if (status === 'SENT') return { moitEmailSentAt: { not: null }, id: { notIn: failedIds } }
+        return { status: PriceBulletinStatus.PUBLISHED, moitEmailSentAt: null, id: { notIn: failedIds } }
     }
 
     async listPriceItems(dto: ListPriceItemsDto) {
@@ -632,6 +679,65 @@ export class PriceBulletinsService {
     }
         */
 
+    /**
+     * Đổi ngày tra giá thành thời điểm cụ thể.
+     *
+     * Đơn chỉ ghi ngày, còn bảng giá đổi giữa ngày (thường 15:00 thứ Năm). Chuỗi "YYYY-MM-DD"
+     * mà để `new Date()` tự đọc thì thành 00:00 UTC = 07:00 sáng VN, nên đơn ngày đổi giá luôn
+     * ra giá cũ kể cả khi bán buổi chiều. Ở đây ngày được hiểu theo lịch VN:
+     * - ngày hôm nay → giá tại lúc này (nhập sau giờ đổi thì ra giá mới);
+     * - ngày đã qua / tương lai → giá đầu ngày; nếu trong ngày có đổi giá thì kèm `dayChange`
+     *   để màn hình cho người nhập chọn trước/sau giờ đổi.
+     * Chuỗi có giờ đầy đủ thì dùng nguyên thời điểm đó.
+     */
+    private resolveQuoteMoment(onDate?: string): { on: Date; dayStart: Date; dayEnd: Date } {
+        const DAY_MS = 24 * 3600 * 1000
+        const VN_OFFSET_MS = 7 * 3600 * 1000
+        const now = new Date()
+        const vnDayStartOf = (d: Date) =>
+            new Date(Math.floor((d.getTime() + VN_OFFSET_MS) / DAY_MS) * DAY_MS - VN_OFFSET_MS)
+
+        const raw = (onDate ?? '').trim()
+        if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+            const dayStart = new Date(`${raw}T00:00:00+07:00`)
+            if (Number.isNaN(dayStart.getTime())) throw new BadRequestException('INVALID_ON_DATE')
+            const dayEnd = new Date(dayStart.getTime() + DAY_MS)
+            const on = now >= dayStart && now < dayEnd ? now : dayStart
+            return { on, dayStart, dayEnd }
+        }
+
+        const on = raw ? new Date(raw) : now
+        if (Number.isNaN(on.getTime())) throw new BadRequestException('INVALID_ON_DATE')
+        const dayStart = vnDayStartOf(on)
+        return { on, dayStart, dayEnd: new Date(dayStart.getTime() + DAY_MS) }
+    }
+
+    /** Giá đang hiệu lực của từng mặt hàng tại một thời điểm (bảng giá đã công bố). */
+    private async pricesAt(productIds: string[], regionId: string, on: Date) {
+        const rows = await this.prisma.priceBulletinItem.findMany({
+            where: {
+                productId: { in: productIds },
+                regionId,
+                bulletin: {
+                    is: {
+                        status: PriceBulletinStatus.PUBLISHED,
+                        effectiveFrom: { lte: on },
+                        OR: [{ effectiveTo: null }, { effectiveTo: { gt: on } }], // end exclusive
+                    },
+                },
+            },
+            orderBy: [{ bulletin: { effectiveFrom: 'desc' } }],
+            select: {
+                productId: true,
+                price: true,
+                bulletin: { select: { id: true, publishedAt: true, effectiveFrom: true, effectiveTo: true } },
+            },
+        })
+        const map = new Map<string, (typeof rows)[number]>()
+        for (const r of rows) if (!map.has(r.productId)) map.set(r.productId, r)
+        return map
+    }
+
     async quotePrice(args: { productId: string; regionCode: string; onDate?: string }) {
         const region = await this.prisma.priceRegion.findUnique({
             where: { code: args.regionCode },
@@ -639,8 +745,7 @@ export class PriceBulletinsService {
         })
         if (!region) throw new NotFoundException('PRICE_REGION_NOT_FOUND')
 
-        const on = args.onDate ? new Date(args.onDate) : new Date()
-        if (Number.isNaN(on.getTime())) throw new BadRequestException('INVALID_ON_DATE')
+        const { on } = this.resolveQuoteMoment(args.onDate)
 
         const row = await this.prisma.priceBulletinItem.findFirst({
             where: {
@@ -692,56 +797,42 @@ export class PriceBulletinsService {
         })
         if (!region) throw new NotFoundException('PRICE_REGION_NOT_FOUND')
 
-        const on = args.onDate ? new Date(args.onDate) : new Date()
-        if (Number.isNaN(on.getTime())) throw new BadRequestException('INVALID_ON_DATE')
+        const { on, dayStart, dayEnd } = this.resolveQuoteMoment(args.onDate)
+        const productIds = [...new Set(args.productIds)]
+        const priceMap = await this.pricesAt(productIds, region.id, on)
 
-        const rows = await this.prisma.priceBulletinItem.findMany({
-            where: {
-                productId: { in: args.productIds },
-                regionId: region.id,
-                bulletin: {
-                    is: {
-                        status: PriceBulletinStatus.PUBLISHED,
-                        effectiveFrom: { lte: on },
-                        OR: [{ effectiveTo: null }, { effectiveTo: { gt: on } }],
-                    },
-                },
-            },
-            orderBy: [{ bulletin: { effectiveFrom: 'desc' } }],
-            select: {
-                productId: true,
-                price: true,
-                bulletin: {
-                    select: {
-                        id: true,
-                        publishedAt: true,
-                        effectiveFrom: true,
-                        effectiveTo: true,
-                    },
-                },
-            },
+        // Ngày có đổi giá: lấy giá đầu ngày và giá sau lần đổi cuối cùng trong ngày.
+        const lastChange = await this.prisma.priceBulletin.findFirst({
+            where: { status: PriceBulletinStatus.PUBLISHED, effectiveFrom: { gt: dayStart, lt: dayEnd } },
+            orderBy: { effectiveFrom: 'desc' },
+            select: { effectiveFrom: true },
         })
-
-        const priceMap = new Map<string, { price: Decimal; bulletin: any }>()
-        for (const r of rows) {
-            if (!priceMap.has(r.productId)) {
-                priceMap.set(r.productId, {
-                    price: r.price,
-                    bulletin: r.bulletin,
-                })
-            }
+        let beforeMap: typeof priceMap | null = null
+        let afterMap: typeof priceMap | null = null
+        if (lastChange) {
+            ;[beforeMap, afterMap] = await Promise.all([
+                this.pricesAt(productIds, region.id, dayStart),
+                this.pricesAt(productIds, region.id, lastChange.effectiveFrom),
+            ])
         }
 
-        const firstBulletin = rows[0]?.bulletin
+        const firstBulletin = priceMap.values().next().value?.bulletin
 
         return {
             ok: true,
             region: { code: region.code, name: region.name },
             bulletin: firstBulletin ?? null,
-            items: args.productIds.map((pid) => ({
-                productId: pid,
-                price: priceMap.get(pid)?.price ?? null,
-            })),
+            quotedAt: on,
+            items: args.productIds.map((pid) => {
+                const before = beforeMap?.get(pid)?.price ?? null
+                const after = afterMap?.get(pid)?.price ?? null
+                const changed = lastChange && before != null && after != null && !new Decimal(before).equals(after)
+                return {
+                    productId: pid,
+                    price: priceMap.get(pid)?.price ?? null,
+                    dayChange: changed ? { changeAt: lastChange.effectiveFrom, priceBefore: before, priceAfter: after } : null,
+                }
+            }),
         }
     }
 

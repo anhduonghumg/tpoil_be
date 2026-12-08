@@ -1,3 +1,4 @@
+import { AuditAction, AuditEntity } from 'src/audit/audit.decorator'
 import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, Res, UseGuards, UseInterceptors } from '@nestjs/common'
 import { ContractsService } from './contracts.service'
 import { ContractListQueryDto } from './dto/contract-list-query.dto'
@@ -35,6 +36,7 @@ export class ContractsController {
     }
 
     @Post('import')
+    @AuditAction('IMPORT')
     async importFromExcel(@Body() dto: ImportContractsDto, @Req() req: Request) {
         const result = await this.service.importFromExcel(dto)
         return success(result, 'OK', 200, getReqId(req))
@@ -79,6 +81,7 @@ export class ContractsController {
     }
 
     @Post('expiry-report/resend-email')
+    @AuditAction('SKIP')
     resendExpiryEmail(@Body() body: ContractExpiryEmailDto) {
         return this.service.sendContractExpiryEmail(body)
     }
@@ -94,6 +97,7 @@ export class ContractsController {
     }
 
     @Post('attachments')
+    @AuditAction('SKIP')
     createAttachment(@Body() dto: CreateContractAttachmentDto) {
         return this.service.createAttachment(dto)
     }

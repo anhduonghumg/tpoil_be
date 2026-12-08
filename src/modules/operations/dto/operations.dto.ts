@@ -611,6 +611,18 @@ export class UpsertCharterInsuranceDto {
     premiumAmount!: number
 
     @IsOptional()
+    @Type(() => Number)
+    @IsNumber()
+    @Min(0)
+    vatRate?: number
+
+    @IsOptional()
+    @Type(() => Number)
+    @IsNumber()
+    @Min(0)
+    vatAmount?: number
+
+    @IsOptional()
     @IsDateString()
     effectiveFrom?: string
 
@@ -1562,6 +1574,15 @@ export class ChangeVehicleDispatchStatusDto {
 }
 
 /** Báo cáo tồn kho hằng ngày: kỳ chi tiết theo ngày nghiệp vụ VN (YYYY-MM-DD). */
+export class WarehouseTankDetailsQueryDto {
+    @IsUUID()
+    warehouseId!: string
+
+    @IsOptional()
+    @IsUUID()
+    productId?: string
+}
+
 export class DailyStockReportQueryDto {
     @IsOptional()
     @IsDateString()

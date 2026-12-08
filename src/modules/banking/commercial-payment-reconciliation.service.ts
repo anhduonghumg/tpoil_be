@@ -1,4 +1,6 @@
+import { PAYABLE_REQUEST_STATUSES } from 'src/modules/purchases/commercial-payments/payment-request-status'
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
+import { auditLine, auditMoney, recordAudit } from 'src/audit/audit-record'
 import {
     BankTxnDirection,
     BankTxnMatchStatus,
@@ -95,17 +97,14 @@ export class CommercialPaymentReconciliationService {
                 confirmedBy: actorId ?? null,
             },
         })
-        await tx.auditLog.create({
-            data: {
-                moduleCode: 'BANKING',
-                action: 'COMMERCIAL_PAYMENT_RECONCILED',
-                entityId: reconciliation.id,
-                userId: actorId ?? null,
-                method: 'POST',
-                path: `/banking/transactions/${input.bankTransactionId}/commercial-reconciliations`,
-                statusCode: 200,
-                after: { bankTransactionId: input.bankTransactionId, paymentId: input.paymentId, amountVnd: input.amount.toString() },
-            },
+        await recordAudit(tx, {
+            entityType: 'BANK_RECONCILIATION',
+            action: 'COMMERCIAL_PAYMENT_RECONCILED',
+            entityId: reconciliation.id,
+            actorId,
+            summary: auditLine(auditMoney(input.amount), fullyMatched ? 'Khớp đủ giao dịch' : 'Khớp một phần'),
+            detail: { bankTransactionId: input.bankTransactionId, paymentId: input.paymentId, amountVnd: input.amount.toString() },
+            request: { method: 'POST', path: `/banking/transactions/${input.bankTransactionId}/commercial-reconciliations` },
         })
         return reconciliation
     }
@@ -161,47 +160,18 @@ export class CommercialPaymentReconciliationService {
             },
         })
         if (!request) throw new NotFoundException('COMMERCIAL_PAYMENT_REQUEST_NOT_FOUND')
-        const payableStatuses: TermPaymentRequestStatus[] = [
-            TermPaymentRequestStatus.APPROVED,
-            TermPaymentRequestStatus.BANK_VERIFIED,
-            TermPaymentRequestStatus.PARTIALLY_PAID,
-        ]
-        if (!payableStatuses.includes(request.status)) {
-            throw new BadRequestException({ code: 'COMMERCIAL_PAYMENT_REQUEST_NOT_READY_TO_PAY', message: 'Đề nghị chưa được duyệt nên chưa ghi nhận chi được.' })
+        if (!PAYABLE_REQUEST_STATUSES.includes(request.status)) {
+            throw new BadRequestException({ code: 'COMMERCIAL_PAYMENT_REQUEST_NOT_READY_TO_PAY', message: 'Đề nghị đã chi xong, bị trả lại hoặc đã hủy.' })
         }
         const requestRemaining = new Prisma.Decimal(request.amountVnd).minus(
             request.payments.reduce((sum, row) => sum.plus(row.amountVnd), new Prisma.Decimal(0)),
         )
         const txnRemaining = new Prisma.Decimal(preview.amount).minus(await this.matchedAmountOf(this.prisma, bankTransactionId))
 
-        // Đề nghị có kế hoạch: dòng sao kê phải ứng với một đợt chi từ đúng tài khoản này. Không chỉ
-        // định đợt thì lấy đợt còn dở khớp số tiền, không có thì lấy đợt còn dở sớm nhất.
-        let planLineId: string | undefined
-        let ceiling = requestRemaining
-        if (request.plan) {
-            const openLines = request.plan.lines
-                .filter((line) => line.bankAccountId === preview.bankAccountId)
-                .map((line) => ({
-                    id: line.id,
-                    remaining: new Prisma.Decimal(line.amountVnd).minus(
-                        request.payments
-                            .filter((row) => row.planLineId === line.id)
-                            .reduce((sum, row) => sum.plus(row.amountVnd), new Prisma.Decimal(0)),
-                    ),
-                }))
-                .filter((line) => line.remaining.greaterThan(0))
-            const line = dto.planLineId
-                ? openLines.find((item) => item.id === dto.planLineId)
-                : (openLines.find((item) => item.remaining.equals(txnRemaining)) ?? openLines[0])
-            if (!line) {
-                throw new BadRequestException({
-                    code: 'PAYMENT_PLAN_LINE_NOT_MATCHED',
-                    message: 'Kế hoạch thanh toán không có đợt nào còn dở chi từ tài khoản của dòng sao kê này.',
-                })
-            }
-            planLineId = line.id
-            ceiling = Prisma.Decimal.min(requestRemaining, line.remaining)
-        }
+        // Kế hoạch chỉ để biết: không bắt dòng sao kê đúng tài khoản / đúng số của đợt. Đợt (nếu chọn) chỉ để
+        // gắn lần chi cho "kế hoạch so với thực tế"; không chọn thì ghi nhận chi tự gắn đợt còn dở đầu tiên.
+        const planLineId = dto.planLineId && request.plan?.lines.some((line) => line.id === dto.planLineId) ? dto.planLineId : undefined
+        const ceiling = requestRemaining
         // Khớp một dòng sao kê với nhiều đợt: người dùng chia số tiền cho từng đợt.
         const wanted = dto.amountVnd ? new Prisma.Decimal(dto.amountVnd) : null
         const amount = wanted ? Prisma.Decimal.min(ceiling, txnRemaining, wanted) : Prisma.Decimal.min(ceiling, txnRemaining)
@@ -263,18 +233,19 @@ export class CommercialPaymentReconciliationService {
                     ...(matched.isZero() ? { confirmedAt: null, confirmedBy: null, counterpartyType: null, counterpartyId: null } : {}),
                 },
             })
-            await tx.auditLog.create({
-                data: {
-                    moduleCode: 'BANKING',
-                    action: 'COMMERCIAL_PAYMENT_RECONCILIATION_REVERSED',
-                    entityId: id,
-                    userId: actorId ?? null,
-                    method: 'POST',
-                    path: `/banking/commercial-reconciliations/${id}/reverse`,
-                    statusCode: 200,
-                    before: { bankTransactionId: reconciliation.bankTransactionId, paymentId: reconciliation.paymentId, amountVnd: reconciliation.amountVnd.toString() },
-                    after: { reversedAt: updated.reversedAt?.toISOString(), reversalReason: updated.reversalReason },
+            await recordAudit(tx, {
+                entityType: 'BANK_RECONCILIATION',
+                action: 'COMMERCIAL_PAYMENT_RECONCILIATION_REVERSED',
+                entityId: id,
+                actorId,
+                summary: auditLine(auditMoney(reconciliation.amountVnd), updated.reversalReason && `Lý do: ${updated.reversalReason}`),
+                detail: {
+                    bankTransactionId: reconciliation.bankTransactionId,
+                    paymentId: reconciliation.paymentId,
+                    amountVnd: reconciliation.amountVnd.toString(),
+                    reversalReason: updated.reversalReason,
                 },
+                request: { method: 'POST', path: `/banking/commercial-reconciliations/${id}/reverse` },
             })
             return updated
         })

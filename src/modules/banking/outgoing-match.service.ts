@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { auditLine, auditMoney, recordAudit } from 'src/audit/audit-record';
 import {
   BankTxnDirection,
   BankTxnMatchStatus,
@@ -6,6 +7,7 @@ import {
   GeneralPaymentRequestStatus,
   PaymentFundingSource,
   Prisma,
+  PaymentPlanLineStatus,
   PurchaseBizType,
   PurchaseOrderType,
   TermBankInstructionStatus,
@@ -26,6 +28,7 @@ import {
 import { CommercialPaymentReconciliationService } from './commercial-payment-reconciliation.service';
 import { GeneralPaymentRequestsService } from './general-payment-requests.service';
 import { TermPaymentBatchesService } from './term-payment-batches.service';
+import { PAYABLE_REQUEST_STATUSES } from '../purchases/commercial-payments/payment-request-status';
 
 /*
  * Khớp tiền ra trên sao kê với hồ sơ chi — một bộ máy cho mọi nguồn.
@@ -34,6 +37,7 @@ import { TermPaymentBatchesService } from './term-payment-batches.service';
  *   CP:<paymentId>              lần chi Mua TM đã ghi nhận, còn phần chưa khớp sao kê
  *   CL:<requestId>:<lineId|->   đợt Mua TM đã duyệt chưa ai ghi nhận chi → ghi nhận luôn từ sao kê
  *   TI:<itemId>                 dòng bảng kê TERM đã gửi ngân hàng
+ *   TR:<requestId>:<lineId|->   đề nghị TERM chưa vào bảng kê (ngân hàng chi trước) → tự lập bảng kê rồi khớp
  *   GP:<paymentId>              lần chi hồ sơ chi khác đã ghi nhận
  *   GR:<requestId>              hồ sơ chi khác đã duyệt chưa ghi nhận chi → ghi nhận luôn từ sao kê
  *
@@ -42,7 +46,7 @@ import { TermPaymentBatchesService } from './term-payment-batches.service';
  * chưa ghi nhận chi sẽ ghi nhận chi luôn (ngày và số tiền lấy từ sao kê).
  */
 
-export type TargetType = 'CP' | 'CL' | 'TI' | 'GP' | 'GR';
+export type TargetType = 'CP' | 'CL' | 'TI' | 'TR' | 'GP' | 'GR';
 export type OutgoingTarget = {
   key: string;
   type: TargetType;
@@ -98,7 +102,7 @@ const PENDING_STATUSES: BankTxnReconciliationStatus[] = [
   BankTxnReconciliationStatus.SUGGESTED,
   BankTxnReconciliationStatus.PARTIALLY_ALLOCATED,
 ];
-const TYPE_RANK: Record<TargetType, number> = { CP: 0, GP: 0, TI: 1, CL: 2, GR: 2 };
+const TYPE_RANK: Record<TargetType, number> = { CP: 0, GP: 0, TI: 1, CL: 2, TR: 2, GR: 2 };
 /** Phí chuyển tiền ngân hàng trừ chung vào lệnh (11.000, 22.000, 33.000… liên ngân hàng cao hơn). */
 export const FEE_TOLERANCE = 200_000;
 const fmtMoney = (value: number) => Math.round(value).toLocaleString('vi-VN');
@@ -414,17 +418,14 @@ export class OutgoingMatchService {
         },
       });
       await this.refreshStatus(tx, transactionId, actorId);
-      await tx.auditLog.create({
-        data: {
-          moduleCode: 'BANKING',
-          action: 'BANK_FEE_SPLIT',
-          entityId: adjustment.id,
-          userId: actorId ?? null,
-          method: 'POST',
-          path: `/banking/transactions/${transactionId}/outgoing-match`,
-          statusCode: 200,
-          after: { bankTransactionId: transactionId, amountVnd: String(amount), reason },
-        },
+      await recordAudit(tx, {
+        entityType: 'BANK_TXN',
+        action: 'BANK_FEE_SPLIT',
+        entityId: transactionId,
+        actorId,
+        summary: auditLine(`Phí ${auditMoney(amount)}`, reason && `Lý do: ${reason}`),
+        detail: { adjustmentId: adjustment.id, amountVnd: String(amount), reason },
+        request: { method: 'POST', path: `/banking/transactions/${transactionId}/outgoing-match` },
       });
       return adjustment;
     });
@@ -594,9 +595,6 @@ export class OutgoingMatchService {
     ]);
     const STAGE: Record<string, string> = {
       DRAFT: 'đề nghị còn nháp bên mua hàng',
-      PENDING_BANK_PLAN: 'đề nghị đang chờ lập kế hoạch',
-      DIRECTOR_REJECTED: 'GĐ trả lại kế hoạch, đang chờ lập lại',
-      PENDING_DIRECTOR_APPROVAL: 'đề nghị đang chờ GĐ duyệt',
       BANK_RETURNED: 'đề nghị đã trả lại mua hàng',
       PAID: 'đề nghị đã chi và khớp đủ',
       PENDING_APPROVAL: 'hồ sơ đang chờ GĐ duyệt',
@@ -609,17 +607,9 @@ export class OutgoingMatchService {
         .find(Boolean);
       if (order) {
         const statuses = order.termPaymentRequests.map((request) => request.status as string);
-        const termUnbatched =
-          order.bizType === PurchaseBizType.TERM &&
-          order.termPaymentRequests.some(
-            (request) =>
-              ['APPROVED', 'PARTIALLY_PAID'].includes(request.status) && !request.batchItems.length,
-          );
         const reason = !statuses.length
           ? 'chưa có đề nghị thanh toán'
-          : termUnbatched
-            ? 'đã duyệt nhưng chưa lập bảng kê — lập bảng kê ở Chi tiền rồi khớp'
-            : (STAGE[
+          : (STAGE[
                 statuses.find((status) => STAGE[status] && status !== 'PAID') ?? statuses[0]
               ] ?? 'không còn đợt nào chờ chi từ tài khoản này');
         result.set(row.id, `Đơn ${order.orderNo}: ${reason}`);
@@ -668,6 +658,8 @@ export class OutgoingMatchService {
         } as any);
         return this.term.confirmItemPaid(item.batchId, a);
       }
+      case 'TR':
+        return this.applyTermRequest(transactionId, a, b, amount, note);
       case 'GP':
         if (Math.abs(amount - target.remaining) >= 0.5) {
           throw new BadRequestException({
@@ -678,6 +670,52 @@ export class OutgoingMatchService {
         return this.general.reconcile(transactionId, { paymentId: a, note } as any, actorId);
       case 'GR':
         return this.general.recordFromStatement(a, transactionId, amount, note, actorId);
+    }
+  }
+
+  /**
+   * Ngân hàng đã chi đề nghị TERM mà chưa lập bảng kê (sao kê có trước): tự lập bảng kê từ đợt được chọn
+   * (hoặc mọi đợt còn chờ / cả đề nghị), chi từ tài khoản của dòng sao kê, đánh dấu đã gửi, rồi khớp dòng
+   * sao kê lần lượt vào các dòng bảng kê.
+   */
+  private async applyTermRequest(transactionId: string, requestId: string, lineKey: string | undefined, amount: number, note: string | undefined) {
+    const txn = await this.prisma.bankTransaction.findUnique({ where: { id: transactionId }, select: { bankAccountId: true, txnDate: true } });
+    if (!txn) throw new NotFoundException('BANK_TRANSACTION_NOT_FOUND');
+    const request = await this.prisma.purchaseTermPaymentRequest.findUnique({
+      where: { id: requestId },
+      select: {
+        requestNo: true,
+        plan: {
+          select: {
+            lines: {
+              where: {
+                status: { not: PaymentPlanLineStatus.PAID },
+                batchItems: { none: { status: { notIn: [TermPaymentBatchItemStatus.CANCELLED, TermPaymentBatchItemStatus.FAILED] } } },
+              },
+              orderBy: [{ sortOrder: 'asc' }, { plannedDate: 'asc' }],
+              select: { id: true },
+            },
+          },
+        },
+      },
+    });
+    if (!request) throw new NotFoundException('PAYMENT_REQUEST_NOT_FOUND');
+    const openLines = request.plan?.lines.map((line) => line.id) ?? [];
+    const planLineIds = lineKey && lineKey !== '-' ? [lineKey] : openLines;
+    const batch = await this.term.createBatch({
+      ...(planLineIds.length ? { planLineIds } : { paymentRequestIds: [requestId] }),
+      bankAccountId: txn.bankAccountId,
+      batchDate: txn.txnDate.toISOString().slice(0, 10),
+      note: `Tự lập khi khớp sao kê ${request.requestNo}`,
+    } as any);
+    await this.term.markSent(batch.id);
+    let left = amount;
+    for (const item of batch.items) {
+      if (left <= 0.5) break;
+      const portion = Math.min(left, n(item.amountVnd));
+      await this.term.matchItem(batch.id, item.id, { bankTransactionId: transactionId, paidAmountVnd: portion, note } as any);
+      await this.term.confirmItemPaid(batch.id, item.id);
+      left -= portion;
     }
   }
 
@@ -987,12 +1025,9 @@ export class OutgoingMatchService {
 
   /** Mọi hồ sơ chi còn chờ khớp sao kê, của mọi nguồn. */
   private async openTargets(): Promise<OutgoingTarget[]> {
-    const payable: TermPaymentRequestStatus[] = [
-      TermPaymentRequestStatus.APPROVED,
-      TermPaymentRequestStatus.BANK_VERIFIED,
-      TermPaymentRequestStatus.PARTIALLY_PAID,
-    ];
-    const [commercial, termItems, generalRequests] = await Promise.all([
+    // Kế hoạch thanh toán chỉ để biết: đề nghị còn chờ chi là đích khớp, có kế hoạch / đã duyệt hay chưa.
+    const payable: TermPaymentRequestStatus[] = PAYABLE_REQUEST_STATUSES;
+    const [commercial, termItems, generalRequests, termRequests] = await Promise.all([
       this.prisma.purchaseTermPaymentRequest.findMany({
         where: {
           purchaseOrder: { bizType: PurchaseBizType.COMMERCIAL },
@@ -1129,6 +1164,35 @@ export class OutgoingMatchService {
           },
         },
       }),
+      this.prisma.purchaseTermPaymentRequest.findMany({
+        where: { purchaseOrder: { bizType: PurchaseBizType.TERM }, status: { in: payable } },
+        select: {
+          id: true,
+          requestNo: true,
+          amountVnd: true,
+          paymentDeadline: true,
+          supplierName: true,
+          beneficiaryAccountNo: true,
+          purchaseOrder: {
+            select: {
+              orderNo: true,
+              supplier: { select: { code: true, name: true, bankAccounts: { where: { isActive: true }, select: { accountNo: true } } } },
+            },
+          },
+          batchItems: {
+            where: { status: { notIn: [TermPaymentBatchItemStatus.CANCELLED, TermPaymentBatchItemStatus.FAILED] } },
+            select: { planLineId: true, amountVnd: true },
+          },
+          plan: {
+            select: {
+              lines: {
+                orderBy: [{ sortOrder: 'asc' }, { plannedDate: 'asc' }],
+                select: { id: true, amountVnd: true, plannedDate: true, status: true, beneficiaryAccountNo: true },
+              },
+            },
+          },
+        },
+      }),
     ]);
 
     const targets: OutgoingTarget[] = [];
@@ -1179,14 +1243,22 @@ export class OutgoingMatchService {
         request.payments
           .filter((payment) => (lineId ? payment.planLineId === lineId : true))
           .reduce((sum, payment) => sum + n(payment.amountVnd), 0);
+      const openLineCount = lines.filter((line) => n(line.amountVnd) - paidOf(line.id) > 0.5).length;
       const segments = lines.length
-        ? lines.map((line) => ({
-            lineId: line.id as string | null,
-            amount: n(line.amountVnd),
-            date: line.plannedDate as Date | null,
-            accountId: line.bankAccountId as string | null,
-            beneficiary: line.beneficiaryAccountNo,
-          }))
+        ? [
+            ...lines.map((line) => ({
+              lineId: line.id as string | null,
+              amount: n(line.amountVnd),
+              date: line.plannedDate as Date | null,
+              // Tài khoản trong kế hoạch chỉ là dự kiến: chi từ tài khoản khác vẫn khớp được.
+              accountId: null as string | null,
+              beneficiary: line.beneficiaryAccountNo,
+            })),
+            // Kế hoạch chia nhiều đợt nhưng ngân hàng chi một lần: khớp cả phần còn lại của đề nghị.
+            ...(openLineCount > 1
+              ? [{ lineId: null as string | null, amount: n(request.amountVnd), date: request.paymentDeadline, accountId: null as string | null, beneficiary: request.beneficiaryAccountNo }]
+              : []),
+          ]
         : [
             {
               lineId: null,
@@ -1205,7 +1277,7 @@ export class OutgoingMatchService {
           key: `CL:${request.id}:${segment.lineId ?? '-'}`,
           type: 'CL',
           title: order.orderNo,
-          subtitle: `${lineNo ? `Đợt ${lineNo}/${lines.length} · ` : ''}chưa ghi nhận chi · ${request.requestNo}`,
+          subtitle: `${lineNo ? `Đợt ${lineNo}/${lines.length} · ` : lines.length ? 'Cả đề nghị · ' : ''}chưa ghi nhận chi · ${request.requestNo}`,
           lineNo,
           remaining,
           sourceAccountId: segment.accountId,
@@ -1244,6 +1316,50 @@ export class OutgoingMatchService {
         recorded: true,
         hasUnc: item.batch.files.length > 0,
       });
+    }
+    for (const request of termRequests) {
+      const order = request.purchaseOrder;
+      const supplierAccounts = order.supplier.bankAccounts.map((account) => digits(account.accountNo)).filter(Boolean);
+      const activeItems = request.batchItems;
+      const lines = request.plan?.lines ?? [];
+      const base = {
+        type: 'TR' as const,
+        source: 'TERM' as const,
+        title: order.orderNo,
+        orderNo: order.orderNo,
+        requestNo: request.requestNo,
+        partyCode: order.supplier.code,
+        partyName: order.supplier.name || request.supplierName,
+        sourceAccountId: null,
+        recorded: false,
+      };
+      const openLines = lines.filter((line) => line.status !== PaymentPlanLineStatus.PAID && !activeItems.some((item) => item.planLineId === line.id));
+      openLines.forEach((line) => {
+        targets.push({
+          ...base,
+          key: `TR:${request.id}:${line.id}`,
+          subtitle: `Đợt ${lines.indexOf(line) + 1}/${lines.length} · chưa lập bảng kê · ${request.requestNo}`,
+          lineNo: lines.indexOf(line) + 1,
+          remaining: n(line.amountVnd),
+          beneficiaryAccountNos: uniq([digits(line.beneficiaryAccountNo), digits(request.beneficiaryAccountNo), ...supplierAccounts]),
+          dueDate: line.plannedDate,
+        });
+      });
+      // Cả đề nghị: chưa có kế hoạch, hoặc kế hoạch còn nhiều đợt chờ mà ngân hàng chi một lần.
+      const wholeRemaining = lines.length
+        ? openLines.reduce((sum, line) => sum + n(line.amountVnd), 0)
+        : n(request.amountVnd) - activeItems.reduce((sum, item) => sum + n(item.amountVnd), 0);
+      if ((lines.length ? openLines.length > 1 : !activeItems.length) && wholeRemaining > 0.5) {
+        targets.push({
+          ...base,
+          key: `TR:${request.id}:-`,
+          subtitle: `${lines.length ? 'Các đợt còn chờ' : 'Cả đề nghị'} · chưa lập bảng kê · ${request.requestNo}`,
+          lineNo: null,
+          remaining: wholeRemaining,
+          beneficiaryAccountNos: uniq([digits(request.beneficiaryAccountNo), ...supplierAccounts]),
+          dueDate: request.paymentDeadline,
+        });
+      }
     }
     for (const request of generalRequests) {
       const base = {

@@ -43,7 +43,7 @@ export class CustomersController {
 
     @Post()
     async create(@Body() dto: CreateCustomerDto, @Req() req: Request) {
-        const rs = await this.customersService.create(dto)
+        const rs = await this.customersService.create(dto, ((req as any).session?.auth?.userId as string | undefined) ?? null)
         return success(rs, 'Created', 201, getReqId(req))
     }
 
@@ -65,9 +65,23 @@ export class CustomersController {
         return success(rs, 'OK', 200, getReqId(req))
     }
 
+    /** Lịch sử người phụ trách (kinh doanh, kế toán, chứng từ, pháp chế) theo ngày áp dụng, mới nhất trước. */
+    @Get(':id/owner-history')
+    async ownerHistory(@Param('id') id: string, @Req() req: Request) {
+        const rs = await this.customersService.ownerHistory(id)
+        return success(rs, 'OK', 200, getReqId(req))
+    }
+
+    /** Hủy một dòng lịch sử người phụ trách nhập nhầm (bắt buộc lý do). */
+    @Post(':id/owner-history/:changeId/cancel')
+    async cancelOwnerChange(@Param('id') id: string, @Param('changeId') changeId: string, @Body() body: { reason?: string }, @Req() req: Request) {
+        const rs = await this.customersService.cancelOwnerChange(id, changeId, String(body?.reason ?? ''), ((req as any).session?.auth?.userId as string | undefined) ?? null)
+        return success(rs, 'Cancelled', 200, getReqId(req))
+    }
+
     @Patch(':id')
     async update(@Param('id') id: string, @Body() dto: UpdateCustomerDto, @Req() req: Request) {
-        const rs = await this.customersService.update(id, dto)
+        const rs = await this.customersService.update(id, dto, ((req as any).session?.auth?.userId as string | undefined) ?? null)
         return success(rs, 'Updated', 200, getReqId(req))
     }
 

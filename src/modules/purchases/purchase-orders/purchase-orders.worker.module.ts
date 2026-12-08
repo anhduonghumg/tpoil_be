@@ -8,9 +8,10 @@ import { BackgroundJobsModule } from 'src/modules/background-jobs/background-job
 import { JobArtifactsModule } from 'src/modules/job-artifacts/job-artifacts.module'
 import { ContractCheckService } from './contract-check.service'
 import { PartyMerchantService } from 'src/modules/customers/party-merchant.service'
+import { PurchaseOrderTemplatesModule } from 'src/modules/purchases/order-templates/purchase-order-templates.module'
 
 @Module({
-    imports: [PrismaModule, BackgroundJobsModule, JobArtifactsModule, QueueModule],
+    imports: [PrismaModule, BackgroundJobsModule, JobArtifactsModule, QueueModule, PurchaseOrderTemplatesModule],
     providers: [PurchaseOrdersService, PurchaseOrderPrintProcessor, PurchaseOrdersWorker, ContractCheckService, PartyMerchantService],
 })
 export class PurchaseOrdersWorkerModule {}

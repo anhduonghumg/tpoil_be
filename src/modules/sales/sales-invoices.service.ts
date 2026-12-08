@@ -20,13 +20,16 @@ import {
     SalesWithdrawalStatus,
     SalesReconciliationStatus,
     SupplierInvoiceStatus,
+    VatRateKind,
 } from '@prisma/client'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { DEFAULT_ADJUST_REPLACE_REASON, isValidAdjustReplaceReason } from 'src/infra/misa/adjust-replace-reasons'
 import {
+    MISA_SIGN_TYPES,
     MisaAdjustmentReference,
     MisaClientService,
     isRetryableMisaError,
+    sealSecret,
     vatRateName,
 } from 'src/infra/misa/misa-client.service'
 import { NotificationOutboxService } from 'src/modules/notifications/notification-outbox.service'
@@ -149,7 +152,7 @@ type InvoiceDraftLine = {
 }
 
 /** Phần của một dòng thuế mà bước lập hóa đơn cần tới. */
-type VatRateSource = { rate: Prisma.Decimal; isExempt: boolean }
+type VatRateSource = { rate: Prisma.Decimal; isExempt: boolean; kind?: VatRateKind }
 
 /** Dòng thuế đã chọn trên dòng đơn bán, đúng phần mà bước lập hóa đơn cần. */
 type OrderLineVat = {
@@ -158,7 +161,7 @@ type OrderLineVat = {
 }
 
 /** Chỉ những cột của VatRate mà bước lập hóa đơn dùng tới. */
-const VAT_RATE_SELECT = { select: { rate: true, isExempt: true } } as const
+const VAT_RATE_SELECT = { select: { rate: true, isExempt: true, kind: true } } as const
 
 /**
  * Thuế của một dòng hóa đơn.
@@ -170,7 +173,7 @@ const VAT_RATE_SELECT = { select: { rate: true, isExempt: true } } as const
  * Nhãn dựng bằng vatRateName để thuế suất lạ bị chặn ngay lúc dựng nháp, chứ không đợi
  * MISA từ chối sau khi đã tiêu mất một số hóa đơn.
  */
-function vatOf(orderLine: OrderLineVat, fallback: VatRateSource | null) {
+export function vatOf(orderLine: OrderLineVat, fallback: VatRateSource | null) {
     // Mặc định chỉ đỡ cho dòng KHÔNG nói gì về thuế. Dòng đã ghi sẵn con số thì giữ
     // nguyên con số đó — đơn cũ nhập tay không được đổi vì một cài đặt sau này.
     const vat = orderLine.vatRate ?? (orderLine.taxRate == null ? fallback : null)
@@ -178,6 +181,8 @@ function vatOf(orderLine: OrderLineVat, fallback: VatRateSource | null) {
         const rate = orderLine.taxRate == null ? null : new Prisma.Decimal(orderLine.taxRate)
         return { taxRate: rate, taxRateName: null as string | null }
     }
+    // KCT / KKKNT / KTPVDC / KTGTT: tiền thuế 0, nhãn hóa đơn đúng theo loại.
+    if (vat.kind && vat.kind !== VatRateKind.RATE) return { taxRate: null, taxRateName: vat.kind as string }
     if (vat.isExempt) return { taxRate: null, taxRateName: vatRateName(null) }
     // VatRate.rate lưu theo phần trăm (10.00), còn dòng đơn lưu theo phân số (0.1).
     const rate = new Prisma.Decimal(vat.rate).div(100)
@@ -346,7 +351,7 @@ export class SalesInvoicesService {
     private async defaultVat(db: Prisma.TransactionClient | PrismaService) {
         const config = await db.invoiceProviderConfig.findFirst({
             where: { active: true },
-            select: { defaultVatRate: { select: { rate: true, isExempt: true } } },
+            select: { defaultVatRate: { select: { rate: true, isExempt: true, kind: true } } },
         })
         return config?.defaultVatRate ?? null
     }
@@ -909,7 +914,9 @@ export class SalesInvoicesService {
             taxCode: string
             username: string
             password: string
-            appId: string
+            clientId: string
+            clientSecret: string
+            accessTokenExpiresAt: Date | null
             templateNo: string
             serial: string
             signType: number
@@ -922,18 +929,22 @@ export class SalesInvoicesService {
         environment: InvoiceEnvironment,
     ) {
         if (!row) return { environment, configured: false as const }
-        const masked = row.username
-            ? `${row.username.slice(0, 3)}${'*'.repeat(Math.max(row.username.length - 6, 0))}${row.username.slice(-3)}`
-            : null
+        const mask = (value: string) =>
+            value ? `${value.slice(0, 3)}${'*'.repeat(Math.max(value.length - 6, 0))}${value.slice(-3)}` : null
+        const tokenValid = !!row.accessTokenExpiresAt && row.accessTokenExpiresAt.getTime() > Date.now()
         return {
             environment,
             configured: true as const,
             active: row.active,
             baseUrl: row.baseUrl,
             taxCode: row.taxCode || null,
-            username: masked,
+            username: mask(row.username),
             hasPassword: Boolean(row.password),
-            hasAppId: Boolean(row.appId),
+            clientId: mask(row.clientId),
+            hasClientId: Boolean(row.clientId),
+            hasClientSecret: Boolean(row.clientSecret),
+            /** Token MISA còn hạn tới lúc nào — null = chưa đăng nhập được lần nào / đã hết. */
+            tokenExpiresAt: tokenValid ? row.accessTokenExpiresAt!.toISOString() : null,
             templateNo: row.templateNo || null,
             serial: row.serial || null,
             signType: row.signType,
@@ -986,8 +997,10 @@ export class SalesInvoicesService {
      * Lưu cấu hình của MỘT môi trường. Lưu không đồng nghĩa với dùng: muốn đổi nơi hóa đơn
      * bay tới phải bấm chuyển riêng, để không ai vừa sửa vài chữ đã vô tình bắn sang MISA thật.
      *
-     * User, mật khẩu và appId để trống = GIỮ NGUYÊN giá trị cũ — màn cấu hình chỉ nhận được
-     * user đã che và không nhận bí mật nên không thể gửi lại, để trống mà ghi đè thì mất kết nối.
+     * User, mật khẩu, ClientID và ClientSecret để trống = GIỮ NGUYÊN giá trị cũ — màn cấu hình
+     * chỉ nhận được giá trị đã che nên không thể gửi lại, để trống mà ghi đè thì mất kết nối.
+     * Mật khẩu và ClientSecret được mã hóa trước khi lưu. Lưu là bỏ token cũ: thông tin đăng
+     * nhập có thể vừa đổi, lần gọi sau sẽ đăng nhập lại.
      */
     async updateMisaSettings(dto: UpdateInvoiceProviderConfigDto, actor: ScopedActor) {
         const environment = dto.environment
@@ -995,12 +1008,20 @@ export class SalesInvoicesService {
             where: { environment },
         })
         const username = dto.username?.trim() || current?.username
-        const password = dto.password?.trim() || current?.password
-        const appId = dto.appId?.trim() || current?.appId
-        if (!username || !password || !appId) {
+        const password = dto.password?.trim() ? sealSecret(dto.password.trim()) : current?.password
+        const clientId = dto.clientId?.trim() || current?.clientId
+        const clientSecret = dto.clientSecret?.trim() ? sealSecret(dto.clientSecret.trim()) : current?.clientSecret
+        if (!username || !password || !clientId || !clientSecret) {
             throw new BadRequestException({
                 code: 'MISA_CREDENTIALS_REQUIRED',
-                message: 'Lần lưu đầu tiên của môi trường này phải nhập đủ user, mật khẩu và AppID.',
+                message: 'Môi trường này phải có đủ tài khoản, mật khẩu, ClientID và ClientSecret.',
+            })
+        }
+        const signType = dto.signType ?? 2
+        if (!(MISA_SIGN_TYPES as readonly number[]).includes(signType)) {
+            throw new BadRequestException({
+                code: 'MISA_SIGN_TYPE_UNSUPPORTED',
+                message: 'Cổng MISA mới chỉ nhận hình thức ký 2 (MISA ký bằng HSM) hoặc 5 (máy tính tiền).',
             })
         }
 
@@ -1010,10 +1031,13 @@ export class SalesInvoicesService {
             taxCode: dto.taxCode.trim(),
             username,
             password,
-            appId,
+            clientId,
+            clientSecret,
+            accessToken: null,
+            accessTokenExpiresAt: null,
             templateNo: dto.templateNo.trim(),
             serial: dto.serial.trim(),
-            signType: dto.signType ?? 1,
+            signType,
             paymentMethod: dto.paymentMethod?.trim() || 'TM/CK',
             publishMinGapMs: dto.publishMinGapMs ?? 3000,
             defaultVatRateId: dto.defaultVatRateId ?? null,
@@ -1062,47 +1086,86 @@ export class SalesInvoicesService {
         return this.misaSettings()
     }
 
+    /** Kiểm tra kết nối một môi trường: đăng nhập + lấy ký hiệu năm nay. Không phát hành gì. */
+    async testMisaConnection(environment: InvoiceEnvironment) {
+        const result = await this.misa.testConnection(environment, new Date().getFullYear())
+        this.misa.invalidateConfigCache()
+        return result
+    }
+
+    /** Bước 2 khi tài khoản MISA bật xác thực 2 bước. */
+    async verifyMisaOtp(environment: InvoiceEnvironment, userId: string, code: string) {
+        const result = await this.misa.verifyOtp(environment, userId, code, new Date().getFullYear())
+        this.misa.invalidateConfigCache()
+        return result
+    }
+
+    /** Ký hiệu đã đăng ký trên meInvoice của một năm — để chọn thay vì gõ tay. */
+    async misaTemplates(environment: InvoiceEnvironment, year: number) {
+        const cfg = await this.misa.configFor(environment)
+        return { year, templates: await this.misa.templates(cfg, year) }
+    }
 
     /**
-     * Link xem bản PDF hóa đơn trên meInvoice.
-     *
-     * Chỉ mở cho hóa đơn đã phát hành: MISA trả URL kể cả với chứng từ chưa ra hóa đơn,
-     * nên phải tự chặn ở đây, không thì người dùng bấm ra một trang tra cứu trống rỗng.
+     * Mã giao dịch MISA (TransactionID) của hóa đơn đã phát hành — khóa của xem / tải file.
+     * Hóa đơn cũ chưa lưu mã thì hỏi MISA theo RefID một lần rồi lưu lại.
      */
-    async documentUrl(invoiceId: string) {
+    private async issuedTransactionId(invoiceId: string) {
         const invoice = await this.prisma.salesInvoice.findUnique({
             where: { id: invoiceId },
-            select: {
-                invoiceNoInternal: true,
-                status: true,
-                misaInvoiceNo: true,
-                misaTransactionId: true,
-            },
+            select: { invoiceNoInternal: true, status: true, misaInvoiceNo: true, misaTransactionId: true },
         })
         if (!invoice) throw new NotFoundException('SALES_INVOICE_NOT_FOUND')
-        if (invoice.status !== SalesInvoiceStatus.ISSUED) {
+        // Chỉ hóa đơn đã ra ở MISA (đã phát hành, hoặc đã bị thay thế — tờ gốc vẫn tồn tại):
+        // MISA trả link kể cả với chứng từ chưa ra hóa đơn.
+        if (invoice.status !== SalesInvoiceStatus.ISSUED && invoice.status !== SalesInvoiceStatus.REPLACED) {
             throw new BadRequestException({
                 code: 'SALES_INVOICE_NOT_ISSUED',
                 message: 'Chỉ xem được bản hóa đơn của chứng từ đã phát hành.',
             })
         }
+        let transactionId = invoice.misaTransactionId
+        if (!transactionId) {
+            const status = await this.misa.getStatus(invoice.invoiceNoInternal)
+            transactionId = status.published ? status.misaTransactionId ?? null : null
+            if (transactionId) {
+                await this.prisma.salesInvoice.update({ where: { id: invoiceId }, data: { misaTransactionId: transactionId } })
+            }
+        }
+        if (!transactionId) {
+            throw new BadRequestException({
+                code: 'MISA_VIEW_UNAVAILABLE',
+                message: 'Chưa có mã tra cứu MISA của hóa đơn này. Kiểm tra hóa đơn trên meInvoice hoặc thử lại sau.',
+            })
+        }
+        return { transactionId, invoiceNo: invoice.misaInvoiceNo }
+    }
 
-        // Hỏi bằng mã giao dịch của MISA nếu đã có: /invoice/download từ chối RefID của
-        // mình (InvalidTransactionID) nhưng nhận mã MISA, nên đây nhiều khả năng mới là
-        // khóa đúng cho nhóm API tài liệu. Hóa đơn cũ chưa lưu mã thì lùi về RefID.
-        const lookupKey = invoice.misaTransactionId ?? invoice.invoiceNoInternal
-        // Mở thẳng bản PDF MISA. Client MISA chỉ lấy URL và không còn tải thử
-        // bằng backend, nên trình duyệt người dùng nhận đúng file gốc từ MISA.
-        const url = await this.misa.viewUrl(lookupKey)
+    /** Link xem bản hóa đơn trên meInvoice (có hạn — lấy lại mỗi lần bấm). */
+    async documentUrl(invoiceId: string) {
+        const { transactionId, invoiceNo } = await this.issuedTransactionId(invoiceId)
+        const url = await this.misa.viewUrl(transactionId)
         if (!url) {
             throw new BadRequestException({
                 code: 'MISA_VIEW_UNAVAILABLE',
-                message:
-                    'MISA chưa có bản in cho hóa đơn này. Kiểm tra trạng thái phát hành ' +
-                    'hoặc thử lại sau.',
+                message: 'MISA chưa có bản in cho hóa đơn này. Kiểm tra trạng thái phát hành hoặc thử lại sau.',
             })
         }
-        return { url, invoiceNo: invoice.misaInvoiceNo }
+        return { url, invoiceNo }
+    }
+
+    /** File gốc của hóa đơn đã phát hành: PDF có chữ ký số hoặc XML (để lưu / gửi kế toán). */
+    async documentFile(invoiceId: string, type: 'pdf' | 'xml') {
+        const { transactionId, invoiceNo } = await this.issuedTransactionId(invoiceId)
+        const file = await this.misa.download(transactionId, type === 'xml' ? 'Xml' : 'Pdf')
+        if (!file) {
+            throw new BadRequestException({
+                code: 'MISA_DOWNLOAD_UNAVAILABLE',
+                message: 'MISA chưa trả file cho hóa đơn này. Thử lại sau ít phút.',
+            })
+        }
+        const fileName = invoiceNo ? `HD_${invoiceNo}.${type}` : file.fileName
+        return { ...file, fileName }
     }
 
 
@@ -1993,37 +2056,6 @@ export class SalesInvoicesService {
         }
     }
 
-    /** Hủy hóa đơn điều chỉnh giảm: đảo từng bút CREDIT_NOTE, trả lại công nợ. */
-    private async reverseAdjustmentCredit(tx: Prisma.TransactionClient, invoiceId: string) {
-        const entries = await tx.receivableLedgerEntry.findMany({
-            where: { idempotencyKey: { startsWith: `receivable-adjustment:${invoiceId}:` } },
-        })
-        for (const entry of entries) {
-            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'receivable:' + entry.openItemId}))`
-            const item = await tx.receivableOpenItem.findUniqueOrThrow({ where: { id: entry.openItemId } })
-            const giveBack = new Prisma.Decimal(entry.amountDelta).negated()
-            await tx.receivableLedgerEntry.create({
-                data: {
-                    openItemId: item.id,
-                    type: 'REVERSAL',
-                    amountDelta: giveBack,
-                    reversalOfId: entry.id,
-                    idempotencyKey: `receivable-adjustment-cancel:${entry.id}`,
-                    effectiveAt: new Date(),
-                },
-            })
-            const outstandingAmount = new Prisma.Decimal(item.outstandingAmount).plus(giveBack)
-            await tx.receivableOpenItem.update({
-                where: { id: item.id },
-                data: {
-                    outstandingAmount,
-                    status: outstandingAmount.greaterThanOrEqualTo(item.originalAmount) ? 'OPEN' : 'PARTIALLY_SETTLED',
-                    version: { increment: 1 },
-                },
-            })
-        }
-    }
-
     /**
      * Công nợ chuyển sang hóa đơn thay thế thế nào.
      *
@@ -2285,6 +2317,7 @@ export class SalesInvoicesService {
     private misaRequestFor(invoice: {
         invoiceNoInternal: string
         invoiceDate: Date
+        customer?: { code: string } | null
         buyerName: string
         buyerTaxCode: string | null
         buyerAddress: string | null
@@ -2306,11 +2339,13 @@ export class SalesInvoicesService {
             netAmount: Prisma.Decimal
             taxAmount: Prisma.Decimal
             lineTotal: Prisma.Decimal
+            product?: { code: string } | null
         }>
     }) {
         return {
             transactionId: invoice.invoiceNoInternal,
             invoiceDate: invoice.invoiceDate.toISOString().slice(0, 10),
+            buyerCode: invoice.customer?.code ?? null,
             buyerName: invoice.buyerName,
             buyerTaxCode: invoice.buyerTaxCode,
             buyerAddress: invoice.buyerAddress,
@@ -2322,6 +2357,7 @@ export class SalesInvoicesService {
             grandTotal: invoice.grandTotal.toString(),
             lines: invoice.lines.map((line) => ({
                 lineNo: line.lineNo,
+                itemCode: line.product?.code ?? null,
                 description: line.description,
                 uom: line.uom,
                 qty: line.qty.toString(),
@@ -2344,7 +2380,9 @@ export class SalesInvoicesService {
         const invoice = await this.prisma.salesInvoice.findUnique({
             where: { id: invoiceId },
             include: {
-                lines: { orderBy: { lineNo: 'asc' } },
+                // Mã hàng / mã khách đi kèm lên MISA (ItemCode, BuyerCode).
+                lines: { orderBy: { lineNo: 'asc' }, include: { product: { select: { code: true } } } },
+                customer: { select: { code: true } },
                 originalInvoice: {
                     select: {
                         id: true,
@@ -2847,9 +2885,8 @@ export class SalesInvoicesService {
     }
 
     /**
-     * Cancels an issued invoice (spec v1.2 D8): a status change on the document itself,
-     * logged as a MISA call, with a compensating receivable entry. A new ORIGINAL may then
-     * be issued for the same commercial document.
+     * Bỏ một hóa đơn CHƯA phát hành (nháp, chờ phát hành, phát hành lỗi). Hóa đơn đã phát hành
+     * không hủy được nữa — xử lý bằng điều chỉnh / thay thế. Chứng từ nguồn quay lại chờ xuất HĐ.
      */
     async cancel(invoiceId: string, dto: CancelSalesInvoiceDto, actor: ScopedActor) {
         const reason = dto.reason?.trim()
@@ -2862,19 +2899,14 @@ export class SalesInvoicesService {
         const invoice = await this.prisma.salesInvoice.findUnique({ where: { id: invoiceId } })
         if (!invoice) throw new NotFoundException('SALES_INVOICE_NOT_FOUND')
         if (invoice.status === SalesInvoiceStatus.CANCELLED) return this.detail(invoiceId)
-        if (invoice.status === SalesInvoiceStatus.REPLACED) {
+        // Từ 01/6/2025 (NĐ 70/2025, giữ ở NĐ 254/2026) không còn hủy hóa đơn đã phát hành vì sai
+        // sót: chỉ điều chỉnh, thay thế, hoặc (sai tên/địa chỉ) báo người mua + Mẫu 04/SS-HĐĐT.
+        // "Hủy" ở đây chỉ còn là bỏ bản nháp / bản phát hành chưa thành công.
+        if (invoice.status === SalesInvoiceStatus.ISSUED || invoice.status === SalesInvoiceStatus.REPLACED) {
             throw new BadRequestException({
-                code: 'SALES_INVOICE_REPLACED',
-                message: 'Hóa đơn đã bị thay thế — không hủy được. Xử lý trên hóa đơn thay thế.',
-            })
-        }
-        if (
-            invoice.documentType === SalesInvoiceDocumentType.REPLACEMENT &&
-            invoice.status === SalesInvoiceStatus.ISSUED
-        ) {
-            throw new BadRequestException({
-                code: 'SALES_REPLACEMENT_NOT_CANCELLABLE',
-                message: 'Hóa đơn thay thế đã phát hành không hủy được. Sai tiếp thì lập hóa đơn thay thế cho chính nó.',
+                code: 'SALES_ISSUED_INVOICE_NOT_CANCELLABLE',
+                message:
+                    'Hóa đơn đã phát hành không được hủy (NĐ 70/2025, NĐ 254/2026). Sai số tiền, thuế, hàng hóa, MST thì lập hóa đơn điều chỉnh hoặc thay thế; chỉ sai tên/địa chỉ người mua thì báo người mua và gửi Mẫu 04/SS-HĐĐT trên meInvoice.',
             })
         }
 
@@ -2899,43 +2931,6 @@ export class SalesInvoicesService {
                 code: 'SALES_INVOICE_HAS_RECEIPTS',
                 message: 'Hóa đơn đã có tiền khách thanh toán phân bổ vào. Đảo ghi nhận các khoản thu đó ở màn công nợ trước rồi mới hủy.',
             })
-        }
-
-        if (invoice.status === SalesInvoiceStatus.ISSUED) {
-            const attempt =
-                (await this.prisma.salesInvoiceIssuance.count({
-                    where: { salesInvoiceId: invoiceId, action: 'CANCEL' },
-                })) + 1
-            const log = await this.prisma.salesInvoiceIssuance.create({
-                data: {
-                    salesInvoiceId: invoiceId,
-                    attempt,
-                    action: 'CANCEL',
-                    status: 'STARTED',
-                    requestPayload: { transactionId: invoice.invoiceNoInternal, reason } as Prisma.InputJsonObject,
-                },
-            })
-            const result = await this.misa.cancel(invoice.invoiceNoInternal, reason)
-            await this.prisma.salesInvoiceIssuance.update({
-                where: { id: log.id },
-                data: {
-                    // MANUAL_REQUIRED makes it obvious in the audit trail that the invoice
-                    // still has to be cancelled inside meInvoice by hand.
-                    status: result.ok
-                        ? result.manualActionRequired
-                            ? 'MANUAL_REQUIRED'
-                            : 'SUCCESS'
-                        : 'FAILED',
-                    responsePayload: this.misa.maskPayload(result.raw) as Prisma.InputJsonObject,
-                    finishedAt: new Date(),
-                },
-            })
-            if (!result.ok) {
-                throw new ConflictException({
-                    code: 'MISA_CANCEL_FAILED',
-                    message: 'MISA từ chối hủy hóa đơn.',
-                })
-            }
         }
 
         await this.prisma.$transaction(async (tx) => {
@@ -2975,16 +2970,10 @@ export class SalesInvoicesService {
                     data: { outstandingAmount: 0, status: 'VOIDED', version: { increment: 1 } },
                 })
             }
-            if (invoice.documentType === SalesInvoiceDocumentType.ADJUSTMENT) {
-                // Hóa đơn giảm đã trừ vào công nợ hóa đơn gốc: trả lại phần đã trừ. Hóa đơn
-                // tăng thì khoản phải thu riêng của nó đã được hủy ngay ở trên.
-                if (invoice.status === SalesInvoiceStatus.ISSUED && invoice.adjustmentDirection === 'DECREASE') {
-                    await this.reverseAdjustmentCredit(tx, invoiceId)
-                }
-                if (invoice.salesOrderAdjustmentId) {
-                    await this.syncAdjustmentInvoiceState(tx, invoice.salesOrderAdjustmentId)
-                }
-            } else if (invoice.documentType === SalesInvoiceDocumentType.REPLACEMENT) {
+            if (
+                invoice.documentType === SalesInvoiceDocumentType.ADJUSTMENT ||
+                invoice.documentType === SalesInvoiceDocumentType.REPLACEMENT
+            ) {
                 // Chỉ có thể là nháp / phát hành lỗi: hóa đơn cũ vẫn còn hiệu lực, đơn không đổi.
                 if (invoice.salesOrderAdjustmentId) {
                     await this.syncAdjustmentInvoiceState(tx, invoice.salesOrderAdjustmentId)

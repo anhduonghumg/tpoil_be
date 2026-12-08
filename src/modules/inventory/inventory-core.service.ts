@@ -224,6 +224,34 @@ export class InventoryCoreService {
         db: Prisma.TransactionClient,
         filter: { warehouseIds?: string[]; productIds?: string[]; ownerPartyIds?: string[] } = {},
     ) {
+        const empty = () => this.splitLot({ onHand: 0, reserved: 0, consigned: 0, pending: 0, blocked: 0 })
+        type State = ReturnType<typeof empty>
+        const result = new Map<string, State>()
+        for (const { state: split, ...lot } of await this.lotStates(db, filter)) {
+            const balanceKey = this.availabilityKey(lot.warehouseId, lot.productId, lot.ownerPartyId)
+            const state = result.get(balanceKey)
+            if (!state) {
+                result.set(balanceKey, split)
+                continue
+            }
+            for (const field of Object.keys(split) as Array<keyof State>) {
+                state[field] = state[field].plus(split[field])
+            }
+        }
+        return {
+            key: (warehouseId: string, productId: string, ownerPartyId: string) =>
+                this.availabilityKey(warehouseId, productId, ownerPartyId),
+            get: (warehouseId: string, productId: string, ownerPartyId: string) =>
+                result.get(this.availabilityKey(warehouseId, productId, ownerPartyId)) ?? empty(),
+            entries: () => [...result.entries()],
+        }
+    }
+
+    /** Trạng thái tồn của từng lô tại từng kho và chủ hàng; `stockStates` là tổng của các dòng này. */
+    async lotStates(
+        db: Prisma.TransactionClient,
+        filter: { warehouseIds?: string[]; productIds?: string[]; ownerPartyIds?: string[] } = {},
+    ) {
         const zero = new Prisma.Decimal(0)
         const where = {
             ...(filter.warehouseIds ? { warehouseId: { in: filter.warehouseIds } } : {}),
@@ -260,7 +288,10 @@ export class InventoryCoreService {
             }),
         ])
         type Lot = {
-            balanceKey: string
+            warehouseId: string
+            productId: string
+            ownerPartyId: string
+            inventoryLotId: string | null
             onHand: Prisma.Decimal
             reservedOrder: Prisma.Decimal
             reservedLot: Prisma.Decimal
@@ -269,11 +300,20 @@ export class InventoryCoreService {
         }
         const lots = new Map<string, Lot>()
         const lotOf = (row: { warehouseId: string; productId: string; ownerPartyId: string; inventoryLotId: string | null }) => {
-            const balanceKey = this.availabilityKey(row.warehouseId, row.productId, row.ownerPartyId)
-            const key = `${balanceKey}:${row.inventoryLotId ?? '-'}`
+            const key = `${this.availabilityKey(row.warehouseId, row.productId, row.ownerPartyId)}:${row.inventoryLotId ?? '-'}`
             let lot = lots.get(key)
             if (!lot) {
-                lot = { balanceKey, onHand: zero, reservedOrder: zero, reservedLot: zero, pending: zero, blocked: zero }
+                lot = {
+                    warehouseId: row.warehouseId,
+                    productId: row.productId,
+                    ownerPartyId: row.ownerPartyId,
+                    inventoryLotId: row.inventoryLotId,
+                    onHand: zero,
+                    reservedOrder: zero,
+                    reservedLot: zero,
+                    pending: zero,
+                    blocked: zero,
+                }
                 lots.set(key, lot)
             }
             return lot
@@ -291,33 +331,19 @@ export class InventoryCoreService {
         for (const row of pending) lotOf(row).pending = lotOf(row).pending.plus(row._sum.activeActualQty ?? 0)
         for (const row of blocked) lotOf(row).blocked = lotOf(row).blocked.plus(row._sum.activeActualQty ?? 0)
 
-        const empty = () => this.splitLot({ onHand: 0, reserved: 0, consigned: 0, pending: 0, blocked: 0 })
-        type State = ReturnType<typeof empty>
-        const result = new Map<string, State>()
-        for (const lot of lots.values()) {
-            const split = this.splitLot({
+        return [...lots.values()].map((lot) => ({
+            warehouseId: lot.warehouseId,
+            productId: lot.productId,
+            ownerPartyId: lot.ownerPartyId,
+            inventoryLotId: lot.inventoryLotId,
+            state: this.splitLot({
                 onHand: lot.onHand,
                 reserved: lot.reservedOrder.plus(lot.reservedLot),
                 consigned: lot.reservedLot,
                 pending: lot.pending,
                 blocked: lot.blocked,
-            })
-            const state = result.get(lot.balanceKey)
-            if (!state) {
-                result.set(lot.balanceKey, split)
-                continue
-            }
-            for (const field of Object.keys(split) as Array<keyof State>) {
-                state[field] = state[field].plus(split[field])
-            }
-        }
-        return {
-            key: (warehouseId: string, productId: string, ownerPartyId: string) =>
-                this.availabilityKey(warehouseId, productId, ownerPartyId),
-            get: (warehouseId: string, productId: string, ownerPartyId: string) =>
-                result.get(this.availabilityKey(warehouseId, productId, ownerPartyId)) ?? empty(),
-            entries: () => [...result.entries()],
-        }
+            }),
+        }))
     }
 
     /**

@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common'
 import {
     GeneralPaymentRequestStatus,
     PaymentFundingSource,
+    PaymentPlanStatus,
     Prisma,
     PurchaseBizType,
     PurchaseOrderType,
@@ -56,6 +57,9 @@ export type PaymentQueueRow = {
     matchKeys: string[]
     content: string | null
     category: string | null
+    /** Đề nghị chi khác sinh từ nghiệp vụ khác (VD SHIP_CHARTER_INSURANCE): quyết định ai được duyệt. */
+    sourceType?: string | null
+    sourceId?: string | null
     note: string | null
     flags: string[]
 }
@@ -165,21 +169,48 @@ export class PaymentQueueService {
                 return flags
             }
 
-            // Trước khi duyệt: một dòng cho cả đề nghị.
-            const preStage: QueueStage | null =
-                request.status === TermPaymentRequestStatus.PENDING_BANK_PLAN || request.status === TermPaymentRequestStatus.DIRECTOR_REJECTED
-                    ? 'PLAN'
-                    : request.status === TermPaymentRequestStatus.PENDING_DIRECTOR_APPROVAL
-                      ? 'APPROVAL'
-                      : request.status === TermPaymentRequestStatus.BANK_RETURNED
-                        ? 'RETURNED'
-                        : null
-            if (preStage) {
-                const plannedTotal = lines.reduce((sum, line) => sum + n(line.amountVnd), 0)
+            // Trả lại mua hàng: một dòng cho cả đề nghị, không chi.
+            if (request.status === TermPaymentRequestStatus.BANK_RETURNED) {
                 rows.push({
                     ...base,
                     key: `R:${request.id}`,
-                    stages: [preStage],
+                    stages: ['RETURNED'],
+                    lineId: null,
+                    lineNo: null,
+                    lineCount: lines.length || null,
+                    dueDate: request.paymentDeadline,
+                    amount: n(request.amountVnd),
+                    paidAmount: 0,
+                    remainingAmount: n(request.amountVnd),
+                    unmatchedAmount: 0,
+                    method: null,
+                    sourceAccount: null,
+                    beneficiary: { bankName: request.beneficiaryBankName, accountNo: request.beneficiaryAccountNo },
+                    batch: null,
+                    matchKeys: [],
+                    note: `Đã trả mua hàng${request.returnedReason ? ': ' + request.returnedReason : ''}`,
+                    flags: [],
+                })
+                continue
+            }
+
+            // Việc kế hoạch (bắt buộc với ngân hàng để GĐ biết dòng tiền) là một dòng riêng cho cả đề nghị, chạy
+            // song song với việc chi: chưa có / nháp / bị từ chối → chờ lập; đã gửi → chờ GĐ duyệt. Đã chi đủ thì thôi.
+            const planStatus = request.plan?.status
+            const planStage: QueueStage | null =
+                request.status === TermPaymentRequestStatus.PAID
+                    ? null
+                    : !planStatus || planStatus === PaymentPlanStatus.DRAFT || planStatus === PaymentPlanStatus.REJECTED
+                      ? 'PLAN'
+                      : planStatus === PaymentPlanStatus.PENDING_APPROVAL
+                        ? 'APPROVAL'
+                        : null
+            if (planStage) {
+                const plannedTotal = lines.reduce((sum, line) => sum + n(line.amountVnd), 0)
+                rows.push({
+                    ...base,
+                    key: `P:${request.id}`,
+                    stages: [planStage],
                     lineId: null,
                     lineNo: null,
                     lineCount: lines.length || null,
@@ -194,16 +225,15 @@ export class PaymentQueueService {
                     batch: null,
                     matchKeys: [],
                     note:
-                        request.status === TermPaymentRequestStatus.DIRECTOR_REJECTED
-                            ? `GĐ trả lại${request.plan?.decisionNote ? ': ' + request.plan.decisionNote : request.approvalNote ? ': ' + request.approvalNote : ''}`
-                            : request.status === TermPaymentRequestStatus.BANK_RETURNED
-                              ? `Đã trả mua hàng${request.returnedReason ? ': ' + request.returnedReason : ''}`
+                        planStatus === PaymentPlanStatus.REJECTED
+                            ? `GĐ trả lại kế hoạch${request.plan?.decisionNote ? ': ' + request.plan.decisionNote : ''}`
+                            : planStatus === PaymentPlanStatus.DRAFT
+                              ? 'Kế hoạch nháp, chưa gửi GĐ'
                               : lines.length && Math.abs(plannedTotal - n(request.amountVnd)) >= 1
                                 ? 'Kế hoạch lệch số tiền đề nghị'
                                 : null,
-                    flags: flagsOf(request.paymentDeadline, preStage !== 'RETURNED'),
+                    flags: flagsOf(request.paymentDeadline, true),
                 })
-                continue
             }
 
             const unmatchedOf = (payments: typeof request.payments) =>
@@ -212,8 +242,13 @@ export class PaymentQueueService {
                     .map((payment) => ({ id: payment.id, open: n(payment.amountVnd) - payment.reconciliations.reduce((sum, row) => sum + n(row.amountVnd), 0) }))
                     .filter((payment) => payment.open > 0.5)
 
-            // Đã duyệt (hoặc đề nghị cũ chưa có kế hoạch): mỗi đợt một dòng.
-            const segments = lines.length
+            // Việc chi: có kế hoạch thì mỗi đợt một dòng (duyệt hay chưa, đợt chỉ là dự kiến), chưa có thì
+            // một dòng cho cả đề nghị. Lần chi chưa gắn đợt (chi trước khi lập kế hoạch) chia dần vào các đợt.
+            // TERM đã lập bảng kê theo cả đề nghị thì đi theo dòng bảng kê đó.
+            const requestLevelItem = request.batchItems.find((item) => !item.planLineId) ?? null
+            const unlinkedPaid = request.payments.filter((payment) => !payment.planLineId || !lines.some((line) => line.id === payment.planLineId))
+            let unlinkedLeft = unlinkedPaid.reduce((sum, payment) => sum + n(payment.amountVnd), 0)
+            const segments = lines.length && !(isTerm && requestLevelItem)
                 ? lines.map((line, index) => ({
                       lineId: line.id as string | null,
                       lineNo: index + 1 as number | null,
@@ -224,6 +259,7 @@ export class PaymentQueueService {
                       beneficiary: { bankName: line.beneficiaryBankName, accountNo: line.beneficiaryAccountNo },
                       payments: request.payments.filter((payment) => payment.planLineId === line.id),
                       item: request.batchItems.find((item) => item.planLineId === line.id) ?? null,
+                      allowUnlinked: true,
                   }))
                 : [
                       {
@@ -235,7 +271,8 @@ export class PaymentQueueService {
                           sourceAccount: null,
                           beneficiary: { bankName: request.beneficiaryBankName, accountNo: request.beneficiaryAccountNo },
                           payments: request.payments,
-                          item: request.batchItems.find((item) => !item.planLineId) ?? request.batchItems[0] ?? null,
+                          item: requestLevelItem ?? request.batchItems[0] ?? null,
+                          allowUnlinked: false,
                       },
                   ]
 
@@ -253,9 +290,13 @@ export class PaymentQueueService {
                     // TERM chi qua bảng kê: đợt chưa vào bảng kê thì chờ lập; bảng kê nháp thì chờ gửi;
                     // đã gửi mà chưa khớp sao kê thì chờ khớp.
                     paid = item ? n(item.paidAmountVnd) : 0
-                    remaining = positive(segment.amount - paid)
+                    remaining = request.status === TermPaymentRequestStatus.PAID ? 0 : positive(segment.amount - paid)
                     if (!item) {
-                        if (remaining) stages.push('PAY')
+                        if (remaining) {
+                            stages.push('PAY')
+                            // Ngân hàng chi trước khi lập bảng kê: khớp thẳng từ sao kê (tự lập bảng kê).
+                            matchKeys.push('TR:' + request.id + ':' + (segment.lineId ?? '-'))
+                        }
                     } else if (item.status !== TermPaymentBatchItemStatus.PAID) {
                         if (item.batch.status === TermPaymentBatchStatus.DRAFT) {
                             stages.push('PAY')
@@ -270,7 +311,12 @@ export class PaymentQueueService {
                     if (!stages.length) stages.push('DONE')
                 } else {
                     paid = segment.payments.reduce((sum, payment) => sum + n(payment.amountVnd), 0)
-                    remaining = positive(segment.amount - paid)
+                    if (segment.allowUnlinked && unlinkedLeft > 0) {
+                        const share = Math.min(unlinkedLeft, positive(segment.amount - paid))
+                        paid += share
+                        unlinkedLeft -= share
+                    }
+                    remaining = request.status === TermPaymentRequestStatus.PAID ? 0 : positive(segment.amount - paid)
                     const open = unmatchedOf(segment.payments)
                     unmatched = open.reduce((sum, payment) => sum + payment.open, 0)
                     if (remaining && request.status !== TermPaymentRequestStatus.PAID) {
@@ -399,6 +445,8 @@ export class PaymentQueueService {
                 matchKeys,
                 content: request.content,
                 category: request.category,
+                sourceType: request.sourceType,
+                sourceId: request.sourceId,
                 note,
                 flags,
             }

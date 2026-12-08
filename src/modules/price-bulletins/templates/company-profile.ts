@@ -1,5 +1,5 @@
 /**
- * Thông tin pháp nhân in trên thông báo giá và quyết định điều chỉnh giá.
+ * Thông tin pháp nhân in trên thông báo giá, quyết định điều chỉnh giá và các mẫu in bán hàng.
  *
  * Để một chỗ duy nhất vì hai mẫu phải khớp nhau từng chữ — đổi địa chỉ mà sửa hai nơi là
  * kiểu gì cũng lệch. Chưa đưa vào DB vì cả hệ thống mới có đúng một pháp nhân phát hành
@@ -9,7 +9,11 @@ export const PRICE_DOC_COMPANY = {
     name: 'CÔNG TY TNHH VẬN TẢI & TM XĂNG DẦU THIÊN PHÚC',
     /** Tên rút gọn dùng trong câu văn của quyết định, cho khỏi dài dòng. */
     shortName: 'Công ty TNHH Vận tải & TM xăng dầu Thiên Phúc',
+    /** Tên đầu tiêu đề thư gửi Bộ Công Thương, đúng cách công ty vẫn viết. */
+    mailName: 'CTY TNHH Vận Tải & TM Xăng dầu Thiên Phúc',
     address: '09, Triệu Quốc Đạt, P. Hạc Thành, T. Thanh Hóa',
+    /** Địa chỉ viết đầy đủ, in trên biên bản và bảng kê bán hàng. */
+    fullAddress: 'SN 09 Triệu Quốc Đạt, Phường Hạc Thành, Tỉnh Thanh Hoá, Việt Nam',
     phone: '0948 221 999',
     hotline: '0985.054.560',
     contact: 'Mrs.Mai: 0919.011.958',

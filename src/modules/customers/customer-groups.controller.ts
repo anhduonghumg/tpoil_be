@@ -1,3 +1,4 @@
+import { AuditAction, AuditEntity } from 'src/audit/audit.decorator'
 import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UseGuards, UseInterceptors } from '@nestjs/common'
 import type { Request } from 'express'
 import type { CustomerGroup } from '@prisma/client'
@@ -18,6 +19,7 @@ const getReqId = (req: Request) => (req.headers['x-request-id'] as string) || (r
 @UseGuards(LoggedInGuard)
 @UseInterceptors(AuditInterceptor)
 @ModuleName(MODULE_CODES.CUSTOMER)
+@AuditEntity('CUSTOMER_GROUP')
 @Controller('customer-groups')
 export class CustomerGroupsController {
     constructor(private readonly service: CustomerGroupsService) {}

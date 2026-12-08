@@ -1,4 +1,6 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Put, Query, UseGuards } from '@nestjs/common'
+import { AuditInterceptor } from 'src/audit/audit.interceptor'
+import { AuditAction, AuditEntity } from 'src/audit/audit.decorator'
+import { Body, Controller, Delete, Get, Param, Patch, Post, Put, Query, UseGuards, UseInterceptors } from '@nestjs/common'
 import { RequirePermissions } from 'src/common/auth/permissions.decorator'
 import { RbacAdminService } from './rbac-admin.service'
 import { PermissionsGuard } from 'src/common/auth/permissions.guard'
@@ -11,6 +13,8 @@ import { ListRolesQueryDto } from './dto/list-roles.query.dto'
 
 @Controller('rbac/admin')
 @UseGuards(LoggedInGuard, PermissionsGuard)
+@UseInterceptors(AuditInterceptor)
+@AuditEntity('ROLE')
 export class RbacAdminController {
     constructor(private readonly rbacAdmin: RbacAdminService) {}
 
@@ -69,6 +73,7 @@ export class RbacAdminController {
      * Cập nhật danh sách permission của 1 role
      */
     @Put('roles/:id/permissions')
+    @AuditAction('SET_PERMISSIONS')
     @RequirePermissions(PERMISSIONS.system?.rbacAdmin ?? 'system.rbac')
     async updateRolePermissions(@Param('id') id: string, @Body() dto: UpdateRolePermissionsDto) {
         // console.log('body dto =', dto)

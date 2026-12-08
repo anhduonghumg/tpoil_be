@@ -1,3 +1,4 @@
+import { AuditAction, AuditEntity } from 'src/audit/audit.decorator'
 import { Body, Controller, Delete, Get, Param, Patch, Post, Req, UseGuards, UseInterceptors } from '@nestjs/common'
 import type { Request } from 'express'
 import type { CustomerAddress } from '@prisma/client'
@@ -15,6 +16,7 @@ const getReqId = (req: Request) => (req.headers['x-request-id'] as string) || (r
 @UseGuards(LoggedInGuard)
 @UseInterceptors(AuditInterceptor)
 @ModuleName(MODULE_CODES.CUSTOMER)
+@AuditEntity('CUSTOMER_ADDRESS')
 @Controller('customers/:customerId/addresses')
 export class CustomerAddressesController {
     constructor(private readonly service: CustomerAddressesService) {}

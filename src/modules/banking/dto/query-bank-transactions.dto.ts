@@ -1,11 +1,16 @@
 import { Type } from 'class-transformer'
-import { IsDateString, IsIn, IsOptional, IsString, IsUUID } from 'class-validator'
+import { IsDateString, IsIn, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator'
 import { PaginationQueryDto } from 'src/common/dto/pagination-query.dto'
 
 export class QueryBankTransactionsDto extends PaginationQueryDto {
     @IsOptional()
     @IsUUID()
     bankAccountId?: string
+
+    @IsOptional()
+    @IsString()
+    @MaxLength(500)
+    bankAccountSearch?: string
 
     @IsOptional()
     @IsDateString()

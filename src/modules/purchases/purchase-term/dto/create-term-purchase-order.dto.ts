@@ -34,6 +34,11 @@ export class CreateTermPurchaseOrderLineDto {
 }
 
 export class CreateTermPurchaseOrderDto {
+    /** Nguồn gốc hàng hóa (danh mục Mua hàng). Gửi null khi sửa để bỏ chọn. */
+    @IsOptional()
+    @IsUUID()
+    goodsOriginId?: string | null
+
     @IsUUID()
     supplierCustomerId!: string
 

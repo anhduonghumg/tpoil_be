@@ -2,9 +2,11 @@
 export const PERMISSIONS = {
     system: {
         rbacAdmin: 'system.rbac.admin',
+        auditView: 'system.audit.view',
         openingBalancesView: 'system.opening_balances.view',
         openingBalancesManage: 'system.opening_balances.manage',
         openingBalancesPost: 'system.opening_balances.post',
+        signingConfigure: 'system.signing.configure',
     },
     contracts: {
         view: 'contracts.view',
@@ -109,6 +111,10 @@ export const PERMISSIONS = {
         profitabilityView: 'sales.profitability.view',
         quickEntryUse: 'sales.quickentry.use',
         aliasManage: 'sales.alias.manage',
+        /** Theo dõi chứng từ: đánh dấu gửi thư, nhận bản giấy khách ký. */
+        documentTrack: 'sales.document.track',
+        /** Kế toán xác nhận bộ chứng từ tháng đủ / chưa đủ. */
+        documentConfirm: 'sales.document.confirm',
     },
     operations: {
         view: 'operations.view',
@@ -118,5 +124,7 @@ export const PERMISSIONS = {
         managePartners: 'operations.partners.manage',
         postTermCosts: 'operations.term_costs.post',
         overrideVesselDocuments: 'operations.charter.vessel_documents.override',
+        /** Kế toán trưởng duyệt đề nghị thanh toán chi phí tàu (bảo hiểm hàng hóa...). */
+        approvePaymentRequests: 'operations.payment_requests.approve',
     },
 } as const

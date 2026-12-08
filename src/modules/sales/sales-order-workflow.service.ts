@@ -31,6 +31,7 @@ import {
 import { PERMISSIONS } from 'src/common/auth/permissions.constant'
 import { SalesOrderChecksService, SalesOrderCheckResult } from './sales-order-checks.service'
 import { SalesWorkflowEventsService } from './sales-workflow-events.service'
+import { loadDefaultVat, PAYMENT_PLAN_LINE_SELECT, paymentPlanAmounts, paymentPlanOrderTotal } from './sales-payment-plan-amount'
 import { SalesOrdersService } from './sales-orders.service'
 import { SalesReservationService } from './sales-reservation.service'
 import { SalesDeliveriesService } from './sales-deliveries.service'
@@ -917,6 +918,251 @@ export class SalesOrderWorkflowService {
             await tx.salesOrder.delete({ where: { id } })
         })
         return { success: true }
+    }
+
+    /**
+     * CK cuối = CK gốc + CK điều chỉnh, không được âm và không vượt đơn giá (thành tiền âm).
+     * Cùng luật với lúc người duyệt sửa CK trên hàng đợi duyệt.
+     */
+    private finalDiscountProblem(base: Prisma.Decimal, adjustment: Prisma.Decimal, unitPrice: Prisma.Decimal) {
+        const final = base.plus(adjustment)
+        if (final.isNegative()) return 'CK cuối không được âm — CK điều chỉnh giảm quá CK gốc.'
+        if (final.greaterThan(unitPrice)) return 'CK cuối vượt đơn giá — thành tiền sẽ âm.'
+        return null
+    }
+
+    /**
+     * Sale sửa CK của một dòng đơn nháp ngay trên bảng Nháp — hay gặp khi nhập đơn cho
+     * ngày mai rồi hôm sau mới chốt chiết khấu. Chỉ sửa đúng các ô CK, không dựng lại cả
+     * đơn như `updateDraft`, nên id dòng và mọi thứ gắn vào dòng giữ nguyên.
+     *
+     * Chỉ đơn nháp: đơn chờ duyệt sửa CK ở hàng đợi duyệt, đơn đã duyệt phải thu hồi.
+     */
+    async adjustDraftLineDiscount(
+        lineId: string,
+        dto: { discountBaseAmount?: number; discountAdjustmentAmount?: number },
+        actor: SalesActor,
+    ) {
+        if (dto.discountBaseAmount === undefined && dto.discountAdjustmentAmount === undefined) {
+            throw new BadRequestException({
+                code: 'DISCOUNT_NOTHING_TO_UPDATE',
+                message: 'Chưa có chiết khấu nào để sửa.',
+            })
+        }
+        const orderId = await this.prisma.$transaction(async (tx) => {
+            const line = await tx.salesOrderLine.findUnique({
+                where: { id: lineId },
+                select: {
+                    id: true,
+                    lineNo: true,
+                    unitPrice: true,
+                    discountBaseAmount: true,
+                    discountAdjustmentAmount: true,
+                    salesOrder: { select: { id: true, orderNo: true, kind: true, status: true } },
+                },
+            })
+            if (!line) throw new NotFoundException('SALES_ORDER_LINE_NOT_FOUND')
+            this.assertInternalKind(line.salesOrder.kind)
+            if (line.salesOrder.status !== SalesOrderStatus.DRAFT) {
+                throw new BadRequestException({
+                    code: 'SALES_ORDER_NOT_DRAFT',
+                    message: `Đơn ${line.salesOrder.orderNo} không còn là nháp nên không sửa chiết khấu ở đây được.`,
+                })
+            }
+
+            const base =
+                dto.discountBaseAmount === undefined
+                    ? line.discountBaseAmount
+                    : new Prisma.Decimal(dto.discountBaseAmount)
+            const adjustment =
+                dto.discountAdjustmentAmount === undefined
+                    ? line.discountAdjustmentAmount
+                    : new Prisma.Decimal(dto.discountAdjustmentAmount)
+            const problem = this.finalDiscountProblem(base, adjustment, line.unitPrice)
+            if (problem) throw new BadRequestException({ code: 'DISCOUNT_INVALID', message: problem })
+
+            await tx.salesOrderLine.update({
+                where: { id: lineId },
+                data: {
+                    discountBaseAmount: base,
+                    discountAdjustmentAmount: adjustment,
+                    discountAmount: base.plus(adjustment),
+                },
+            })
+            await tx.salesOrder.update({
+                where: { id: line.salesOrder.id },
+                data: { version: { increment: 1 } },
+            })
+            await this.events.record(tx, {
+                entityType: 'SALES_ORDER',
+                entityId: line.salesOrder.id,
+                eventType: 'ADJUST_DISCOUNT',
+                actorId: actor.userId,
+                metadata: {
+                    salesOrderLineId: lineId,
+                    lineNo: line.lineNo,
+                    discountBaseAmount: base.toString(),
+                    discountAdjustmentAmount: adjustment.toString(),
+                    discountAmount: base.plus(adjustment).toString(),
+                },
+            })
+            return line.salesOrder.id
+        })
+        return this.orders.detail(orderId)
+    }
+
+    /**
+     * Áp CK gốc theo bảng chiết khấu công bố có hiệu lực vào ngày đơn, cho các đơn nháp
+     * đã chọn. CK điều chỉnh Sale đã nhập giữ nguyên.
+     *
+     * Mốc tra bảng là cuối ngày đơn (giờ VN), nhưng không quá hiện tại: đơn nhập cho ngày
+     * mai thì lấy bảng đang áp dụng, sang ngày mai bấm lại sẽ lấy bảng mới của ngày đó.
+     *
+     * Dòng không tra được CK (bảng chưa có kho × mặt hàng đó) hoặc CK cuối không hợp lệ thì
+     * để nguyên và báo lại, không chặn các dòng khác.
+     */
+    async applyAnnouncedDiscounts(ids: string[], actor: SalesActor) {
+        const uniqueIds = [...new Set(ids)]
+        const now = new Date()
+        const orders = await this.prisma.salesOrder.findMany({
+            where: { id: { in: uniqueIds } },
+            select: {
+                id: true,
+                orderNo: true,
+                kind: true,
+                status: true,
+                orderDate: true,
+                lines: {
+                    orderBy: { lineNo: 'asc' },
+                    select: {
+                        id: true,
+                        lineNo: true,
+                        productId: true,
+                        unitPrice: true,
+                        receivingWarehouseId: true,
+                        issueWarehouseId: true,
+                        receivingWarehouseAreaId: true,
+                        discountBaseAmount: true,
+                        discountAdjustmentAmount: true,
+                    },
+                },
+            },
+        })
+
+        // Dòng mới chốt tới khu vực: tra theo các kho trong khu vực, giống form nhập đơn.
+        const areaIds = [
+            ...new Set(
+                orders.flatMap((order) =>
+                    order.lines
+                        .filter((line) => !line.receivingWarehouseId && !line.issueWarehouseId)
+                        .map((line) => line.receivingWarehouseAreaId)
+                        .filter((id): id is string => Boolean(id)),
+                ),
+            ),
+        ]
+        const areaWarehouses = areaIds.length
+            ? await this.prisma.warehouse.findMany({
+                  where: { areaId: { in: areaIds } },
+                  select: { id: true, areaId: true },
+                  orderBy: { code: 'asc' },
+              })
+            : []
+        const warehousesOfLine = (line: (typeof orders)[number]['lines'][number]) => {
+            const direct = line.receivingWarehouseId ?? line.issueWarehouseId
+            if (direct) return [direct]
+            return areaWarehouses
+                .filter((warehouse) => warehouse.areaId === line.receivingWarehouseAreaId)
+                .map((warehouse) => warehouse.id)
+        }
+
+        const skippedOrders: string[] = []
+        const problems: Array<{ orderNo: string; lineNo: number; message: string }> = []
+        let updatedLines = 0
+        let updatedOrders = 0
+
+        for (const order of orders) {
+            if (order.status !== SalesOrderStatus.DRAFT || !WORKFLOW_KINDS.includes(order.kind)) {
+                skippedOrders.push(order.orderNo)
+                continue
+            }
+            const dayOfOrder = new Date(order.orderDate.getTime() + 7 * 3600_000).toISOString().slice(0, 10)
+            const endOfOrderDay = new Date(`${dayOfOrder}T23:59:59.999+07:00`)
+            const at = endOfOrderDay < now ? endOfOrderDay : now
+
+            const pairs = order.lines.flatMap((line) =>
+                warehousesOfLine(line).map((warehouseId) => ({ warehouseId, productId: line.productId })),
+            )
+            const announced = await this.discounts.resolveDiscounts(pairs, at)
+
+            const changes: Array<{ lineId: string; lineNo: number; base: Prisma.Decimal }> = []
+            for (const line of order.lines) {
+                const found = warehousesOfLine(line)
+                    .map((warehouseId) => announced.get(`${warehouseId}:${line.productId}`))
+                    .find((value) => value != null)
+                if (found == null) {
+                    problems.push({
+                        orderNo: order.orderNo,
+                        lineNo: line.lineNo,
+                        message: 'Bảng chiết khấu chưa có kho × mặt hàng này',
+                    })
+                    continue
+                }
+                if (found.equals(line.discountBaseAmount)) continue
+                const problem = this.finalDiscountProblem(found, line.discountAdjustmentAmount, line.unitPrice)
+                if (problem) {
+                    problems.push({ orderNo: order.orderNo, lineNo: line.lineNo, message: problem })
+                    continue
+                }
+                changes.push({ lineId: line.id, lineNo: line.lineNo, base: found })
+            }
+            if (!changes.length) continue
+
+            const applied = await this.prisma.$transaction(async (tx) => {
+                // Đơn có thể vừa được gửi duyệt ở máy khác — kiểm lại trước khi ghi.
+                const current = await tx.salesOrder.findUnique({
+                    where: { id: order.id },
+                    select: { status: true },
+                })
+                if (current?.status !== SalesOrderStatus.DRAFT) return false
+                for (const change of changes) {
+                    const line = order.lines.find((row) => row.id === change.lineId)!
+                    await tx.salesOrderLine.update({
+                        where: { id: change.lineId },
+                        data: {
+                            discountBaseAmount: change.base,
+                            discountAmount: change.base.plus(line.discountAdjustmentAmount),
+                        },
+                    })
+                }
+                await tx.salesOrder.update({
+                    where: { id: order.id },
+                    data: { version: { increment: 1 } },
+                })
+                await this.events.record(tx, {
+                    entityType: 'SALES_ORDER',
+                    entityId: order.id,
+                    eventType: 'APPLY_ANNOUNCED_DISCOUNT',
+                    actorId: actor.userId,
+                    metadata: {
+                        at: at.toISOString(),
+                        lines: changes.map((change) => ({
+                            salesOrderLineId: change.lineId,
+                            lineNo: change.lineNo,
+                            discountBaseAmount: change.base.toString(),
+                        })),
+                    },
+                })
+                return true
+            })
+            if (!applied) {
+                skippedOrders.push(order.orderNo)
+                continue
+            }
+            updatedOrders += 1
+            updatedLines += changes.length
+        }
+
+        return { updatedOrders, updatedLines, skippedOrders, problems }
     }
 
     /**
@@ -1873,6 +2119,58 @@ export class SalesOrderWorkflowService {
     }
 
     /**
+     * Đơn lô có lịch thanh toán riêng: báo kế toán công nợ ngay khi duyệt. Khoản phải thu chỉ
+     * sinh khi phát hành hóa đơn, nên không báo ở đây thì kế toán chưa biết các ngày phải thu.
+     * Chỉ để biết, không giao việc. Số tiền gồm VAT, cùng cách chia với lúc phát hành hóa đơn
+     * và màn Kế hoạch thanh toán.
+     */
+    private async emitLotPaymentPlan(tx: Prisma.TransactionClient, orderId: string, actor: SalesActor) {
+        const order = await tx.salesOrder.findUniqueOrThrow({
+            where: { id: orderId },
+            select: {
+                orderNo: true,
+                approvalCycle: true,
+                customer: { select: { name: true } },
+                lines: { select: PAYMENT_PLAN_LINE_SELECT },
+                paymentPlans: { orderBy: [{ dueDate: 'asc' }, { sortOrder: 'asc' }] },
+            },
+        })
+        if (!order.paymentPlans.length) return
+
+        const total = paymentPlanOrderTotal(order.lines, await loadDefaultVat(tx))
+        const amounts = paymentPlanAmounts(order.paymentPlans, total)
+        const money = (value: Prisma.Decimal) => `${Math.round(value.toNumber()).toLocaleString('vi-VN')} đ`
+        const planSummary = order.paymentPlans
+            .map((plan, index) => {
+                const day = plan.dueDate.toISOString().slice(0, 10).split('-').reverse().join('/')
+                const percent = plan.percent ? `${plan.percent.toString()}% ` : ''
+                return `Đợt ${index + 1}: ${day} ${percent}(${money(amounts[index])})`
+            })
+            .join('; ')
+        await this.notificationOutbox.emit(
+            {
+                eventType: SALES_NOTIFICATION_EVENTS.LOT_PAYMENT_PLAN,
+                aggregateType: 'SALES_ORDER',
+                aggregateId: orderId,
+                dedupeKey: `${SALES_NOTIFICATION_EVENTS.LOT_PAYMENT_PLAN}:${orderId}:cycle${order.approvalCycle}`,
+                payload: {
+                    entityType: 'SALES_ORDER',
+                    entityId: orderId,
+                    orderNo: order.orderNo,
+                    customerName: order.customer.name,
+                    totalAmount: money(total),
+                    planSummary,
+                    // Quyền hạn mức tín dụng là của kế toán công nợ (và kế toán trưởng); quyền đối
+                    // trừ tiền về thì kế toán ngân hàng cũng có nên không dùng ở đây.
+                    recipientPermissionCodes: [PERMISSIONS.sales.creditManage],
+                    excludeUserIds: actor.userId ? [actor.userId] : [],
+                },
+            },
+            tx,
+        )
+    }
+
+    /**
      * Có hàng tự do mới (nhập kho, hóa đơn NCC mở hàng chờ): bù ngay cho các đơn đang chờ bù
      * vì hàng giữ của chúng đã được phân bổ lại cho đơn khác. Phải gọi trong cùng giao dịch
      * với sự kiện làm hàng tự do, để không đơn mới nào kịp giữ lô đó trước.
@@ -1969,6 +2267,7 @@ export class SalesOrderWorkflowService {
                 })
             }
             await this.lots.openPositions(tx, orderId)
+            await this.emitLotPaymentPlan(tx, orderId, actor)
             return outcome
         }
         const outcome = await this.reserveAndDispatch(tx, orderId, actor)

@@ -2,7 +2,9 @@ import { Injectable, NotFoundException } from '@nestjs/common'
 import { WorkflowTaskStatus } from '@prisma/client'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { COMMERCIAL_LOT_FLOW } from './flows/commercial-lot.flow'
+import { CONTRACT_LEGAL_FLOW } from './flows/contract-legal.flow'
 import { COMMERCIAL_RETAIL_FLOW } from './flows/commercial-retail.flow'
+import { SALES_ORDER_FLOW, SALES_WITHDRAWAL_FLOW } from './flows/sales.flow'
 import { TERM_PURCHASE_FLOW } from './flows/term-purchase.flow'
 import { chartBuckets, type Period, type PeriodKind, periodOf, shiftPeriod } from './workflow-period'
 import type { ProjectedStep } from './workflow-sync.service'
@@ -12,6 +14,9 @@ const FLOWS: Record<string, WorkflowFlowDef> = {
     [TERM_PURCHASE_FLOW.code]: TERM_PURCHASE_FLOW,
     [COMMERCIAL_LOT_FLOW.code]: COMMERCIAL_LOT_FLOW,
     [COMMERCIAL_RETAIL_FLOW.code]: COMMERCIAL_RETAIL_FLOW,
+    [CONTRACT_LEGAL_FLOW.code]: CONTRACT_LEGAL_FLOW,
+    [SALES_ORDER_FLOW.code]: SALES_ORDER_FLOW,
+    [SALES_WITHDRAWAL_FLOW.code]: SALES_WITHDRAWAL_FLOW,
 }
 const ACTIVE: WorkflowTaskStatus[] = [WorkflowTaskStatus.OPEN, WorkflowTaskStatus.IN_PROGRESS]
 const DAY = 24 * 3_600_000
@@ -55,6 +60,21 @@ export type TaskRow = {
     waitingOn: { stepKey: string; departmentKey: string; label: string }[]
 }
 
+/** Mỗi khối trên màn Việc của tôi trả trước chừng này dòng; "Hiện thêm" xin thêm theo bội số này. */
+export const MY_TASKS_PAGE = 20
+const MY_TASKS_MAX = 500
+
+/** Bộ lọc và số dòng mỗi khối cho màn Việc của tôi. */
+export type MyTasksView = {
+    /** Số dòng muốn xem theo từng khối (mã phòng → số dòng). */
+    limits?: Record<string, number>
+    /** Các khối đang bật "hiện việc đã xong". */
+    withDone?: string[]
+    flow?: string
+    focus?: 'late' | 'carried' | 'projected'
+    q?: string
+}
+
 type TaskLike = {
     id: string | null
     status: WorkflowTaskStatus | 'PROJECTED'
@@ -78,9 +98,9 @@ export class WorkflowQueryService {
     constructor(private readonly prisma: PrismaService) {}
 
     // ============ Việc của tôi ============
-    async myTasks(departments: WorkflowDepartmentKey[], kind: PeriodKind, anchor: Date, now = new Date()) {
+    async myTasks(departments: WorkflowDepartmentKey[], kind: PeriodKind, anchor: Date, view: MyTasksView = {}, now = new Date()) {
         const period = periodOf(kind, anchor)
-        const { tasks, projected } = await this.load(period, now)
+        const { tasks, projected } = await this.load(period, now, departments)
         const pick = (t: TaskLike) => this.inPeriod(t, period, now)
 
         const own = new Set<string>(departments)
@@ -113,18 +133,54 @@ export class WorkflowQueryService {
         }
 
         const ownRows = sections.filter((s) => s.own).flatMap((s) => s.tasks)
+        const flows = new Map<string, string>()
+        for (const r of sections.flatMap((s) => s.tasks)) flows.set(r.flowCode, r.flowLabel)
+
+        // Lọc + cắt trang ở máy chủ: mỗi khối chỉ trả `limit` dòng đầu (gấp nhất trước), kèm tổng và số đếm.
+        // Tóm tắt trên đầu tính trên toàn bộ việc, không theo bộ lọc.
+        const kw = view.q?.trim().toLowerCase()
+        const isLate = (r: TaskRow) => r.kind === 'open' && new Date(r.expectedAt) < now
+        const match = (r: TaskRow) =>
+            (!view.flow || r.flowCode === view.flow) &&
+            (view.focus !== 'late' || isLate(r)) &&
+            (view.focus !== 'carried' || (r.carried && r.kind !== 'done')) &&
+            (view.focus !== 'projected' || r.kind === 'projected') &&
+            (!kw || `${r.title} ${r.caseCode} ${r.detail ?? ''} ${r.note ?? ''}`.toLowerCase().includes(kw))
+        const paged = sections.map((s) => {
+            const rows = s.tasks.filter(match)
+            const notDone = rows.filter((r) => r.kind !== 'done')
+            const done = rows.filter((r) => r.kind === 'done')
+            const list = view.withDone?.includes(s.departmentKey) ? [...notDone, ...done] : notDone
+            const limit = Math.min(Math.max(view.limits?.[s.departmentKey] ?? MY_TASKS_PAGE, 1), MY_TASKS_MAX)
+            return {
+                departmentKey: s.departmentKey,
+                label: s.label,
+                own: s.own,
+                tasks: list.slice(0, limit),
+                total: list.length,
+                counts: {
+                    open: notDone.filter((r) => r.kind === 'open').length,
+                    late: notDone.filter(isLate).length,
+                    carried: notDone.filter((r) => r.carried).length,
+                    projected: notDone.filter((r) => r.kind === 'projected').length,
+                    done: done.length,
+                },
+            }
+        })
+
         return {
             period: { kind, start: period.start.toISOString(), end: period.end.toISOString() },
             departments,
+            flows: [...flows].map(([code, label]) => ({ code, label })),
             summary: {
                 open: ownRows.filter((r) => r.kind === 'open').length,
-                late: ownRows.filter((r) => r.kind === 'open' && new Date(r.expectedAt) < now).length,
+                late: ownRows.filter(isLate).length,
                 carriedIn: ownRows.filter((r) => r.carried && r.kind !== 'done').length,
                 done: ownRows.filter((r) => r.kind === 'done' && !r.carriedOut).length,
                 projected: ownRows.filter((r) => r.kind === 'projected').length,
                 related: sections.filter((s) => !s.own).reduce((a, s) => a + s.tasks.filter((r) => r.kind === 'open').length, 0),
             },
-            sections,
+            sections: paged,
         }
     }
 
@@ -266,7 +322,12 @@ export class WorkflowQueryService {
      * hồ sơ đang chạy, việc sắp tới lượt, hoạt động gần đây, xu hướng 8 tuần.
      */
     async overview(department: WorkflowDepartmentKey, now = new Date()) {
-        const flow = TERM_PURCHASE_FLOW
+        // Pháp chế theo dõi hồ sơ hợp đồng, Bán hàng theo dõi đơn bán; các phòng khác theo dõi hồ sơ TERM.
+        const flow = department === 'LEGAL' ? CONTRACT_LEGAL_FLOW : department === 'SALES' ? SALES_ORDER_FLOW : TERM_PURCHASE_FLOW
+        const isTerm = flow === TERM_PURCHASE_FLOW
+        // Hợp đồng sống cả năm: tuổi hồ sơ không nói lên gì, chỉ TERM mới nhắc "quá 3 tuần".
+        const longOpenDays = isTerm ? LONG_OPEN_DAYS : null
+        const stationDefs = isTerm ? TERM_STATIONS : flow.steps.map((s) => ({ key: s.key, label: s.label, steps: [s.key] }))
         const week = periodOf('week', now)
         const today = periodOf('day', now)
         const from = shiftPeriod(week, -7).start
@@ -300,7 +361,7 @@ export class WorkflowQueryService {
         const ages = cases.map((c) => Math.floor((now.getTime() - c.openedAt.getTime()) / DAY))
 
         // Trạm của luồng TERM: số việc đang mở và thời gian chờ lâu nhất, để thấy trạm nào đang ùn.
-        const stations = TERM_STATIONS.map((st) => {
+        const stations = stationDefs.map((st) => {
             const here = open.filter((t) => t.flowCode === flow.code && st.steps.includes(t.stepKey))
             const waits = here.map((t) => (now.getTime() - t.availableAt.getTime()) / DAY)
             return {
@@ -412,8 +473,9 @@ export class WorkflowQueryService {
                 doneWeek: doneWeek.length,
                 onTimeWeekPct: doneWeek.length ? Math.round((onTimeWeek / doneWeek.length) * 100) : null,
                 openCases: cases.length,
-                longOpenCases: ages.filter((a) => a > LONG_OPEN_DAYS).length,
+                longOpenCases: longOpenDays === null ? 0 : ages.filter((a) => a > longOpenDays).length,
             },
+            caseFlow: { code: flow.code, label: isTerm ? 'Mua kỳ hạn' : 'Hợp đồng', longOpenDays },
             stations,
             cases: caseRows,
             todo: mine
@@ -438,12 +500,20 @@ export class WorkflowQueryService {
     }
 
     // ============ Nội bộ ============
-    private async load(period: Period, now: Date) {
+    /**
+     * Việc của các phòng đang xem; phòng khác chỉ lấy việc đang mở (để biết phòng mình đang chờ ai).
+     * Việc dự kiến chỉ lấy của phòng đang xem.
+     */
+    private async load(period: Period, now: Date, departments: WorkflowDepartmentKey[]) {
         const prevStart = shiftPeriod(period, -1).start
         const rows = await this.prisma.workflowTask.findMany({
             where: {
                 status: { not: 'CANCELLED' },
-                OR: [{ status: { in: ACTIVE } }, { doneAt: { gte: prevStart } }, { expectedAt: { gte: prevStart, lt: period.end } }],
+                OR: [
+                    { status: { in: ACTIVE } },
+                    { departmentKey: { in: departments }, doneAt: { gte: prevStart } },
+                    { departmentKey: { in: departments }, expectedAt: { gte: prevStart, lt: period.end } },
+                ],
             },
             include: { case: { select: { caseCode: true } } },
         })
@@ -459,6 +529,7 @@ export class WorkflowQueryService {
                 const meta = (c.meta ?? {}) as { detail?: string; projected?: ProjectedStep[] }
                 const flow = FLOWS[c.flowCode]
                 for (const p of meta.projected ?? []) {
+                    if (!departments.includes(p.departmentKey as WorkflowDepartmentKey)) continue
                     const def = flow?.steps.find((s) => s.key === p.stepKey)
                     projected.push({
                         id: null,
@@ -558,8 +629,17 @@ function toRow(t: TaskLike, kind: TaskRow['kind'], flags: { carried?: boolean; c
     }
 }
 
-/** Đang mở trước (dự kiến sớm nhất lên đầu), rồi việc dự kiến, cuối cùng việc đã xong (mới nhất trước). */
+/**
+ * Đang mở trước, rồi việc dự kiến, cuối cùng việc đã xong.
+ * Việc đang mở: việc mới tới lượt (giao sau) lên đầu — không xếp theo hạn/ưu tiên, mức ưu tiên
+ * vẫn hiện ở cột riêng. Việc dự kiến: sắp tới lượt trước. Việc đã xong: xong gần nhất trước.
+ */
 function sortRows(rows: TaskRow[]) {
     const rank = { open: 0, projected: 1, done: 2 } as const
-    return rows.sort((a, b) => rank[a.kind] - rank[b.kind] || (a.kind === 'done' ? (b.doneAt ?? '').localeCompare(a.doneAt ?? '') : a.expectedAt.localeCompare(b.expectedAt)))
+    const key = (r: TaskRow) => (r.kind === 'done' ? (r.doneAt ?? '') : r.availableAt)
+    return rows.sort((a, b) => {
+        if (rank[a.kind] !== rank[b.kind]) return rank[a.kind] - rank[b.kind]
+        const byTime = a.kind === 'projected' ? key(a).localeCompare(key(b)) : key(b).localeCompare(key(a))
+        return byTime || a.expectedAt.localeCompare(b.expectedAt)
+    })
 }

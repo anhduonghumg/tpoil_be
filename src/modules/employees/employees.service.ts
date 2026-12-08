@@ -4,7 +4,6 @@ import { Prisma } from '@prisma/client'
 import { CreateEmployeeDto } from './dto/create-employee.dto'
 import { UpdateEmployeeDto } from './dto/update-employee.dto'
 import { AppException } from 'src/common/errors/app-exception'
-import { v7 as uuidv7 } from 'uuid'
 import dayjs from 'dayjs'
 import customParseFormat from 'dayjs/plugin/customParseFormat'
 dayjs.extend(customParseFormat)
@@ -45,8 +44,11 @@ function toJsonString(v?: any) {
     }
 }
 
-function generateEmployeeCode() {
-    return `NV-${uuidv7().replace(/-/g, '').slice(-10).toUpperCase()}`
+/** Mã tự sinh dạng NV001, NV002…: lấy số lớn nhất trong các mã NV+số (kể cả nhân viên đã xóa) rồi cộng 1. */
+async function nextEmployeeCode(tx: Prisma.TransactionClient) {
+    const rows = await tx.$queryRaw<{ max: number | null }[]>`
+        SELECT MAX(CAST(SUBSTRING(code FROM 3) AS INTEGER)) AS max FROM "Employee" WHERE code ~ '^NV[0-9]{1,9}$'`
+    return `NV${String(Number(rows[0]?.max ?? 0) + 1).padStart(3, '0')}`
 }
 
 // function normalizeCitizen(citizen?: any) {
@@ -137,7 +139,7 @@ export class EmployeesService {
     ) {
         if (dto.siteId) {
             const site = await tx.site.findUnique({ where: { id: dto.siteId }, select: { id: true } })
-            if (!site) throw new NotFoundException('Khong tim thay site duoc chon')
+            if (!site) throw new NotFoundException('Không tìm thấy cơ sở/tòa nhà được chọn. Vui lòng chọn lại.')
         }
 
         if (dto.managerId) {
@@ -145,7 +147,7 @@ export class EmployeesService {
                 where: { id: dto.managerId, deletedAt: null },
                 select: { id: true },
             })
-            if (!manager) throw new NotFoundException('Khong tim thay quan ly duoc chon')
+            if (!manager) throw new NotFoundException('Không tìm thấy quản lý được chọn.')
         }
 
         const departmentIds = dto.departmentIds ?? (dto.departmentId ? [dto.departmentId] : [])
@@ -234,10 +236,15 @@ export class EmployeesService {
 
     async create(dto: CreateEmployeeDto) {
         const data = mapCreateInput(dto)
-        data.code = normStr(dto.code) ?? generateEmployeeCode()
+        const manualCode = normStr(dto.code)
         try {
             return await this.prisma.$transaction(async (tx) => {
                 await this.validateRelations(tx, dto)
+                if (!manualCode) {
+                    // Khóa theo giao dịch để hai người tạo cùng lúc không lấy trùng số.
+                    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('employee-code'))`
+                }
+                data.code = manualCode ?? (await nextEmployeeCode(tx))
                 const emp = await tx.employee.create({ data })
                 const deptIds = dto.departmentIds ?? (dto.departmentId ? [dto.departmentId] : [])
                 if (deptIds && deptIds.length) {

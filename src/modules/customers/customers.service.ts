@@ -19,6 +19,11 @@ import {
     PartyBankAccountInputDto,
     UpdatePartyBankAccountDto,
 } from './dto/party-bank-account.dto'
+import { OWNER_FIELDS, ownerEffectiveDates, ownerSnapshotKeys, recordOwnerChanges, vnToday, type OwnerSnapshot } from './customer-owner-history'
+
+/** Người phụ trách hiện tại của một khách (đủ 4 vai trò). */
+const ownerSnapshot = (party: OwnerSnapshot): OwnerSnapshot =>
+    Object.fromEntries(ownerSnapshotKeys.map((key) => [key, party[key] ?? null])) as OwnerSnapshot
 
 /** Một dòng tài khoản ngân hàng đã được chuẩn hóa, sẵn sàng ghi xuống DB. */
 type NormalizedBankAccount = {
@@ -427,12 +432,16 @@ export class CustomersService {
     }
 
     // Create
-    async create(dto: CreateCustomerDto) {
-        return this.prisma.$transaction(tx => this.createInTransaction(dto, tx), { timeout: 15_000 })
+    async create(dto: CreateCustomerDto, changedById?: string | null) {
+        return this.prisma.$transaction(tx => this.createInTransaction(dto, tx, { changedById }), { timeout: 15_000 })
     }
 
     /** Shared by manual entry and the atomic Excel import. */
-    async createInTransaction(dto: CreateCustomerDto, tx: Prisma.TransactionClient) {
+    async createInTransaction(
+        dto: CreateCustomerDto,
+        tx: Prisma.TransactionClient,
+        options: { source?: 'CREATE' | 'IMPORT'; changedById?: string | null } = {},
+    ) {
         await this.lockPartyWrites(tx)
         dto = this.normalizeRequiredFields(dto)
         let code = dto.code
@@ -504,6 +513,15 @@ export class CustomersService {
         }
 
         const created = await tx.party.create({ data })
+        // Lịch sử người phụ trách: mốc đầu của khách mới.
+        await recordOwnerChanges(tx, {
+            partyId: created.id,
+            before: null,
+            after: ownerSnapshot(created),
+            effectiveFrom: ownerEffectiveDates(dto.ownerEffectiveDates, dto.ownersEffectiveFrom),
+            source: options.source ?? 'CREATE',
+            changedById: options.changedById,
+        })
         // Trục thương nhân mở kỳ trước, syncPartyRoles để yên các vai trò nó vừa mở.
         if (merchantRole) {
             await this.merchants.setMerchantRole(
@@ -569,11 +587,11 @@ export class CustomersService {
     }
 
     // Update
-    async update(id: string, dto: UpdateCustomerDto) {
-        return this.prisma.$transaction(tx => this.updateInTransaction(id, dto, tx), { timeout: 15_000 })
+    async update(id: string, dto: UpdateCustomerDto, changedById?: string | null) {
+        return this.prisma.$transaction(tx => this.updateInTransaction(id, dto, tx, changedById), { timeout: 15_000 })
     }
 
-    private async updateInTransaction(id: string, dto: UpdateCustomerDto, tx: Prisma.TransactionClient) {
+    private async updateInTransaction(id: string, dto: UpdateCustomerDto, tx: Prisma.TransactionClient, changedById?: string | null) {
         await this.lockPartyWrites(tx)
         const existing = await tx.party.findFirst({
             where: { id, deletedAt: null },
@@ -677,6 +695,15 @@ export class CustomersService {
 
         await this.assertUniqueParty(tx, undefined, dto.taxCode!, id)
         const updated = await tx.party.update({ where: { id }, data })
+        // Đổi người phụ trách: ghi lịch sử kèm ngày áp dụng (tra lại người phụ trách của tháng cũ).
+        await recordOwnerChanges(tx, {
+            partyId: id,
+            before: ownerSnapshot(existing),
+            after: ownerSnapshot(updated),
+            effectiveFrom: ownerEffectiveDates(dto.ownerEffectiveDates, dto.ownersEffectiveFrom),
+            source: 'EDIT',
+            changedById,
+        })
         // Trục thương nhân chạy TRƯỚC: đổi loại là mở một kỳ mới chứ không ghi đè, kỳ
         // cũ được đóng ngay trước ngày hiệu lực để chứng từ cũ vẫn tra ra đúng loại
         // của nó. Xong rồi syncPartyRoles mới xử lý phần vai trò còn lại, dựa trên
@@ -696,6 +723,65 @@ export class CustomersService {
             select: { role: true },
         })
         return this.apiParty({ ...updated, roles })
+    }
+
+    /**
+     * Hủy một dòng lịch sử người phụ trách nhập nhầm (giữ lại để tra cứu, không còn được tính). Người phụ trách hiện tại
+     * của khách trả về theo dòng còn hiệu lực mới nhất của vai trò đó. Các bộ chứng từ từ tháng áp dụng trở đi được bộ quét
+     * làm mới lại.
+     */
+    async cancelOwnerChange(partyId: string, changeId: string, reason: string, userId?: string | null) {
+        if (!reason?.trim()) throw new BadRequestException('Ghi rõ lý do hủy (VD: chọn nhầm người).')
+        return this.prisma.$transaction(async (tx) => {
+            const row = await tx.customerOwnerChange.findFirst({ where: { id: changeId, partyId } })
+            if (!row) throw new NotFoundException('Không thấy dòng lịch sử này.')
+            if (row.cancelledAt) throw new BadRequestException('Dòng này đã hủy rồi.')
+            if (row.source === 'BACKFILL') throw new BadRequestException('Không hủy được mốc ban đầu — sửa người phụ trách kèm ngày áp dụng thay vì hủy.')
+            await tx.customerOwnerChange.update({
+                where: { id: row.id },
+                data: { cancelledAt: new Date(), cancelledById: userId ?? null, cancelReason: reason.trim() },
+            })
+            // Người phụ trách hiện tại = dòng còn hiệu lực mới nhất (ngày áp dụng ≤ hôm nay) của vai trò này.
+            const current = await tx.customerOwnerChange.findFirst({
+                where: { partyId, role: row.role, cancelledAt: null, effectiveFrom: { lte: vnToday() } },
+                orderBy: [{ effectiveFrom: 'desc' }, { createdAt: 'desc' }],
+                select: { employeeId: true },
+            })
+            const field = OWNER_FIELDS[row.role]
+            await tx.party.update({ where: { id: partyId }, data: { [field]: current?.employeeId ?? null } })
+            return { role: row.role, currentEmployeeId: current?.employeeId ?? null }
+        })
+    }
+
+    /** Lịch sử người phụ trách của một khách, mới nhất trước (kèm tên người phụ trách, người cũ, người đổi). */
+    async ownerHistory(id: string) {
+        const rows = await this.prisma.customerOwnerChange.findMany({
+            where: { partyId: id },
+            orderBy: [{ effectiveFrom: 'desc' }, { createdAt: 'desc' }],
+            take: 200,
+        })
+        const employeeIds = [...new Set(rows.flatMap((row) => [row.employeeId, row.previousEmployeeId]).filter((v): v is string => !!v))]
+        const userIds = [...new Set(rows.flatMap((row) => [row.changedById, row.cancelledById]).filter((v): v is string => !!v))]
+        const [employees, users] = await Promise.all([
+            this.prisma.employee.findMany({ where: { id: { in: employeeIds } }, select: { id: true, fullName: true, code: true } }),
+            this.prisma.user.findMany({ where: { id: { in: userIds } }, select: { id: true, name: true, username: true, employee: { select: { fullName: true } } } }),
+        ])
+        const employee = new Map(employees.map((e) => [e.id, e.fullName ?? e.code]))
+        const user = new Map(users.map((u) => [u.id, u.employee?.fullName || u.name || u.username]))
+        return rows.map((row) => ({
+            id: row.id,
+            role: row.role,
+            employeeId: row.employeeId,
+            employeeName: row.employeeId ? (employee.get(row.employeeId) ?? null) : null,
+            previousEmployeeName: row.previousEmployeeId ? (employee.get(row.previousEmployeeId) ?? null) : null,
+            effectiveFrom: row.effectiveFrom.toISOString().slice(0, 10),
+            source: row.source,
+            changedBy: row.changedById ? (user.get(row.changedById) ?? null) : null,
+            createdAt: row.createdAt,
+            cancelledAt: row.cancelledAt,
+            cancelledBy: row.cancelledById ? (user.get(row.cancelledById) ?? null) : null,
+            cancelReason: row.cancelReason,
+        }))
     }
 
     // Soft delete

@@ -1,13 +1,15 @@
 /** Phòng phụ trách một bước. Khớp với phân hệ (workspace) bên frontend. */
-export const WORKFLOW_DEPARTMENTS = ['PURCHASE', 'BANKING', 'OPERATIONS', 'WAREHOUSE', 'ACCOUNTING', 'EXECUTIVE'] as const
+export const WORKFLOW_DEPARTMENTS = ['PURCHASE', 'SALES', 'BANKING', 'OPERATIONS', 'WAREHOUSE', 'ACCOUNTING', 'LEGAL', 'EXECUTIVE'] as const
 export type WorkflowDepartmentKey = (typeof WORKFLOW_DEPARTMENTS)[number]
 
 export const WORKFLOW_DEPARTMENT_LABELS: Record<WorkflowDepartmentKey, string> = {
     PURCHASE: 'Mua hàng',
+    SALES: 'Bán hàng',
     BANKING: 'Ngân hàng',
     OPERATIONS: 'Vận hành',
     WAREHOUSE: 'Kho',
     ACCOUNTING: 'Kế toán',
+    LEGAL: 'Pháp chế',
     EXECUTIVE: 'Ban giám đốc',
 }
 
@@ -41,6 +43,10 @@ export type WorkflowStepFact = {
     note?: string | null
     /** Mốc dự kiến riêng của bước, ví dụ ETA của tàu. */
     expectedAt?: Date | null
+    /** Bước chỉ tới lượt từ mốc này, ví dụ gia hạn hợp đồng từ 30 ngày trước ngày hết hạn. */
+    availableAt?: Date | null
+    /** Hạn cứng của bước, thay cho hạn tính theo giờ dự kiến, ví dụ ngày hết hạn hợp đồng. */
+    dueAt?: Date | null
 }
 
 export type WorkflowCaseFacts = {

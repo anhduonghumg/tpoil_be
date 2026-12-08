@@ -1,5 +1,9 @@
 // src/modules/purchases/purchase-orders/purchase-orders.service.ts
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
+import { PurchaseOrderTemplatesService } from '../order-templates/purchase-order-templates.service'
+import { resolveTemplateContent, type OrderTemplateContent } from '../order-templates/order-template.definitions'
+import { renderOrderTemplateHtml, type OrderHtmlDoc } from '../order-templates/order-template.html'
+import type { OrderTemplatePrintDto } from '../order-templates/dto/order-template.dto'
 import {
     BackgroundJobStatus,
     ManagerRole,
@@ -14,6 +18,7 @@ import {
 } from '@prisma/client'
 import { ContractCheckService } from './contract-check.service'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
+import { PdfRendererService } from 'src/infra/pdf/pdf-renderer.service'
 import { PaymentTermType } from './dto/purchase-order.dto'
 import { BackgroundJobsService } from 'src/modules/background-jobs/background-jobs.service'
 import { JobArtifactsService } from 'src/modules/job-artifacts/job-artifacts.service'
@@ -25,9 +30,7 @@ import { createHash } from 'crypto'
 import { PDFDocument } from 'pdf-lib'
 import * as fs from 'fs/promises'
 import * as path from 'path'
-import * as puppeteer from 'puppeteer-core'
 import { renderPurchaseOrderPrintHtml } from './templates/purchase-order-print.template'
-import { Browser } from 'puppeteer-core'
 import { PaymentRequestPrintData, renderPaymentRequestPrintHtml } from './templates/payment-request-print.template'
 import { NotificationOutboxService } from 'src/modules/notifications/notification-outbox.service'
 import { PURCHASE_NOTIFICATION_EVENTS } from 'src/modules/notifications/notification-events'
@@ -37,61 +40,18 @@ import { PartyMerchantService } from 'src/modules/customers/party-merchant.servi
 @Injectable()
 export class PurchaseOrdersService {
     constructor(
+        private readonly templates: PurchaseOrderTemplatesService,
         private readonly prisma: PrismaService,
         private readonly contractCheck: ContractCheckService,
         private readonly backgroundJobsService: BackgroundJobsService,
         private readonly jobArtifactsService: JobArtifactsService,
         private readonly notificationOutbox: NotificationOutboxService,
         private readonly merchants: PartyMerchantService,
+        private readonly pdf: PdfRendererService,
     ) {}
 
-    private async renderMergedPdfFromHtmls(htmls: string[]): Promise<Buffer> {
-        let browser: Browser | null = null
-
-        try {
-            browser = await puppeteer.launch({
-                executablePath: process.env.CHROME_PATH,
-                headless: true,
-                args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'],
-            })
-
-            const mergedPdf = await PDFDocument.create()
-
-            for (const html of htmls) {
-                const page = await browser.newPage()
-
-                try {
-                    await page.setContent(html, { waitUntil: 'networkidle0' })
-
-                    const pdfBuffer = await page.pdf({
-                        format: 'A4',
-                        printBackground: true,
-                        margin: {
-                            top: '10mm',
-                            right: '10mm',
-                            bottom: '10mm',
-                            left: '10mm',
-                        },
-                    })
-
-                    const partPdf = await PDFDocument.load(pdfBuffer)
-                    const pages = await mergedPdf.copyPages(partPdf, partPdf.getPageIndices())
-
-                    for (const p of pages) {
-                        mergedPdf.addPage(p)
-                    }
-                } finally {
-                    await page.close()
-                }
-            }
-
-            const mergedBytes = await mergedPdf.save()
-            return Buffer.from(mergedBytes)
-        } finally {
-            if (browser) {
-                await browser.close()
-            }
-        }
+    private renderMergedPdfFromHtmls(htmls: string[]): Promise<Buffer> {
+        return this.pdf.render(htmls, { margin: { top: '10mm', right: '10mm', bottom: '10mm', left: '10mm' } })
     }
 
     private async resolveCustomerAddressAtDate(customerId: string, at: Date): Promise<string | null> {
@@ -1958,9 +1918,9 @@ export class PurchaseOrdersService {
             const unitPrice = Number(line.unitPrice ?? 0)
             const discountAmount = Number(line.discountAmount ?? 0)
 
-            const rawAmount = qty * unitPrice
-            const lineTotal = rawAmount - discountAmount
-            const payableUnitPrice = qty > 0 ? lineTotal / qty : unitPrice
+            // Chiết khấu nhập theo "CK/đv" (mỗi lít), giống lúc tạo đơn: thành tiền = SL × (giá − CK).
+            const payableUnitPrice = Math.max(unitPrice - discountAmount, 0)
+            const lineTotal = qty * payableUnitPrice
 
             return {
                 index: index + 1,
@@ -1999,7 +1959,6 @@ export class PurchaseOrdersService {
         await this.backgroundJobsService.markProcessing(runId)
 
         const publicDir = path.join(process.cwd(), 'public', 'po')
-        let browser: puppeteer.Browser | null = null
 
         try {
             await fs.mkdir(publicDir, { recursive: true })
@@ -2012,12 +1971,6 @@ export class PurchaseOrdersService {
             if (!ids.length) {
                 throw new Error('PRINT_BATCH_INPUT_NOT_FOUND')
             }
-
-            browser = await puppeteer.launch({
-                executablePath: process.env.CHROME_PATH,
-                headless: true,
-                args: ['--no-sandbox', '--disable-setuid-sandbox'],
-            })
 
             const mergedPdf = await PDFDocument.create()
 
@@ -2046,33 +1999,14 @@ export class PurchaseOrdersService {
                     })
 
                     const html = renderPurchaseOrderPrintHtml(data)
-                    const page = await browser.newPage()
+                    const partPdf = await PDFDocument.load(await this.pdf.render([html]))
+                    const pages = await mergedPdf.copyPages(partPdf, partPdf.getPageIndices())
 
-                    try {
-                        await page.setContent(html, { waitUntil: 'networkidle0' })
-
-                        const pdfBuffer = await page.pdf({
-                            format: 'A4',
-                            printBackground: true,
-                            margin: {
-                                top: '12mm',
-                                right: '10mm',
-                                bottom: '12mm',
-                                left: '10mm',
-                            },
-                        })
-
-                        const partPdf = await PDFDocument.load(pdfBuffer)
-                        const pages = await mergedPdf.copyPages(partPdf, partPdf.getPageIndices())
-
-                        for (const p of pages) {
-                            mergedPdf.addPage(p)
-                        }
-
-                        success++
-                    } finally {
-                        await page.close()
+                    for (const p of pages) {
+                        mergedPdf.addPage(p)
                     }
+
+                    success++
                 } catch (error) {
                     failed++
                     throw error
@@ -2126,50 +2060,127 @@ export class PurchaseOrdersService {
         } catch (error) {
             await this.backgroundJobsService.markFailed(runId, error)
             throw error
-        } finally {
-            if (browser) {
-                await browser.close()
-            }
         }
     }
 
-    async generateSinglePrintPdf(poId: string): Promise<Buffer> {
-        const data = await this.buildPrintData(poId)
+    /* ===================== Đơn đặt hàng theo mẫu của NCC (mua thương mại) ===================== */
 
-        const html = renderPurchaseOrderPrintHtml(data)
+    private async loadForTemplate(poId: string) {
+        const po = await this.prisma.purchaseOrder.findUnique({
+            where: { id: poId },
+            include: {
+                supplier: { select: { id: true, name: true, defaultDeliveryLocation: true, defaultPurchaseContractNo: true } },
+                contract: { select: { code: true, startDate: true } },
+                lines: { orderBy: { lineNo: 'asc' }, include: { product: { select: { name: true } }, receivingWarehouse: { select: { name: true } } } },
+            },
+        })
+        if (!po) throw new NotFoundException('PURCHASE_ORDER_NOT_FOUND')
+        return po
+    }
 
-        let browser: puppeteer.Browser | null = null
-
-        try {
-            browser = await puppeteer.launch({
-                executablePath: process.env.CHROME_PATH,
-                headless: true,
-                args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'],
-            })
-
-            const page = await browser.newPage()
-
-            await page.setContent(html, {
-                waitUntil: 'networkidle0',
-            })
-
-            const pdfBuffer = await page.pdf({
-                format: 'A4',
-                printBackground: true,
-                margin: {
-                    top: '12mm',
-                    right: '10mm',
-                    bottom: '12mm',
-                    left: '10mm',
-                },
-            })
-
-            return Buffer.from(pdfBuffer)
-        } finally {
-            if (browser) {
-                await browser.close()
+    /**
+     * Dòng hàng in theo mẫu (giống cách đơn mua TM tính tiền): giá bán lẻ = đơn giá, chiết khấu = CK/lít ("CK/đv"),
+     * giá thanh toán = giá − CK, cả ba đã gồm VAT nếu dòng có thuế; thành tiền = số lượng × giá thanh toán.
+     */
+    private templateDocOf(po: Awaited<ReturnType<PurchaseOrdersService['loadForTemplate']>>): OrderHtmlDoc {
+        const lines = po.lines.map((l) => {
+            const qty = Number(l.orderedQty ?? 0)
+            const vat = 1 + Number(l.taxRate ?? 0) / 100
+            const price = Number(l.unitPrice ?? 0) * vat
+            const discount = Number(l.discountAmount ?? 0) * vat
+            const unit = Math.max(price - discount, 0)
+            return {
+                productName: l.product?.name ?? '',
+                qtyLiter: qty,
+                retailPriceVndPerLiter: price,
+                discountVndPerLiter: discount,
+                unitPriceVndPerLiter: unit,
+                amountVnd: Math.round(qty * unit),
+                warehouseText: l.receivingWarehouse?.name ?? null,
             }
+        })
+        return {
+            documentNo: po.orderNo,
+            documentDate: po.orderDate,
+            supplierName: po.supplier.name,
+            deliveryLocation: this.normalizeText(po.supplier.defaultDeliveryLocation) ?? lines[0]?.warehouseText ?? null,
+            totalQtyLiter: lines.reduce((t, l) => t + l.qtyLiter, 0),
+            totalAmountVnd: lines.reduce((t, l) => t + l.amountVnd, 0),
+            lines,
         }
+    }
+
+    private templateVarsOf(po: Awaited<ReturnType<PurchaseOrdersService['loadForTemplate']>>, doc: OrderHtmlDoc, laycan?: string | null) {
+        const day = (v?: Date | null) => (v ? this.formatDate(v) : null)
+        const nf = (v: number) => v.toLocaleString('vi-VN', { maximumFractionDigits: 0 })
+        const warehouses = [...new Set(doc.lines.map((l) => l.warehouseText).filter(Boolean))].join(', ')
+        return {
+            ncc: po.supplier.name,
+            hop_dong: this.normalizeText(po.contractNo) ?? po.contract?.code ?? this.normalizeText(po.supplier.defaultPurchaseContractNo) ?? null,
+            ngay_hop_dong: day(po.contract?.startDate ?? null),
+            phu_luc: null,
+            kho_nhan: warehouses || null,
+            dia_diem_nhan: doc.deliveryLocation ?? null,
+            ngay_nhan: day(po.expectedDate),
+            nha_may: null,
+            laycan: laycan?.trim() || null,
+            tau: null,
+            bill: null,
+            thanh_toan: this.mapPaymentModeText(po.paymentMode),
+            so_luong: nf(doc.totalQtyLiter ?? 0),
+            tong_tien: nf(doc.totalAmountVnd ?? 0),
+            tong_tien_105: nf(Math.round((doc.totalAmountVnd ?? 0) * 1.05)),
+            so_don: po.orderNo,
+            ngay_don: day(po.orderDate),
+        } as Record<string, string | null>
+    }
+
+    /** Xem trước đơn đặt hàng theo mẫu của NCC (mua thương mại): các mẫu dùng được, mẫu đang chọn, câu chữ đã điền. */
+    async printPreview(poId: string, dto: OrderTemplatePrintDto = {}) {
+        const po = await this.loadForTemplate(poId)
+        const list = await this.templates.forSupplier(po.supplierCustomerId, 'COMMERCIAL')
+        const templates = list.map((t) => ({ id: t.id, name: t.name, scope: t.scope, isDefault: t.isDefault, sourceSheet: t.sourceSheet }))
+        const saved = po.printContent as (OrderTemplateContent & { templateId?: string }) | null
+        // Mở lại: dùng đúng câu chữ đã lưu lần in trước.
+        if (dto.templateId === undefined && saved?.templateId) {
+            return { templates, templateId: saved.templateId, content: saved.templateId === 'SYSTEM' ? null : saved }
+        }
+        if (dto.templateId === 'SYSTEM') return { templates, templateId: 'SYSTEM', content: null }
+        const t = dto.templateId ? list.find((x) => x.id === dto.templateId) : list[0]
+        if (!t) return { templates, templateId: 'SYSTEM', content: null }
+        const doc = this.templateDocOf(po)
+        const content = resolveTemplateContent(PurchaseOrderTemplatesService.shape(t), this.templateVarsOf(po, doc, dto.laycan), dto.content, dto.laycan)
+        return { templates, templateId: t.id, content }
+    }
+
+    /** Lưu mẫu + câu chữ cho bản in đơn (lần in sau giữ nguyên). */
+    async savePrintContent(poId: string, dto: OrderTemplatePrintDto) {
+        const preview = await this.printPreview(poId, { ...dto, templateId: dto.templateId ?? 'SYSTEM' })
+        const value = preview.content ? (preview.content as unknown as Prisma.InputJsonValue) : ({ templateId: 'SYSTEM' } as Prisma.InputJsonValue)
+        await this.prisma.purchaseOrder.update({ where: { id: poId }, data: { printContent: value } })
+        return { ok: true, templateId: preview.templateId }
+    }
+
+    /** HTML bản in theo mẫu của NCC; null = in theo mẫu hệ thống. */
+    private async templatePrintHtml(poId: string): Promise<string | null> {
+        const po = await this.loadForTemplate(poId)
+        if (po.bizType !== 'COMMERCIAL') return null
+        const saved = po.printContent as (OrderTemplateContent & { templateId?: string }) | null
+        if (saved?.templateId === 'SYSTEM') return null
+        const doc = this.templateDocOf(po)
+        let content: OrderTemplateContent | null = saved?.title ? saved : null
+        if (!content) {
+            const t = (await this.templates.forSupplier(po.supplierCustomerId, 'COMMERCIAL'))[0]
+            if (t) content = resolveTemplateContent(PurchaseOrderTemplatesService.shape(t), this.templateVarsOf(po, doc))
+        }
+        return content ? renderOrderTemplateHtml(doc, content) : null
+    }
+
+    async generateSinglePrintPdf(poId: string): Promise<Buffer> {
+        // Đơn mua thương mại: NCC có mẫu đơn riêng thì in theo mẫu; không có thì mẫu hệ thống.
+        const html = (await this.templatePrintHtml(poId)) ?? renderPurchaseOrderPrintHtml(await this.buildPrintData(poId))
+
+        return this.pdf.render([html])
     }
 
     // async printBatchSync(dto: CreatePurchaseOrderPrintBatchDto): Promise<Buffer> {

@@ -29,6 +29,7 @@ export class AuthController {
 
         await this.auth.recordAttempt(dto.identifier, true, dto.identifier, req.ip, req.headers['user-agent'] as string)
         await this.auth.updateLastLogin(req.user.id)
+        await this.auth.auditAuth('LOGIN', { userId: req.user.id, ip: req.ip, ua: req.headers['user-agent'] as string, path: req.originalUrl })
         // this.logger.info({ msg: "Đăng nhập thành công!", userId: req.user.id, email: dto.email });
 
         try {
@@ -50,6 +51,8 @@ export class AuthController {
     @Post('logout')
     async logout(@Req() req, @Res({ passthrough: true }) res) {
         const sidName = 'sid'
+        const userId: string | undefined = req.user?.id ?? req.session?.auth?.userId
+        if (userId) await this.auth.auditAuth('LOGOUT', { userId, ip: req.ip, ua: req.headers['user-agent'] as string, path: req.originalUrl })
         await new Promise<void>((resolve) => req.logout(() => resolve()))
         await new Promise<void>((resolve) => req.session?.destroy(() => resolve()))
         res?.clearCookie(sidName, { httpOnly: true, sameSite: 'lax', secure: false })
@@ -70,7 +73,9 @@ export class AuthController {
 
     @UseGuards(LoggedInGuard)
     @Patch('me/password')
-    changePassword(@Req() req: { user: { id: string } }, @Body() dto: ChangePasswordDto) {
-        return this.auth.changePassword(req.user.id, dto.currentPassword, dto.newPassword)
+    async changePassword(@Req() req: { user: { id: string }; ip?: string; headers?: Record<string, unknown> }, @Body() dto: ChangePasswordDto) {
+        const result = await this.auth.changePassword(req.user.id, dto.currentPassword, dto.newPassword)
+        await this.auth.auditAuth('PASSWORD_CHANGE', { userId: req.user.id, ip: req.ip, ua: req.headers?.['user-agent'] as string | undefined, path: '/auth/me/password' })
+        return result
     }
 }

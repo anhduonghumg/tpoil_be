@@ -1,3 +1,4 @@
+import { PAYABLE_REQUEST_STATUSES } from 'src/modules/purchases/commercial-payments/payment-request-status'
 import { Injectable } from '@nestjs/common'
 import {
     BankTxnDirection,
@@ -266,14 +267,8 @@ export class BankCounterpartyRecognizer {
                 termPaymentRequests: {
                     where: {
                         purchaseOrder: { bizType: PurchaseBizType.COMMERCIAL },
-                        status: {
-                            in: [
-                                TermPaymentRequestStatus.APPROVED,
-                                TermPaymentRequestStatus.BANK_VERIFIED,
-                                TermPaymentRequestStatus.PARTIALLY_PAID,
-                                TermPaymentRequestStatus.PAID,
-                            ],
-                        },
+                        // Đề nghị còn chờ chi (có kế hoạch hay chưa) hoặc đã chi.
+                        status: { in: [...PAYABLE_REQUEST_STATUSES, TermPaymentRequestStatus.PAID] },
                     },
                     select: {
                         id: true,

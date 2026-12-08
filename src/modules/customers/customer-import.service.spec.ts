@@ -90,6 +90,44 @@ describe('Customer Excel import', () => {
         }
     })
 
+    function foreign() {
+        const sheet = XLSX.utils.aoa_to_sheet([
+            ['DANH SÁCH KHÁCH HÀNG'],
+            [],
+            ['STT', 'Mã KH', 'Tên khách hàng', 'MST', 'Địa chỉ', 'SĐT', 'Cột riêng'],
+            [1, 'KH01', 'Công ty A', 4600123456, '1 Đường A', 901234567, 'x'],
+            [2, '', 'Công ty B', '0123456789', '2 Đường B', '', 'y'],
+        ])
+        const book = XLSX.utils.book_new()
+        XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([['Ghi chú']]), 'Bìa')
+        XLSX.utils.book_append_sheet(book, sheet, 'KH')
+        return XLSX.write(book, { type: 'buffer', bookType: 'xlsx' }) as Buffer
+    }
+
+    it('inspects a foreign file: finds the header row, guesses columns and ignores unknown ones', () => {
+        const { service } = setup()
+        const result = service.inspect(foreign(), { sheet: 'KH' })
+        expect(result).toMatchObject({ sheets: ['Bìa', 'KH'], sheet: 'KH', headerRow: 3, mapping: { code: 1, name: 2, taxCode: 3, billingAddress: 4, contactPhone: 5 } })
+        expect(result.columns.find(column => column.title === 'Tên khách hàng')?.samples).toEqual(['Công ty A', 'Công ty B'])
+        expect(result.fields.filter(field => field.required).map(field => field.key)).toEqual(['name', 'taxCode', 'billingAddress'])
+    })
+
+    it('imports with the chosen layout and keeps real Excel line numbers', async () => {
+        const { service } = setup()
+        const report = await service.preview(foreign(), 'CUSTOMER', { sheet: 'KH' })
+        expect(report.errorCount).toBe(0)
+        expect(report.rows.map(row => [row.rowNumber, row.code, row.taxCode, row.data.contactPhone])).toEqual([[4, 'KH01', '4600123456', '0901234567'], [5, '', '0123456789', undefined]])
+        const manual = await service.preview(foreign(), 'CUSTOMER', { sheet: 'KH', headerRow: 3, mapping: { name: 2, taxCode: 3, billingAddress: 4, note: 6, code: null } })
+        expect(manual.rows.map(row => [row.code, row.data.note])).toEqual([['', 'x'], ['', 'y']])
+    })
+
+    it('requires the mandatory fields to be mapped and rejects columns outside the sheet', () => {
+        const { service } = setup()
+        expect(() => service.parse(foreign(), 'CUSTOMER', { sheet: 'KH', headerRow: 3, mapping: { name: 2, taxCode: 3 } })).toThrow('Địa chỉ xuất hóa đơn')
+        expect(() => service.parse(foreign(), 'CUSTOMER', { sheet: 'KH', headerRow: 3, mapping: { name: 2, taxCode: 3, billingAddress: 40 } })).toThrow('không có trong sheet')
+        expect(() => service.parse(foreign(), 'CUSTOMER', { sheet: 'Không có' })).toThrow('Không tìm thấy sheet')
+    })
+
     it('rejects empty files and more than 500 rows', () => {
         const { service } = setup()
         expect(() => service.parse(file([]), 'CUSTOMER')).toThrow('chưa có dòng dữ liệu')
