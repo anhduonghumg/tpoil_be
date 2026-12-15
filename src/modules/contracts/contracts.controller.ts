@@ -1,4 +1,4 @@
-import { AuditAction, AuditEntity } from 'src/audit/audit.decorator'
+import { AuditAction } from 'src/audit/audit.decorator'
 import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, Res, UseGuards, UseInterceptors } from '@nestjs/common'
 import { ContractsService } from './contracts.service'
 import { ContractListQueryDto } from './dto/contract-list-query.dto'

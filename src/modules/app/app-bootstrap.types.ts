@@ -18,14 +18,6 @@ export interface CommercialPaymentNotifications {
     purchaseReturnedCount: number
 }
 
-export interface NotificationsPayload {
-    contracts: ContractsNotifications
-    termPayments: TermPaymentsNotifications
-    termPurchasePayments: TermPurchasePaymentNotifications
-    commercialPayments: CommercialPaymentNotifications
-    // birthdays?: BirthdaysNotifications;
-}
-
 export interface AppBootstrapResponse {
     notifications: {
         contracts: ContractsNotifications

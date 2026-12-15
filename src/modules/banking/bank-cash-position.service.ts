@@ -9,7 +9,6 @@ import {
     PaymentPlanStatus,
     Prisma,
     TermPaymentBatchItemStatus,
-    TermPaymentRequestStatus,
 } from '@prisma/client'
 import { PrismaService } from '../../infra/prisma/prisma.service'
 

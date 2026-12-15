@@ -13,7 +13,6 @@ import { ContractsService } from '../contracts/contracts.service'
 import { AssignContractsToCustomerDto } from './dto/assign-contracts.dto'
 import { CustomerSelectQueryDto } from './dto/customer-select-query.dto'
 import { UpdateCustomerPurchaseDefaultsDto } from './dto/update-customer-purchase-defaults.dto'
-import { PermissionsGuard } from 'src/common/auth/permissions.guard'
 import { PartyMerchantService } from './party-merchant.service'
 import { SetMerchantRoleDto } from './dto/party-merchant.dto'
 import {

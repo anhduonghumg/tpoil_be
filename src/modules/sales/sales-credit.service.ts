@@ -40,10 +40,6 @@ const committedOrderStatuses: SalesOrderStatus[] = [
 export class SalesCreditService {
     constructor(private readonly prisma: PrismaService) {}
 
-    private decimal(value: Prisma.Decimal | number | string | null | undefined) {
-        return new Prisma.Decimal(value ?? 0)
-    }
-
     /** Hạn mức tạm chỉ có hiệu lực trong khoảng ngày của nó. */
     private effectiveLimitOf(customer: {
         creditLimit: Prisma.Decimal | null

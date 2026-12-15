@@ -8,7 +8,6 @@ import {
     PaymentFundingSource,
     Prisma,
     TermBankInstructionStatus,
-    TermPaymentRequestStatus,
     PurchaseBizType,
 } from '@prisma/client'
 import { PrismaService } from '../../infra/prisma/prisma.service'

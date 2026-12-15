@@ -67,9 +67,3 @@ export async function findSignatureSlots(pdf: Buffer): Promise<{ company: EasySi
     }
     return { company: slot('COMPANY'), buyer: slot('BUYER') }
 }
-
-export async function findSignatureSlot(pdf: Buffer): Promise<EasySignSlot> {
-    const { company } = await findSignatureSlots(pdf)
-    if (!company) throw new Error('Mẫu in không có ô ký số.')
-    return company
-}

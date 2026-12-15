@@ -176,8 +176,6 @@ const add = (target: QtyByProduct, productId: string, qty: number) => {
   target[productId] = (target[productId] ?? 0) + qty;
 };
 const round = (value: number) => Math.round(value * 1000) / 1000;
-export const sumOf = (values: QtyByProduct) =>
-  Object.values(values).reduce((total, value) => total + value, 0);
 const nonZero = (values: QtyByProduct) =>
   Object.values(values).some((value) => Math.abs(value) >= 0.0005);
 

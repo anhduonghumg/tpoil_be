@@ -59,7 +59,6 @@ const EXPOSURE_STATUSES: SalesOrderStatus[] = [
 @Injectable()
 export class SalesOrderChecksService {
     constructor(
-        private readonly prisma: PrismaService,
         private readonly costLayers: PurchaseTermCostLayerService,
         private readonly contractTerms: ContractTermsService,
         private readonly quotas: SalesQuotaService,

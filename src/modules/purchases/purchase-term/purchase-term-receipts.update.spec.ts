@@ -46,7 +46,7 @@ function setup(options: { method?: string; stockPosted?: boolean; status?: Goods
     const posting = { correctReceiptActualQty: jest.fn(async (_tx, args) => { current.qty = D(args.actualQty) }) }
     const notifications = { emit: jest.fn().mockResolvedValue({}), resolveWorkItems: jest.fn().mockResolvedValue({}) }
     const scope = { usersForWarehouse: jest.fn().mockResolvedValue(['keeper']), assertCanAct: jest.fn(), allowedWarehouseIds: jest.fn().mockReturnValue(null) }
-    const service = new PurchaseTermReceiptsService(prisma as any, {} as any, posting as any, notifications as any, pricing as any, {} as any, haiLinh as any, scope as any)
+    const service = new PurchaseTermReceiptsService(prisma as any, posting as any, notifications as any, pricing as any, {} as any, haiLinh as any, scope as any)
     jest.spyOn(service, 'findById').mockResolvedValue(current)
     return { service, tx, prisma, pricing, haiLinh, posting, notifications, scope, current, requests }
 }

@@ -10,7 +10,7 @@ function setup() {
         upload: jest.fn(async (_info, file) => ({ originalName: file.originalname, url: `/new/${file.originalname}`, checksum: file.buffer.toString(), mimeType: file.mimetype, sizeBytes: 10 })),
         remove: jest.fn().mockResolvedValue(undefined),
     }
-    const service = new PurchaseTermReceiptsService(prisma as any, {} as any, {} as any, {} as any, {} as any, files as any, {} as any, {} as any)
+    const service = new PurchaseTermReceiptsService(prisma as any, {} as any, {} as any, {} as any, files as any, {} as any, {} as any)
     jest.spyOn(service, 'findById').mockResolvedValue(receipt as any)
     jest.spyOn(service as any, 'receiptForFile').mockResolvedValue(receipt)
     return { service, files, tx, stored }

@@ -30,11 +30,6 @@ export class DepartmentsService {
         const success = await this.prisma.department.findUnique({ where: { id } })
         return !!success
     }
-    private async siteExists(id?: string) {
-        if (!id) return true
-        const success = await this.prisma.site.findUnique({ where: { id } })
-        return !!success
-    }
     private async wouldCreateCycle(parentId?: string, selfId?: string) {
         if (!parentId || !selfId) return false
         let cur = await this.prisma.department.findUnique({ where: { id: parentId }, select: { id: true, parentId: true } })

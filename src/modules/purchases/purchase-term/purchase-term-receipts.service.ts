@@ -1,7 +1,6 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common'
 import { GoodsReceiptStatus, PricingRunStatus, Prisma, PurchaseBizType, PurchaseOrderStatus } from '@prisma/client'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
-import { UploadService } from 'src/modules/uploads/uploads.service'
 import { CreateTermGoodsReceiptDto } from './dto/create-term-goods-receipt.dto'
 import { UpdateTermGoodsReceiptDto } from './dto/update-term-goods-receipt.dto'
 import pdf = require('pdf-parse')
@@ -25,7 +24,6 @@ export const MAX_RECEIPT_FILES = 3
 export class PurchaseTermReceiptsService {
     constructor(
         private readonly prisma: PrismaService,
-        private readonly uploadService: UploadService,
         private readonly receiptPosting: GoodsReceiptPostingService,
         private readonly notificationOutbox: NotificationOutboxService,
         private readonly pricing: PurchaseTermPricingService,

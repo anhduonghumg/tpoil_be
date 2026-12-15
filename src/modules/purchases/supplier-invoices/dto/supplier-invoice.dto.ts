@@ -107,12 +107,6 @@ export class PostSupplierInvoiceDto {
     note?: string
 }
 
-export class VoidSupplierInvoiceDto {
-    @IsOptional()
-    @IsString()
-    reason?: string
-}
-
 /** Sửa hóa đơn nháp: NCC và đơn mua giữ nguyên, thay toàn bộ phần đầu và các dòng. */
 export class UpdateSupplierInvoiceDto {
     @IsString()

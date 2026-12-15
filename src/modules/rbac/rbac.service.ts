@@ -2,13 +2,11 @@
 import { Injectable } from '@nestjs/common'
 import { AuthSessionData, EffectiveScope } from 'src/common/auth/auth-session.types'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
-import { SessionService } from 'src/session/session.service'
 
 @Injectable()
 export class RbacService {
     constructor(
         private readonly prisma: PrismaService,
-        private readonly sessionService: SessionService,
     ) {}
 
     // async updateUserRoles(userId: string, dto: UpdateUserRolesDto) {

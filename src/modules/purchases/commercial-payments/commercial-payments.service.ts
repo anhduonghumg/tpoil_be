@@ -6,7 +6,6 @@ import {
     PaymentFundingSource,
     PaymentPlanLineStatus,
     PaymentPlanMethod,
-    PaymentPlanStatus,
     Prisma,
     PurchaseBizType,
     PurchaseOrderStatus,

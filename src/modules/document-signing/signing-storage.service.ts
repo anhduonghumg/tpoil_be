@@ -13,12 +13,6 @@ const decompress = promisify(brotliDecompress)
 
 export const DRIVE_SYNC_QUEUE = 'signing-drive-sync'
 
-export type SigningFileLocation = {
-    /** VD ['BAN HANG', 'KH0012', 'DON HANG', '2026', '11']. */
-    folder: string[]
-    fileName: string
-}
-
 export type StoredSigningFile = { storageKey: string; signedHash: string; fileSize: number }
 
 /** "/" trong số đơn / mã khách sẽ thành thư mục con — thay bằng "-". */

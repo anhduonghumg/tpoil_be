@@ -5,7 +5,6 @@ import {
     BankTxnMatchStatus,
     BankTxnReconciliationStatus,
     PaymentPlanLineStatus,
-    PaymentPlanStatus,
     Prisma,
     TermPaymentBatchFileType,
     TermPaymentBatchItemStatus,

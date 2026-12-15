@@ -29,10 +29,6 @@ export class PurchaseTermMapper {
         return this.stages(order).some((stage: any) => stage.stageType === stageType)
     }
 
-    private static latestStage(order: any, stageType: string): any | null {
-        return this.stages(order).find((stage: any) => stage.stageType === stageType) ?? null
-    }
-
     private static defaultWarehouse(order: any): any | null {
         const lines = order.lines ?? []
         if (!lines.length) return null

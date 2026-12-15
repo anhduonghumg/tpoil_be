@@ -352,37 +352,6 @@ export class PriceBulletinsService {
             .trim()
     }
 
-    private extractTpoilData(text: string): { effectiveFrom: Date; lines: RawLine[] } {
-        const t = text
-            .replace(/\u00A0/g, ' ')
-            .replace(/\r/g, ' ')
-            .replace(/\n/g, ' ')
-            .replace(/\s+/g, ' ')
-
-        const effMatch = t.match(/hiệu lực từ\s*(\d{1,2})\s*giờ\s*(\d{1,2})\s*phút,?\s*ngày\s*(\d{1,2})\/(\d{1,2})\/(\d{4})/i)
-        if (!effMatch) throw new Error('Không tìm thấy mốc thời gian hiệu lực')
-        const [_, hh, mm, dd, MM, yyyy] = effMatch
-        const effectiveFrom = new Date(Date.UTC(Number(yyyy), Number(MM) - 1, Number(dd), Number(hh) - 7, Number(mm)))
-
-        const lineRegex = /(Xăng|Dầu|Điêzen|Mazut)\s+([^Đ]+?)\s+Đồng\/lít\s+([\d.,]+)\s+([\d.,]+)/gi
-
-        const lines: RawLine[] = []
-        let match
-
-        while ((match = lineRegex.exec(t)) !== null) {
-            const productNameRaw = `${match[1]} ${match[2]}`.trim()
-
-            const priceV1 = this.parseVnNumber(match[3])
-            const priceV2 = this.parseVnNumber(match[4])
-
-            if (priceV1 > 0 && priceV2 > 0) {
-                lines.push({ productNameRaw, priceV1, priceV2 })
-            }
-        }
-
-        return { effectiveFrom, lines }
-    }
-
     private extractTpoilDataNormalized(text: string): { effectiveFrom: Date; lines: RawLine[] } {
         const normalized = this.stripVietnamese(text)
             .replace(/\u00A0/g, ' ')
@@ -457,10 +426,6 @@ export class PriceBulletinsService {
         if (invalid.length) {
             throw new BadRequestException({ code: 'INVALID_REGIONS', message: 'Có vùng giá không hợp lệ', invalidRegionIds: invalid })
         }
-    }
-
-    private normalizeDateOnly(s: string) {
-        return new Date(`${s}T00:00:00.000+07:00`)
     }
 
     /**
@@ -1082,16 +1047,6 @@ export class PriceBulletinsService {
         })
 
         return preview
-    }
-
-    private async getRegionMap() {
-        const regions = await this.prisma.priceRegion.findMany({ select: { id: true, name: true } })
-        return new Map(regions.map((r) => [r.name.toUpperCase(), r.id]))
-    }
-
-    private async getProductMap() {
-        const products = await this.prisma.product.findMany({ select: { id: true, name: true } })
-        return new Map(products.map((p) => [p.name.toUpperCase(), p.id]))
     }
 
     private async checkTimeConflict(effectiveFrom: Date) {

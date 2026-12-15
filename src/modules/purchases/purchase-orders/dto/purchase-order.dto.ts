@@ -197,13 +197,6 @@ export class CreatePurchaseOrderDto {
     paymentPlans?: PurchaseOrderPaymentPlanDto[]
 }
 
-export type PurchaseOrderPaymentPlanInput = {
-    dueDate: string
-    amount: number
-    note?: string
-    sortOrder?: number
-}
-
 export class BulkPurchaseOrderIdsDto {
     @IsArray()
     @ArrayMinSize(1)
@@ -211,18 +204,3 @@ export class BulkPurchaseOrderIdsDto {
     ids!: string[]
 }
 
-export class BulkActionResultItemDto {
-    id!: string
-    ok!: boolean
-    code?: string
-    message?: string
-}
-
-export type BulkPurchaseOrderActionResult = {
-    successIds: string[]
-    failed: Array<{
-        id: string
-        code: string
-        message: string
-    }>
-}

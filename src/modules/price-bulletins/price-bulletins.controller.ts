@@ -10,7 +10,6 @@ import { QuoteBatchDto, QuotePriceQueryDto, RegionsSelectQueryDto } from './dto/
 import { CommitImportDto } from './dto/import-price-bulletin-pdf.dto'
 import { FileInterceptor } from '@nestjs/platform-express'
 import { LoggedInGuard } from '../auth/guards/logged-in.guard'
-import { AuditInterceptor } from 'src/audit/audit.interceptor'
 import { ModuleName } from 'src/common/decorators/module-name.decorator'
 import { MODULE_CODES } from 'src/common/constants/modules'
 import { PermissionsGuard } from 'src/common/auth/permissions.guard'
@@ -20,7 +19,6 @@ import { PriceBulletinMoitMailService } from './price-bulletin-moit-mail.service
 import { MoitEmailSettingDto, MoitSenderDto, SendMoitEmailDto } from './dto/moit-email.dto'
 
 @UseGuards(LoggedInGuard)
-// @UseInterceptors(AuditInterceptor)
 @ModuleName(MODULE_CODES.PRICE_BULLETIN)
 @Controller('price-bulletins')
 export class PriceBulletinsController {

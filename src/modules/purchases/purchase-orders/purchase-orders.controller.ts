@@ -1,5 +1,5 @@
 // src/modules/purchases/purchase-orders/purchase-orders.controller.ts
-import { Body, Controller, Get, NotFoundException, Param, Patch, Post, Query, Req, Res, UseGuards, UseInterceptors } from '@nestjs/common'
+import { Body, Controller, Get, NotFoundException, Param, Patch, Post, Query, Req, Res, UseGuards } from '@nestjs/common'
 import type { Request, Response } from 'express'
 import path from 'path'
 import { PurchaseOrdersService } from './purchase-orders.service'
@@ -9,12 +9,10 @@ import { ARTIFACT_PO_PRINT_OUTPUT } from './jobs/purchase-order-print-queues'
 import { CreatePurchaseOrderPrintBatchDto } from './dto/create-purchase-order-print-batch.dto'
 import { OrderTemplatePrintDto } from 'src/modules/purchases/order-templates/dto/order-template.dto'
 import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
-import { AuditInterceptor } from 'src/audit/audit.interceptor'
 import { MODULE_CODES } from 'src/common/constants/modules'
 import { ModuleName } from 'src/common/decorators/module-name.decorator'
 
 @UseGuards(LoggedInGuard)
-// @UseInterceptors(AuditInterceptor)
 @ModuleName(MODULE_CODES.PURCHASE_ORDER)
 @Controller('purchase-orders')
 export class PurchaseOrdersController {

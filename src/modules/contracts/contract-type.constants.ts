@@ -16,8 +16,3 @@ export const TRADING_CONTRACT_TYPE_WHERE: Prisma.ContractTypeWhereInput = {
     allowsTrading: true,
     deletedAt: null,
 }
-
-/** Dùng trong `where` của Contract: `{ contractType: TRADING_CONTRACT_TYPE_WHERE }`. */
-export const tradingContractWhere = (): Prisma.ContractWhereInput => ({
-    contractType: TRADING_CONTRACT_TYPE_WHERE,
-})

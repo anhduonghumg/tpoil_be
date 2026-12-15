@@ -625,8 +625,6 @@ export class PurchaseOrdersService {
 
         if (!lines.length) throw new BadRequestException('LINES_INVALID')
 
-        const computedTotalQty = dto.totalQty ?? lines.reduce((sum, l) => sum + l.orderedQty, 0)
-
         const computedTotalAmount =
             dto.totalAmount ??
             lines.reduce((sum, l) => {

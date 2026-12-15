@@ -1,4 +1,4 @@
-import { AuditAction, AuditEntity } from 'src/audit/audit.decorator'
+import { AuditEntity } from 'src/audit/audit.decorator'
 import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UseGuards, UseInterceptors } from '@nestjs/common'
 import type { Request } from 'express'
 import type { CustomerGroup } from '@prisma/client'
@@ -12,7 +12,6 @@ import { CustomerGroupListQueryDto } from './dto/customer-group-list-query.dto'
 import { CustomerGroupSelectQueryDto } from './dto/customer-group-select-query.dto'
 import { CreateCustomerGroupDto } from './dto/create-customer-group.dto'
 import { UpdateCustomerGroupDto } from './dto/update-customer-group.dto'
-import { PermissionsGuard } from 'src/common/auth/permissions.guard'
 
 const getReqId = (req: Request) => (req.headers['x-request-id'] as string) || (req as any).requestId
 // PermissionsGuard

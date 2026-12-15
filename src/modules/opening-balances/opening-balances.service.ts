@@ -15,7 +15,6 @@ import {
     ReceivableEntryType,
     ReceivableOpenItemStatus,
     ReceivableSettlementType,
-    ReservationEventType,
     RestrictionEventType,
     RestrictionStatus,
     SettlementType,
@@ -43,10 +42,6 @@ export class OpeningBalancesService {
 
     private date(value?: string | Date | null) {
         return value ? new Date(value) : null
-    }
-
-    private decimal(value: Prisma.Decimal | number | string | null | undefined) {
-        return new Prisma.Decimal(value ?? 0)
     }
 
     private async editableBatch(id: string, tx: Prisma.TransactionClient | PrismaService = this.prisma) {

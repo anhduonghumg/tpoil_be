@@ -133,14 +133,6 @@ export class PurchaseTermPricingService {
         return new Date(`${value}T00:00:00.000Z`)
     }
 
-    private usdPerBblToVndPerLiter(usdPerBbl: number, fxRate: number) {
-        /*
-         * 1 barrel = 158.987 liters
-         */
-
-        return (usdPerBbl * fxRate) / 158.987
-    }
-
     private stripVietnamese(value: string) {
         return value
             .normalize('NFD')

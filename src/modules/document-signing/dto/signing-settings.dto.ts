@@ -90,17 +90,6 @@ export class UpdateSigningCertificateDto {
     active!: boolean
 }
 
-export class SignDocumentDto {
-    @IsUUID()
-    certificateId!: string
-
-    /** Chỉ cần khi tài khoản EasySign bật OTP. */
-    @IsOptional()
-    @IsString()
-    @Matches(/^\d{4,10}$/, { message: 'Mã OTP chỉ gồm chữ số.' })
-    otpCode?: string
-}
-
 export class ReviewBuyerSignatureDto {
     @IsBoolean()
     accept!: boolean

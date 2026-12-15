@@ -1,44 +1,6 @@
-import { IsArray, IsNotEmpty, IsOptional, IsString, ValidateNested, IsNumber, IsBoolean, IsISO8601 } from 'class-validator'
+import { IsArray, IsNotEmpty, IsString, ValidateNested, IsNumber, IsBoolean, IsISO8601 } from 'class-validator'
 import { Type } from 'class-transformer'
 
-export class ImportPricePdfPreviewDto {
-    @IsOptional()
-    @IsString()
-    effectiveFrom?: string
-}
-
-export class ImportPricePdfLineDto {
-    @IsString()
-    @IsNotEmpty()
-    productId!: string
-
-    @IsString()
-    @IsNotEmpty()
-    regionId!: string
-
-    @IsNumber()
-    price!: number
-}
-
-export class ImportPricePdfDto {
-    @IsString()
-    @IsNotEmpty()
-    effectiveFrom!: string
-
-    @IsArray()
-    @ValidateNested({ each: true })
-    @Type(() => ImportPricePdfLineDto)
-    lines!: ImportPricePdfLineDto[]
-}
-
-export class ImportPricePdfCommitDto {
-    @IsString()
-    effectiveFrom!: string
-
-    @IsOptional()
-    @IsString()
-    note?: string
-}
 export class CommitImportLineDto {
     @IsString() @IsNotEmpty() productId!: string
     @IsString() @IsNotEmpty() regionId!: string

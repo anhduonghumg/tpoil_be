@@ -546,7 +546,6 @@ export class BankCounterpartyRecognizer {
             return tokens
         }
         const payerCompacts = payerName ? nameVariants(payerName).map((variant) => coreTokens(variant).join('')).filter((value) => value.length >= 2) : []
-        const payerCompact = payerCompacts[0] ?? ''
         const textTokens = clean(`${payerName ?? ''} ${text}`).filter((token) => !NOISE_WORDS.has(token))
         const windows = new Set<string>()
         for (let size = 1; size <= 5; size += 1) {

@@ -64,3 +64,9 @@ report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 
 # File ky so (du lieu khach) — chi nam tren VPS + ban sao luu, khong dua vao git
 /storage/signing/
+
+# Dữ liệu chạy thật / tài liệu nặng — không đưa vào git (deploy dùng volume riêng)
+/uploads/
+/storage/
+/term_pdf_pages/
+/docs/*.pdf

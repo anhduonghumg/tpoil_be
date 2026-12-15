@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Query, Req, UseGuards, UseInterceptors } from '@nestjs/common'
+import { Body, Controller, Get, Param, Post, Query, Req, UseGuards } from '@nestjs/common'
 import type { Request } from 'express'
 import { GoodsReceiptsService } from './goods-receipts.service'
 import {
@@ -8,7 +8,6 @@ import {
     ListGoodsReceiptsQueryDto,
 } from './dto/create-goods-receipt.dto'
 import { ModuleName } from 'src/common/decorators/module-name.decorator'
-import { AuditInterceptor } from 'src/audit/audit.interceptor'
 import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
 import { PermissionsGuard } from 'src/common/auth/permissions.guard'
 import { RequirePermissions } from 'src/common/auth/permissions.decorator'
@@ -26,7 +25,6 @@ function actorFrom(req: Request): ScopedActor {
 }
 
 @UseGuards(LoggedInGuard, PermissionsGuard)
-// @UseInterceptors(AuditInterceptor)
 @ModuleName(MODULE_CODES.GOODS_RECEIPT)
 @Controller('goods-receipts')
 export class GoodsReceiptsController {
