@@ -11,6 +11,8 @@ export const PRICE_DOC_COMPANY = {
     shortName: 'Công ty TNHH Vận tải & TM xăng dầu Thiên Phúc',
     /** Tên đầu tiêu đề thư gửi Bộ Công Thương, đúng cách công ty vẫn viết. */
     mailName: 'CTY TNHH Vận Tải & TM Xăng dầu Thiên Phúc',
+    /** Tên đầu tin nhắn lệnh xuất gửi nhóm Zalo của kho NCC. */
+    chatName: 'Cty Thiên Phúc',
     address: '09, Triệu Quốc Đạt, P. Hạc Thành, T. Thanh Hóa',
     /** Địa chỉ viết đầy đủ, in trên biên bản và bảng kê bán hàng. */
     fullAddress: 'SN 09 Triệu Quốc Đạt, Phường Hạc Thành, Tỉnh Thanh Hoá, Việt Nam',

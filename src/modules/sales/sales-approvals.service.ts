@@ -4,6 +4,7 @@ import {
     Prisma,
     SalesApprovalStatus,
     SalesApprovalType,
+    SalesDeliveryStatus,
     SalesOrderKind,
     SalesOrderStatus,
     SalesOrderSupplySource,
@@ -25,6 +26,7 @@ import { ListSalesApprovalsQueryDto } from './dto/sales-order.dto'
 import { SalesReservationService } from './sales-reservation.service'
 import { SalesWithdrawalsService } from './sales-withdrawals.service'
 import { SalesHoldReallocationService } from './sales-hold-reallocation.service'
+import { SalesDeliveriesService } from './sales-deliveries.service'
 import { salesLineNetAmount, salesLineNetUnitPrice } from './sales-order-amount'
 
 /**
@@ -55,6 +57,7 @@ export class SalesApprovalsService {
         private readonly withdrawals: SalesWithdrawalsService,
         private readonly holdReallocations: SalesHoldReallocationService,
         private readonly quotas: SalesQuotaService,
+        private readonly deliveries: SalesDeliveriesService,
     ) {}
 
     async list(query: ListSalesApprovalsQueryDto, actor: SalesActor) {
@@ -1167,14 +1170,24 @@ export class SalesApprovalsService {
         decision: 'APPROVED' | 'REJECTED',
         note: string | undefined,
         actor: SalesActor,
+        options: { issue?: boolean } = {},
     ) {
+        const issue = options.issue === true && decision === 'APPROVED'
+        if (issue && !(actor.permissions ?? []).includes(PERMISSIONS.sales.deliveryConfirm)) {
+            throw new ForbiddenException({
+                code: 'SALES_APPROVAL_ISSUE_FORBIDDEN',
+                message: 'Bạn không có quyền xác nhận xuất kho.',
+            })
+        }
         const succeeded: string[] = []
         const failed: Array<{ id: string; orderNo: string | null; message: string }> = []
+        const approvedOrderIds = new Set<string>()
 
         for (const id of requestIds) {
             try {
-                await this.decide(id, decision, note, actor)
+                const result = await this.decide(id, decision, note, actor)
                 succeeded.push(id)
+                if (result?.salesOrderId) approvedOrderIds.add(result.salesOrderId)
             } catch (error) {
                 const request = await this.prisma.salesApprovalRequest.findUnique({
                     where: { id },
@@ -1188,6 +1201,31 @@ export class SalesApprovalsService {
                 })
             }
         }
-        return { succeeded: succeeded.length, failed }
+        if (!issue) return { succeeded: succeeded.length, failed }
+        return { succeeded: succeeded.length, failed, issue: await this.issueApproved(approvedOrderIds, actor) }
+    }
+
+    /**
+     * Xuất kho ngay các lệnh xuất mà việc duyệt vừa sinh ra. Đơn còn chờ yêu cầu duyệt khác,
+     * đơn lô (khách rút sau) hay đơn thiếu lô thì không có lệnh READY — báo lại để kho làm tay.
+     */
+    private async issueApproved(orderIds: Set<string>, actor: SalesActor) {
+        const empty = { confirmed: 0, failed: 0, results: [] as Array<Record<string, unknown>>, skippedOrderNos: [] as string[] }
+        if (!orderIds.size) return empty
+        const orders = await this.prisma.salesOrder.findMany({
+            where: { id: { in: [...orderIds] }, status: { not: SalesOrderStatus.PENDING_REVIEW } },
+            select: {
+                id: true,
+                orderNo: true,
+                deliveries: { where: { status: SalesDeliveryStatus.READY }, select: { id: true } },
+            },
+        })
+        const deliveryIds = orders.flatMap((order) => order.deliveries.map((row) => row.id))
+        const skippedOrderNos = orders
+            .filter((order) => !order.deliveries.length)
+            .map((order) => order.orderNo ?? order.id)
+        if (!deliveryIds.length) return { ...empty, skippedOrderNos }
+        const outcome = await this.deliveries.quickConfirm({ ids: deliveryIds }, actor)
+        return { ...outcome, skippedOrderNos }
     }
 }

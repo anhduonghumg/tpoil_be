@@ -18,6 +18,7 @@ export interface BackupRecord {
     note?: string
     error?: string
     stage?: string
+    directory?: string
 }
 
 export interface BackupPolicy {
@@ -26,6 +27,7 @@ export interface BackupPolicy {
     retentionDays: number
     scope: BackupScope
     timezone: 'Asia/Ho_Chi_Minh'
+    directory?: string
 }
 
 export const BACKUP_QUEUE = 'system-backups'

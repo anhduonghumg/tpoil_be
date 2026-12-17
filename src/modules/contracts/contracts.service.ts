@@ -17,6 +17,7 @@ import { ImportContractsDto, ImportContractsResult, ImportContractsResultItem } 
 import dayjs from 'dayjs'
 import { DocumentStorageService } from '../uploads/document-storage.service'
 import { UploadService } from '../uploads/uploads.service'
+import { merchantRoleWhere } from '../customers/party-merchant.service'
 
 @Injectable()
 export class ContractsService {
@@ -33,7 +34,7 @@ export class ContractsService {
         })
 
         if (!contract || contract.deletedAt) {
-            throw new NotFoundException('KhÃ´ng tÃ¬m tháº¥y há»£p Ä‘á»“ng')
+            throw new NotFoundException('Không tìm thấy hợp đồng')
         }
 
         return contract
@@ -45,7 +46,7 @@ export class ContractsService {
         })
 
         if (!customer) {
-            throw new NotFoundException('KhÃ´ng tÃ¬m tháº¥y khÃ¡ch hÃ ng')
+            throw new NotFoundException('Không tìm thấy khách hàng')
         }
 
         return customer
@@ -56,7 +57,7 @@ export class ContractsService {
             where: { id: contractTypeId, deletedAt: null },
             select: { code: true },
         })
-        if (!type) throw new NotFoundException('KhÃ´ng tÃ¬m tháº¥y loáº¡i há»£p Ä‘á»“ng')
+        if (!type) throw new NotFoundException('Không tìm thấy loại hợp đồng')
         return type.code === 'WAREHOUSE_RENTAL'
     }
 
@@ -81,17 +82,18 @@ export class ContractsService {
         const role = await tx.partyRole.findFirst({
             where: {
                 partyId: customerId,
-                role: { in: [PartyRoleType.TNPP, PartyRoleType.TNDM, PartyRoleType.TNDL] },
+                ...merchantRoleWhere(),
                 validFrom: { lte: today },
                 OR: [{ validTo: null }, { validTo: { gte: today } }],
             },
             orderBy: { validFrom: 'desc' },
-            select: { role: true },
+            select: { merchantType: { select: { canSell: true, canBuy: true } } },
         })
 
-        // TNDM: chỉ mua của họ. Còn lại (TNPP hai chiều, TNDL chỉ bán, đối tác dịch vụ)
+        // Loại chỉ-mua (VD TNDM): mình mua của họ. Còn lại (hai chiều, chỉ-bán, đối tác dịch vụ)
         // để SALES cho khớp với dữ liệu cũ.
-        return role?.role === PartyRoleType.TNDM ? ContractKind.PURCHASE : ContractKind.SALES
+        const type = role?.merchantType
+        return type?.canBuy && !type.canSell ? ContractKind.PURCHASE : ContractKind.SALES
     }
 
     /**
@@ -105,15 +107,11 @@ export class ContractsService {
     private workspaceContractWhere(kind: ContractKind): Prisma.ContractWhereInput {
         const today = new Date()
         today.setUTCHours(0, 0, 0, 0)
-        const roles =
-            kind === ContractKind.PURCHASE
-                ? [PartyRoleType.TNPP, PartyRoleType.TNDM]
-                : [PartyRoleType.TNPP, PartyRoleType.TNDL]
         const partyMatches: Prisma.ContractWhereInput = {
             customer: {
                 roles: {
                     some: {
-                        role: { in: roles },
+                        ...merchantRoleWhere(kind === ContractKind.PURCHASE ? 'BUY' : 'SELL'),
                         validFrom: { lte: today },
                         OR: [{ validTo: null }, { validTo: { gte: today } }],
                     },
@@ -133,7 +131,7 @@ export class ContractsService {
                 select: { id: true },
             })
             if (warehouses.length !== uniqueWarehouseIds.length) {
-                throw new BadRequestException('CÃ³ kho khÃ´ng tá»“n táº¡i hoáº·c Ä‘Ã£ bá»‹ xÃ³a')
+                throw new BadRequestException('Có kho không tồn tại hoặc đã bị xóa')
             }
         }
         await tx.warehouseRentalContractLink.deleteMany({ where: { contractId } })
@@ -171,15 +169,15 @@ export class ContractsService {
         const customer = await this.getCustomerOrThrow(dto.customerId)
 
         if (contract.status === ContractStatus.Cancelled) {
-            throw new BadRequestException('KhÃ´ng thá»ƒ gÃ¡n há»£p Ä‘á»“ng Ä‘Ã£ há»§y')
+            throw new BadRequestException('Không thể gán hợp đồng đã hủy')
         }
 
-        // HÄ Ä‘Ã£ gÃ¡n KH khÃ¡c rá»“i
+        // HĐ đã gán KH khác rồi
         if (contract.customerId && contract.customerId !== customer.id) {
-            throw new ConflictException('Há»£p Ä‘á»“ng Ä‘Ã£ Ä‘Æ°á»£c gÃ¡n cho khÃ¡ch hÃ ng khÃ¡c')
+            throw new ConflictException('Hợp đồng đã được gán cho khách hàng khác')
         }
 
-        // Check trÃ¹ng thá»i gian vá»›i cÃ¡c HÄ khÃ¡c cá»§a KH nÃ y
+        // Check trùng thời gian với các HĐ khác của KH này
         const overlaps = await this.findOverlapsForCustomer({
             customerId: customer.id,
             startDate: contract.startDate,
@@ -189,7 +187,7 @@ export class ContractsService {
 
         if (overlaps.length > 0) {
             const o = overlaps[0]
-            throw new ConflictException(`Thá»i gian há»£p Ä‘á»“ng trÃ¹ng vá»›i ${o.code} (${o.startDate.toISOString()} â€“ ${o.endDate.toISOString()})`)
+            throw new ConflictException(`Thời gian hợp đồng trùng với ${o.code} (${o.startDate.toISOString()} – ${o.endDate.toISOString()})`)
         }
 
         const updated = await this.prisma.contract.update({
@@ -201,7 +199,7 @@ export class ContractsService {
     }
 
     /**
-     * N HÄ â†’ 1 KH (mÃ n Customer: gÃ¡n nhiá»u há»£p Ä‘á»“ng cho 1 khÃ¡ch)
+     * N HĐ → 1 KH (màn Customer: gán nhiều hợp đồng cho 1 khách)
      */
     async assignContractsToCustomer(customerId: string, dto: AssignContractsToCustomerDto) {
         const customer = await this.getCustomerOrThrow(customerId)
@@ -215,15 +213,15 @@ export class ContractsService {
                     const contract = await tx.contract.findUnique({ where: { id: contractId } })
 
                     if (!contract || contract.deletedAt) {
-                        throw new BadRequestException('KhÃ´ng tÃ¬m tháº¥y há»£p Ä‘á»“ng')
+                        throw new BadRequestException('Không tìm thấy hợp đồng')
                     }
 
                     if (contract.status === ContractStatus.Cancelled) {
-                        throw new BadRequestException('KhÃ´ng thá»ƒ gÃ¡n há»£p Ä‘á»“ng Ä‘Ã£ há»§y')
+                        throw new BadRequestException('Không thể gán hợp đồng đã hủy')
                     }
 
                     if (contract.customerId && contract.customerId !== customer.id) {
-                        throw new ConflictException('Há»£p Ä‘á»“ng Ä‘Ã£ Ä‘Æ°á»£c gÃ¡n cho khÃ¡ch hÃ ng khÃ¡c')
+                        throw new ConflictException('Hợp đồng đã được gán cho khách hàng khác')
                     }
 
                     const overlaps = await this.findOverlapsForCustomer({
@@ -235,7 +233,7 @@ export class ContractsService {
 
                     if (overlaps.length > 0) {
                         const o = overlaps[0]
-                        throw new ConflictException(`Há»£p Ä‘á»“ng Ä‘Ã£ Ä‘Æ°á»£c gÃ¡n cho khÃ¡ch hÃ ng khÃ¡c ${o.code} (${o.startDate.toISOString()} â€“ ${o.endDate.toISOString()})`)
+                        throw new ConflictException(`Hợp đồng đã được gán cho khách hàng khác ${o.code} (${o.startDate.toISOString()} – ${o.endDate.toISOString()})`)
                     }
 
                     await tx.contract.update({
@@ -248,8 +246,8 @@ export class ContractsService {
             } catch (e: any) {
                 failed.push({
                     contractId,
-                    code: e?.name || 'khÃ´ng xÃ¡c Ä‘á»‹nh',
-                    reason: e?.message || 'Lá»—i KhÃ´ng xÃ¡c Ä‘á»‹nh',
+                    code: e?.name || 'không xác định',
+                    reason: e?.message || 'Lỗi Không xác định',
                 })
             }
         }
@@ -262,7 +260,7 @@ export class ContractsService {
     }
 
     /**
-     * Gá»¡ gÃ¡n 1 HÄ khá»i 1 KH (mÃ n Customer)
+     * Gỡ gán 1 HĐ khỏi 1 KH (màn Customer)
      */
     async unassignContractsFromCustomer(customerId: string, contractIds: string[]) {
         const customer = await this.getCustomerOrThrow(customerId)
@@ -278,15 +276,15 @@ export class ContractsService {
                     })
 
                     if (!contract || contract.deletedAt) {
-                        throw new NotFoundException('KhÃ´ng tÃ¬m tháº¥y há»£p Ä‘á»“ng')
+                        throw new NotFoundException('Không tìm thấy hợp đồng')
                     }
 
                     if (contract.customerId !== customer.id) {
-                        throw new BadRequestException('Há»£p Ä‘á»“ng khÃ´ng thuá»™c khÃ¡ch hÃ ng nÃ y')
+                        throw new BadRequestException('Hợp đồng không thuộc khách hàng này')
                     }
 
                     if (contract.status === ContractStatus.Cancelled) {
-                        throw new BadRequestException('KhÃ´ng thá»ƒ gá»¡ há»£p Ä‘á»“ng Ä‘Ã£ há»§y')
+                        throw new BadRequestException('Không thể gỡ hợp đồng đã hủy')
                     }
 
                     await tx.contract.update({
@@ -414,10 +412,10 @@ export class ContractsService {
         return this.prisma.$transaction(async (tx) => {
             const isWarehouseRental = await this.isWarehouseRentalContractType(tx, dto.contractTypeId)
             if (dto.warehouseIds !== undefined && !isWarehouseRental) {
-                throw new BadRequestException('Chá»‰ há»£p Ä‘á»“ng thuÃª kho má»›i Ä‘Æ°á»£c phÃ©p gÃ¡n kho')
+                throw new BadRequestException('Chỉ hợp đồng thuê kho mới được phép gán kho')
             }
             if (isWarehouseRental && !dto.warehouseIds?.length) {
-                throw new BadRequestException('Há»£p Ä‘á»“ng thuÃª kho cáº§n gÃ¡n Ã­t nháº¥t má»™t kho')
+                throw new BadRequestException('Hợp đồng thuê kho cần gán ít nhất một kho')
             }
             let origin: { id: string; customerId: string | null; endDate: Date } | null = null
 
@@ -428,16 +426,16 @@ export class ContractsService {
                 })
 
                 if (!origin) {
-                    throw new NotFoundException('Há»£p Ä‘á»“ng gá»‘c khÃ´ng tá»“n táº¡i')
+                    throw new NotFoundException('Hợp đồng gốc không tồn tại')
                 }
 
                 if (dto.customerId && origin.customerId && dto.customerId !== origin.customerId) {
-                    throw new BadRequestException('Gia háº¡n pháº£i cÃ¹ng khÃ¡ch hÃ ng vá»›i há»£p Ä‘á»“ng gá»‘c')
+                    throw new BadRequestException('Gia hạn phải cùng khách hàng với hợp đồng gốc')
                 }
 
                 const newStart = new Date(dto.startDate)
                 if (newStart <= origin.endDate) {
-                    throw new BadRequestException('NgÃ y báº¯t Ä‘áº§u cá»§a há»£p Ä‘á»“ng gia háº¡n pháº£i sau ngÃ y káº¿t thÃºc cá»§a há»£p Ä‘á»“ng gá»‘c')
+                    throw new BadRequestException('Ngày bắt đầu của hợp đồng gia hạn phải sau ngày kết thúc của hợp đồng gốc')
                 }
             }
 
@@ -502,7 +500,7 @@ export class ContractsService {
             },
         })
 
-        if (!contract) throw new NotFoundException('KhÃ´ng tÃ¬m tháº¥y há»£p Ä‘á»“ng')
+        if (!contract) throw new NotFoundException('Không tìm thấy hợp đồng')
         return contract
     }
 
@@ -519,10 +517,10 @@ export class ContractsService {
             const contractTypeId = dto.contractTypeId ?? existing.contractTypeId
             const isWarehouseRental = await this.isWarehouseRentalContractType(tx, contractTypeId)
             if (dto.warehouseIds !== undefined && !isWarehouseRental) {
-                throw new BadRequestException('Chá»‰ há»£p Ä‘á»“ng thuÃª kho má»›i Ä‘Æ°á»£c phÃ©p gÃ¡n kho')
+                throw new BadRequestException('Chỉ hợp đồng thuê kho mới được phép gán kho')
             }
             if (isWarehouseRental && dto.warehouseIds !== undefined && !dto.warehouseIds.length) {
-                throw new BadRequestException('Há»£p Ä‘á»“ng thuÃª kho cáº§n gÃ¡n Ã­t nháº¥t má»™t kho')
+                throw new BadRequestException('Hợp đồng thuê kho cần gán ít nhất một kho')
             }
 
             const oldRenewalOfId = existing.renewalOfId
@@ -550,7 +548,7 @@ export class ContractsService {
                     throw new BadRequestException('New contract startDate must be after origin endDate')
                 }
 
-                // Äáº·t HÄ gá»‘c má»›i sang Terminated
+                // Đặt HĐ gốc mới sang Terminated
                 await tx.contract.update({
                     where: { id: newOrigin.id },
                     data: { status: ContractStatus.Terminated },
@@ -671,10 +669,10 @@ export class ContractsService {
     }
 
     /**
-     * Äáº¿m sá»‘ HÄ sáº¯p háº¿t háº¡n / Ä‘Ã£ quÃ¡ háº¡n táº¡i 1 ngÃ y tham chiáº¿u.
-     * DÃ¹ng cho:
+     * Đếm số HĐ sắp hết hạn / đã quá hạn tại 1 ngày tham chiếu.
+     * Dùng cho:
      * - Bell (bootstrap)
-     * - Summary cá»§a mÃ n bÃ¡o cÃ¡o
+     * - Summary của màn báo cáo
      */
 
     async getContractExpiryCounts(referenceDate: Date = new Date()): Promise<ContractExpiryCounts> {
@@ -685,7 +683,7 @@ export class ContractsService {
 
         const activeStatus = ContractStatus.Active
 
-        // Sáº¯p háº¿t háº¡n: endDate âˆˆ [ref, ref + N]
+        // Sắp hết hạn: endDate ∈ [ref, ref + N]
         const [expiringCount, expiredCount] = await Promise.all([
             this.prisma.contract.count({
                 where: {
@@ -697,7 +695,7 @@ export class ContractsService {
                     },
                 },
             }),
-            // ÄÃ£ quÃ¡ háº¡n gáº§n Ä‘Ã¢y: endDate âˆˆ (ref - M, ref)
+            // Đã quá hạn gần đây: endDate ∈ (ref - M, ref)
             this.prisma.contract.count({
                 where: {
                     deletedAt: null,
@@ -718,11 +716,11 @@ export class ContractsService {
     }
 
     /**
-     * Láº¥y danh sÃ¡ch HÄ sáº¯p háº¿t háº¡n / Ä‘Ã£ quÃ¡ háº¡n (chi tiáº¿t)
-     * DÃ¹ng cho:
-     * - MÃ n "BÃ¡o cÃ¡o HÄ háº¿t/sáº¯p háº¿t háº¡n"
+     * Lấy danh sách HĐ sắp hết hạn / đã quá hạn (chi tiết)
+     * Dùng cho:
+     * - Màn "Báo cáo HĐ hết/sắp hết hạn"
      * - Export Excel
-     * - Gá»­i email (cron & resend)
+     * - Gửi email (cron & resend)
      */
     async getContractExpiryList(params: ContractExpiryListParams = {}): Promise<ContractExpiryListResult> {
         let { referenceDate, status = 'all', page = 1, pageSize = 20 } = params
@@ -744,7 +742,7 @@ export class ContractsService {
         const expiredStart = subDays(ref, CONTRACT_EXPIRED_WITHIN_DAYS)
         const activeStatus = ContractStatus.Active
 
-        // where cho tá»«ng nhÃ³m
+        // where cho từng nhóm
         const expiringWhere = {
             deletedAt: null,
             status: activeStatus,
@@ -882,7 +880,7 @@ export class ContractsService {
         }
     }
 
-    // TÃŒM HÄ Sáº®P Háº¾T Háº N / ÄÃƒ Háº¾T Háº N
+    // TÌM HĐ SẮP HẾT HẠN / ĐÃ HẾT HẠN
     async generateContractExpiryExcel(params: ContractExpiryListParams = {}) {
         const result = await this.getContractExpiryList({
             ...params,
@@ -894,15 +892,15 @@ export class ContractsService {
         const sheet = workbook.addWorksheet('Expiry Report')
 
         sheet.columns = [
-            { header: 'MÃ£ HÄ', key: 'contractCode', width: 18 },
-            { header: 'TÃªn há»£p Ä‘á»“ng', key: 'contractName', width: 40 },
-            { header: 'KhÃ¡ch hÃ ng', key: 'customerName', width: 30 },
-            { header: 'Loáº¡i HÄ', key: 'contractTypeName', width: 18 },
-            { header: 'NgÃ y hiá»‡u lá»±c', key: 'startDate', width: 15 },
-            { header: 'NgÃ y háº¿t háº¡n', key: 'endDate', width: 15 },
-            { header: 'Tráº¡ng thÃ¡i háº¡n', key: 'derivedStatusLabel', width: 18 },
-            { header: 'Sales phá»¥ trÃ¡ch', key: 'salesOwnerName', width: 25 },
-            { header: 'Káº¿ toÃ¡n phá»¥ trÃ¡ch', key: 'accountingOwnerName', width: 25 },
+            { header: 'Mã HĐ', key: 'contractCode', width: 18 },
+            { header: 'Tên hợp đồng', key: 'contractName', width: 40 },
+            { header: 'Khách hàng', key: 'customerName', width: 30 },
+            { header: 'Loại HĐ', key: 'contractTypeName', width: 18 },
+            { header: 'Ngày hiệu lực', key: 'startDate', width: 15 },
+            { header: 'Ngày hết hạn', key: 'endDate', width: 15 },
+            { header: 'Trạng thái hạn', key: 'derivedStatusLabel', width: 18 },
+            { header: 'Sales phụ trách', key: 'salesOwnerName', width: 25 },
+            { header: 'Kế toán phụ trách', key: 'accountingOwnerName', width: 25 },
         ]
 
         for (const item of result.items) {
@@ -915,8 +913,8 @@ export class ContractsService {
                 endDate: formatDate(item.endDate),
                 derivedStatusLabel:
                     item.derivedStatus === 'expiring'
-                        ? `Sáº¯p háº¿t háº¡n${item.daysToEnd != null ? ` (${item.daysToEnd} ngÃ y ná»¯a)` : ''}`
-                        : `ÄÃ£ quÃ¡ háº¡n${item.daysSinceEnd != null ? ` (${item.daysSinceEnd} ngÃ y)` : ''}`,
+                        ? `Sắp hết hạn${item.daysToEnd != null ? ` (${item.daysToEnd} ngày nữa)` : ''}`
+                        : `Đã quá hạn${item.daysSinceEnd != null ? ` (${item.daysSinceEnd} ngày)` : ''}`,
                 salesOwnerName: item.salesOwnerName,
                 accountingOwnerName: item.accountingOwnerName,
             })
@@ -929,7 +927,7 @@ export class ContractsService {
     async sendContractExpiryEmail(payload: ContractExpiryEmailDto) {
         const { referenceDate, status = 'all', to, cc = [], replyTo } = payload
 
-        // 1. Táº¡o bÃ¡o cÃ¡o + file Excel
+        // 1. Tạo báo cáo + file Excel
         const { buffer, result } = await this.generateContractExpiryExcel({
             referenceDate,
             status,
@@ -937,10 +935,10 @@ export class ContractsService {
 
         const refDateLabel = referenceDate ? formatDate(typeof referenceDate === 'string' ? new Date(referenceDate) : referenceDate) : vnDateKey()
 
-        // 2. Láº¥y danh sÃ¡ch customerId trong report
+        // 2. Lấy danh sách customerId trong report
         const customerIds = Array.from(new Set(result.items.map((x) => x.customerId).filter((x): x is string => !!x)))
 
-        // 3. Query Email ngÆ°á»i phá»¥ trÃ¡ch (sales + káº¿ toÃ¡n)
+        // 3. Query Email người phụ trách (sales + kế toán)
         let ownerEmails: string[] = []
         if (customerIds.length) {
             const owners = await this.prisma.party.findMany({
@@ -955,17 +953,17 @@ export class ContractsService {
         }
 
         const mergedCc = Array.from(new Set<string>([...cc, ...ownerEmails])).filter((e) => !to.includes(e))
-        const subject = `BÃ¡o cÃ¡o há»£p Ä‘á»“ng sáº¯p/Ä‘Ã£ háº¿t háº¡n - ngÃ y ${refDateLabel}`
-        const text = `NgÃ y ${refDateLabel}: CÃ³ ${result.expiringCount} há»£p Ä‘á»“ng sáº¯p háº¿t háº¡n, ${result.expiredCount} há»£p Ä‘á»“ng Ä‘Ã£ quÃ¡ háº¡n.\nChi tiáº¿t xem file Ä‘Ã­nh kÃ¨m.`
+        const subject = `Báo cáo hợp đồng sắp/đã hết hạn - ngày ${refDateLabel}`
+        const text = `Ngày ${refDateLabel}: Có ${result.expiringCount} hợp đồng sắp hết hạn, ${result.expiredCount} hợp đồng đã quá hạn.\nChi tiết xem file đính kèm.`
 
         const html = `
-                    <p>ChÃ o anh/chá»‹,</p>
-                    <p>NgÃ y <b>${refDateLabel}</b>:</p>
+                    <p>Chào anh/chị,</p>
+                    <p>Ngày <b>${refDateLabel}</b>:</p>
                     <ul>
-                        <li><b>${result.expiringCount}</b> há»£p Ä‘á»“ng sáº¯p háº¿t háº¡n</li>
-                        <li><b>${result.expiredCount}</b> há»£p Ä‘á»“ng Ä‘Ã£ quÃ¡ háº¡n</li>
+                        <li><b>${result.expiringCount}</b> hợp đồng sắp hết hạn</li>
+                        <li><b>${result.expiredCount}</b> hợp đồng đã quá hạn</li>
                     </ul>
-                    <p>Chi tiáº¿t xem file Excel Ä‘Ã­nh kÃ¨m.</p>
+                    <p>Chi tiết xem file Excel đính kèm.</p>
                     `
 
         await this.mailService.sendMail({
@@ -1064,12 +1062,12 @@ export class ContractsService {
     }
 
     /**
-     * Import há»£p Ä‘á»“ng tá»« Excel
+     * Import hợp đồng từ Excel
      * - Map customerCode -> customerId
      * - Map contractTypeCode -> contractTypeId
      * - Map renewalOfCode -> contractId
-     * - Táº¡o HÄ má»›i
-     * - Náº¿u cÃ³ renewalOfId -> tá»± Ä‘á»™ng set status = Terminated cho HÄ gá»‘c
+     * - Tạo HĐ mới
+     * - Nếu có renewalOfId -> tự động set status = Terminated cho HĐ gốc
      */
     async importFromExcel(dto: ImportContractsDto): Promise<ImportContractsResult> {
         const rows = dto.rows ?? []
@@ -1083,7 +1081,7 @@ export class ContractsService {
             }
         }
 
-        // ===== 1. Chuáº©n bá»‹ dá»¯ liá»‡u lookup (code -> entity) =====
+        // ===== 1. Chuẩn bị dữ liệu lookup (code -> entity) =====
         const customerCodes = Array.from(new Set(rows.map((r) => r.customerCode).filter(Boolean)))
         const contractTypeCodes = Array.from(new Set(rows.map((r) => r.contractTypeCode).filter(Boolean)))
         const renewalCodes = Array.from(new Set(rows.map((r) => r.renewalOfCode).filter((c): c is string => !!c && c.trim().length > 0)))
@@ -1118,11 +1116,11 @@ export class ContractsService {
 
             const trimmed = value.trim()
 
-            // Thá»­ DD/MM/YYYY
+            // Thử DD/MM/YYYY
             let d = dayjs(trimmed, 'DD/MM/YYYY', true)
             if (d.isValid()) return d.toDate()
 
-            // Thá»­ YYYY-MM-DD
+            // Thử YYYY-MM-DD
             d = dayjs(trimmed, 'YYYY-MM-DD', true)
             if (d.isValid()) return d.toDate()
 
@@ -1135,10 +1133,10 @@ export class ContractsService {
             rowIndex: number
             code: string
             data: Prisma.ContractUncheckedCreateInput
-            originContractId?: string // Ä‘á»ƒ auto Terminated
+            originContractId?: string // để auto Terminated
         }[] = []
 
-        // ===== 3. Validate tá»«ng dÃ²ng & build payload =====
+        // ===== 3. Validate từng dòng & build payload =====
         rows.forEach((row, index) => {
             const rowLabel = row.code || `row-${index + 1}`
 
@@ -1146,27 +1144,27 @@ export class ContractsService {
 
             const customer = customerMap.get(row.customerCode)
             if (!customer) {
-                errors.push(`KhÃ´ng tÃ¬m tháº¥y khÃ¡ch hÃ ng vá»›i mÃ£: ${row.customerCode}`)
+                errors.push(`Không tìm thấy khách hàng với mã: ${row.customerCode}`)
             }
 
             const contractType = contractTypeMap.get(row.contractTypeCode)
             if (!contractType) {
-                errors.push(`KhÃ´ng tÃ¬m tháº¥y loáº¡i há»£p Ä‘á»“ng vá»›i mÃ£: ${row.contractTypeCode}`)
+                errors.push(`Không tìm thấy loại hợp đồng với mã: ${row.contractTypeCode}`)
             }
 
             const startDate = parseDate(row.startDate)
             const endDate = parseDate(row.endDate)
-            if (!startDate) errors.push(`NgÃ y báº¯t Ä‘áº§u khÃ´ng há»£p lá»‡: ${row.startDate}`)
-            if (!endDate) errors.push(`NgÃ y káº¿t thÃºc khÃ´ng há»£p lá»‡: ${row.endDate}`)
+            if (!startDate) errors.push(`Ngày bắt đầu không hợp lệ: ${row.startDate}`)
+            if (!endDate) errors.push(`Ngày kết thúc không hợp lệ: ${row.endDate}`)
             if (startDate && endDate && endDate < startDate) {
-                errors.push('NgÃ y káº¿t thÃºc pháº£i >= ngÃ y báº¯t Ä‘áº§u')
+                errors.push('Ngày kết thúc phải >= ngày bắt đầu')
             }
 
             let originContractId: string | undefined = undefined
             if (row.renewalOfCode) {
                 const originId = originContractMap.get(row.renewalOfCode)
                 if (!originId) {
-                    errors.push(`KhÃ´ng tÃ¬m tháº¥y há»£p Ä‘á»“ng gá»‘c vá»›i mÃ£: ${row.renewalOfCode}`)
+                    errors.push(`Không tìm thấy hợp đồng gốc với mã: ${row.renewalOfCode}`)
                 } else {
                     originContractId = originId
                 }
@@ -1245,7 +1243,7 @@ export class ContractsService {
                         index: payload.rowIndex,
                         code: payload.code,
                         success: false,
-                        error: e?.message || 'Lá»—i khÃ´ng xÃ¡c Ä‘á»‹nh khi ghi DB',
+                        error: e?.message || 'Lỗi không xác định khi ghi DB',
                     })
                 }
             }
@@ -1269,30 +1267,30 @@ export class ContractsService {
     async generateImportTemplate(): Promise<Buffer> {
         const workbook = new ExcelJS.Workbook()
 
-        const sheet = workbook.addWorksheet('Nháº­p há»£p Ä‘á»“ng')
+        const sheet = workbook.addWorksheet('Nhập hợp đồng')
 
         sheet.columns = [
-            { header: 'MÃ£ HÄ', key: 'code', width: 18 },
-            { header: 'TÃªn há»£p Ä‘á»“ng', key: 'name', width: 40 },
-            { header: 'MÃ£ KH', key: 'customerCode', width: 18 },
-            { header: 'MÃ£ loáº¡i HÄ', key: 'contractTypeCode', width: 18 },
-            { header: 'NgÃ y báº¯t Ä‘áº§u', key: 'startDate', width: 20 },
-            { header: 'NgÃ y káº¿t thÃºc', key: 'endDate', width: 20 },
-            { header: 'Tráº¡ng thÃ¡i', key: 'status', width: 20 },
-            { header: 'Ká»³ thanh toÃ¡n (ngÃ y)', key: 'paymentTermDays', width: 22 },
-            { header: 'Háº¡n má»©c tÃ­n dá»¥ng override', key: 'creditLimitOverride', width: 26 },
-            { header: 'Rá»§i ro', key: 'riskLevel', width: 16 },
+            { header: 'Mã HĐ', key: 'code', width: 18 },
+            { header: 'Tên hợp đồng', key: 'name', width: 40 },
+            { header: 'Mã KH', key: 'customerCode', width: 18 },
+            { header: 'Mã loại HĐ', key: 'contractTypeCode', width: 18 },
+            { header: 'Ngày bắt đầu', key: 'startDate', width: 20 },
+            { header: 'Ngày kết thúc', key: 'endDate', width: 20 },
+            { header: 'Trạng thái', key: 'status', width: 20 },
+            { header: 'Kỳ thanh toán (ngày)', key: 'paymentTermDays', width: 22 },
+            { header: 'Hạn mức tín dụng override', key: 'creditLimitOverride', width: 26 },
+            { header: 'Rủi ro', key: 'riskLevel', width: 16 },
             { header: 'SLA', key: 'sla', width: 30 },
-            { header: 'Pháº¡m vi giao hÃ ng', key: 'deliveryScope', width: 30 },
-            { header: 'MÃ£ HÄ gá»‘c (gia háº¡n)', key: 'renewalOfCode', width: 24 },
+            { header: 'Phạm vi giao hàng', key: 'deliveryScope', width: 30 },
+            { header: 'Mã HĐ gốc (gia hạn)', key: 'renewalOfCode', width: 24 },
         ]
 
         sheet.getRow(1).font = { bold: true }
 
-        // VÃ­ dá»¥ 1
+        // Ví dụ 1
         sheet.addRow({
             code: 'HD-2025-001',
-            name: 'Há»£p Ä‘á»“ng cung cáº¥p xÄƒng dáº§u nÄƒm 2025',
+            name: 'Hợp đồng cung cấp xăng dầu năm 2025',
             customerCode: 'CUST001',
             contractTypeCode: 'TERM',
             startDate: '01/01/2025',
@@ -1302,14 +1300,14 @@ export class ContractsService {
             creditLimitOverride: 1000000000,
             riskLevel: 'Medium',
             sla: '{"deliveryTime":"24h","support":"24/7"}',
-            deliveryScope: '{"region":"Miá»n Báº¯c"}',
+            deliveryScope: '{"region":"Miền Bắc"}',
             renewalOfCode: '',
         })
 
-        // VÃ­ dá»¥ 2
+        // Ví dụ 2
         sheet.addRow({
             code: 'HD-2025-002',
-            name: 'Há»£p Ä‘á»“ng khung phÃ¢n phá»‘i dáº§u DO',
+            name: 'Hợp đồng khung phân phối dầu DO',
             customerCode: 'CUST002',
             contractTypeCode: 'FRAME',
             startDate: '2025-02-01',
@@ -1323,16 +1321,16 @@ export class ContractsService {
             renewalOfCode: 'HD-2024-010',
         })
 
-        const guide = workbook.addWorksheet('HÆ°á»›ng dáº«n')
-        guide.addRow(['CÃ¡c cá»™t báº¯t buá»™c:', 'MÃ£ HÄ', 'TÃªn há»£p Ä‘á»“ng', 'MÃ£ KH', 'MÃ£ loáº¡i HÄ', 'NgÃ y báº¯t Ä‘áº§u', 'NgÃ y káº¿t thÃºc', 'Tráº¡ng thÃ¡i', 'Rá»§i ro'])
+        const guide = workbook.addWorksheet('Hướng dẫn')
+        guide.addRow(['Các cột bắt buộc:', 'Mã HĐ', 'Tên hợp đồng', 'Mã KH', 'Mã loại HĐ', 'Ngày bắt đầu', 'Ngày kết thúc', 'Trạng thái', 'Rủi ro'])
         guide.addRow([])
-        guide.addRow(['Tráº¡ng thÃ¡i há»£p lá»‡:', 'Draft', 'Pending', 'Active', 'Terminated', 'Cancelled'])
-        guide.addRow(['Rá»§i ro há»£p lá»‡:', 'Low', 'Medium', 'High'])
+        guide.addRow(['Trạng thái hợp lệ:', 'Draft', 'Pending', 'Active', 'Terminated', 'Cancelled'])
+        guide.addRow(['Rủi ro hợp lệ:', 'Low', 'Medium', 'High'])
         guide.addRow([])
-        guide.addRow(['LÆ°u Ã½:'])
-        guide.addRow(['- NgÃ y há»— trá»£ 2 dáº¡ng: DD/MM/YYYY hoáº·c YYYY-MM-DD.'])
-        guide.addRow(['- "MÃ£ HÄ gá»‘c (gia háº¡n)" lÃ  mÃ£ há»£p Ä‘á»“ng cÅ© náº¿u Ä‘Ã¢y lÃ  há»£p Ä‘á»“ng gia háº¡n, há»‡ thá»‘ng sáº½ tá»± set Terminated cho HÄ gá»‘c.'])
-        guide.addRow(['- Náº¿u khÃ´ng dÃ¹ng háº¡n má»©c override, Ä‘á»ƒ trá»‘ng "Háº¡n má»©c tÃ­n dá»¥ng override".'])
+        guide.addRow(['Lưu ý:'])
+        guide.addRow(['- Ngày hỗ trợ 2 dạng: DD/MM/YYYY hoặc YYYY-MM-DD.'])
+        guide.addRow(['- "Mã HĐ gốc (gia hạn)" là mã hợp đồng cũ nếu đây là hợp đồng gia hạn, hệ thống sẽ tự set Terminated cho HĐ gốc.'])
+        guide.addRow(['- Nếu không dùng hạn mức override, để trống "Hạn mức tín dụng override".'])
 
         const data = await workbook.xlsx.writeBuffer()
         return Buffer.from(data)

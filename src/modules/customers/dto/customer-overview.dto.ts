@@ -58,7 +58,8 @@ export class CustomerOverviewResponseDto {
         code: string
         name: string
         /** Loại thương nhân xăng dầu đang áp dụng; null = đối tác dịch vụ. */
-        merchantRole: 'TNPP' | 'TNDM' | 'TNDL' | null
+        /** Mã loại thương nhân trong danh mục (VD TNPP). */
+        merchantRole: string | null
         merchantLabel: string | null
         status: CustomerStatus
         taxCode?: string | null
@@ -70,6 +71,7 @@ export class CustomerOverviewResponseDto {
             sales?: CustomerOwnerMiniDto | null
             accounting?: CustomerOwnerMiniDto | null
             legal?: CustomerOwnerMiniDto | null
+            manager?: CustomerOwnerMiniDto | null
         }
         credit: CustomerCreditInfoDto
     }

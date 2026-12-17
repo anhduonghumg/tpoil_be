@@ -1,5 +1,6 @@
 // src/common/auth/permissions.constant.ts
 export const PERMISSIONS = {
+    archive: { view: 'archive.view', manage: 'archive.manage' },
     system: {
         rbacAdmin: 'system.rbac.admin',
         auditView: 'system.audit.view',

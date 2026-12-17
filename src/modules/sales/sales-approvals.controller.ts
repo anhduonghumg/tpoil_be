@@ -36,12 +36,15 @@ export class SalesApprovalsController {
     /** Duyệt hàng loạt — mỗi yêu cầu độc lập, cái nào lỗi báo riêng cái đó. */
     @Post('approve-many')
     @RequirePermissions(
+        PERMISSIONS.sales.approveOrder,
         PERMISSIONS.sales.approvePrice,
         PERMISSIONS.sales.approveCredit,
         PERMISSIONS.sales.approveException,
     )
     approveMany(@Body() dto: DecideManySalesApprovalsDto, @Req() req: Request) {
-        return this.service.decideMany(dto.ids, 'APPROVED', dto.note, actorFrom(req))
+        return this.service.decideMany(dto.ids, 'APPROVED', dto.note, actorFrom(req), {
+            issue: dto.issue === true,
+        })
     }
 
     @Post('reject-many')

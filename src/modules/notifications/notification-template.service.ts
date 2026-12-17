@@ -456,6 +456,12 @@ const TEMPLATES: Record<string, TemplateDefinition> = {
         body: 'Khách {{customerName}}: {{reasonSummary}}',
         action: 'VIEW_SALES_INVOICE',
     },
+    'sales.promise.unusual': {
+        moduleCode: 'sales', category: 'SALES_RECEIVABLE', severity: 'WARNING',
+        title: '{{customerName}} · {{reason}}',
+        body: 'Trước đó giữ hẹn {{baseline}} lần. Hẹn ngày {{due}}, còn thiếu {{remaining}} đồng.',
+        action: 'VIEW_RECEIVABLES',
+    },
     'sales.receivable.overdue': {
         moduleCode: 'sales',
         category: 'SALES_RECEIVABLE',

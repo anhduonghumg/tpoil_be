@@ -6,6 +6,8 @@ import { PermissionsGuard } from 'src/common/auth/permissions.guard'
 import { RequirePermissions } from 'src/common/auth/permissions.decorator'
 import { PERMISSIONS } from 'src/common/auth/permissions.constant'
 import { SalesOrdersService } from './sales-orders.service'
+import { NccReleaseListService } from './ncc-release-list.service'
+import { NccReleaseListQueryDto } from './dto/ncc-release-list.dto'
 import { SalesOrderWorkflowService, SalesActor } from './sales-order-workflow.service'
 import { SalesOrderPrintService } from './sales-order-print.service'
 import { DocumentCheckService } from './document-check/document-check.service'
@@ -43,6 +45,7 @@ export class SalesOrdersController {
         private readonly workflow: SalesOrderWorkflowService,
         private readonly print$: SalesOrderPrintService,
         private readonly documentCheck: DocumentCheckService,
+        private readonly nccReleaseList: NccReleaseListService,
     ) {}
 
     @Get()
@@ -53,6 +56,13 @@ export class SalesOrdersController {
     @Get('status-counts')
     statusCounts(@Query() query: ListSalesOrdersQueryDto) {
         return this.service.statusCounts(query)
+    }
+
+    /** Lệnh xuất đơn mã NCC theo ngày (gồm cả đơn chưa duyệt) để copy gửi kho. Khai trước `:id`. */
+    @Get('ncc-release-list')
+    @RequirePermissions(PERMISSIONS.sales.view)
+    nccReleases(@Query() query: NccReleaseListQueryDto) {
+        return this.nccReleaseList.list(query)
     }
 
     /**

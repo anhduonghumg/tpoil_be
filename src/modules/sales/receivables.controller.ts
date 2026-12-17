@@ -110,6 +110,12 @@ export class ReceivablesController {
         return this.service.reconcileCustomerReceipt(id, bankTransactionId, actorFrom(req))
     }
 
+    @Get('payment-reliability')
+    @RequirePermissions(PERMISSIONS.sales.receivableView)
+    paymentReliability(@Query() query: CreditManagementQueryDto) {
+        return this.service.paymentReliability(query)
+    }
+
     @Get('credit-management')
     @RequirePermissions(PERMISSIONS.sales.receivableView)
     creditManagement(@Query() query: CreditManagementQueryDto) {

@@ -54,10 +54,12 @@ import { VatRatesModule } from './modules/vat-rates/vat-rates.module'
 import { NotificationsModule } from './modules/notifications/notifications.module'
 import { OpeningBalancesModule } from './modules/opening-balances/opening-balances.module'
 import { BackupsModule } from './modules/backups/backups.module'
+import { ArchiveModule } from './modules/archive/archive.module'
 
 @Module({
     imports: [
         PrismaModule,
+        ArchiveModule,
         QueueModule,
         PdfModule,
         AppLoggingModule,

@@ -19,6 +19,7 @@ import {
 import { PrismaService } from '../../infra/prisma/prisma.service';
 import { BankingService } from './banking.service';
 import { plainText } from './bank-counterparty-recognizer.service';
+import { txnDateRange } from './txn-date-range';
 import {
   extractOrderMentions,
   orderMatchesMention,
@@ -120,7 +121,7 @@ export class OutgoingMatchService {
   /* ------------------------------------------------------------------ hàng đợi */
 
   /** Tiền ra chưa khớp xong, chia nhóm Chắc chắn / Cần xem / Không tìm thấy / Nội bộ·phí. */
-  async queue(query: { bankAccountId?: string; keyword?: string; importId?: string }) {
+  async queue(query: { bankAccountId?: string; keyword?: string; importId?: string; fromDate?: string; toDate?: string }) {
     const txns = await this.pendingTransactions(query);
     const [targets, recognitions] = await Promise.all([
       this.openTargets(),
@@ -191,6 +192,8 @@ export class OutgoingMatchService {
     bankAccountId?: string;
     keyword?: string;
     importId?: string;
+    fromDate?: string;
+    toDate?: string;
     page?: number;
     pageSize?: number;
   }) {
@@ -782,9 +785,12 @@ export class OutgoingMatchService {
     bankAccountId?: string;
     keyword?: string;
     importId?: string;
+    fromDate?: string;
+    toDate?: string;
   }): Prisma.BankTransactionWhereInput {
     const keyword = query.keyword?.trim();
     return {
+      ...txnDateRange(query.fromDate, query.toDate),
       ...(query.bankAccountId ? { bankAccountId: query.bankAccountId } : {}),
       ...(query.importId ? { importId: query.importId } : {}),
       ...(keyword
@@ -806,6 +812,8 @@ export class OutgoingMatchService {
     bankAccountIds?: string[];
     keyword?: string;
     importId?: string;
+    fromDate?: string;
+    toDate?: string;
     ids?: string[];
   }): Promise<PendingTxn[]> {
     const rows = await this.prisma.bankTransaction.findMany({

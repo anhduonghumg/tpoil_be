@@ -455,13 +455,14 @@ export class EmployeesService {
     //     })
     // }
 
-    async select(dto: { keyword?: string; page: number; pageSize: number }) {
+    async select(dto: { keyword?: string; page: number; pageSize: number; departmentCode?: string }) {
         const page = Math.max(1, dto.page || 1)
         const take = Math.min(200, Math.max(1, dto.pageSize || 50))
         const skip = (page - 1) * take
 
         const where: Prisma.EmployeeWhereInput = {
             deletedAt: null,
+            ...(dto.departmentCode ? { memberships: { some: { department: { deletedAt: null, OR: [{ code: dto.departmentCode }, { code: { startsWith: `${dto.departmentCode}-` } }] } } } } : {}),
             ...(dto.keyword
                 ? {
                       OR: [{ fullName: { contains: dto.keyword, mode: 'insensitive' } }, { code: { contains: dto.keyword, mode: 'insensitive' } }],

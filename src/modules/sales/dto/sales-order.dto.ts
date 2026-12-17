@@ -512,6 +512,15 @@ export class DecideManySalesApprovalsDto {
     @IsString()
     @MaxLength(1000)
     note?: string
+
+    /**
+     * Duyệt xong thì xác nhận xuất kho luôn các lệnh xuất vừa sinh, theo số kế hoạch và
+     * lô FIFO đề xuất — người duyệt kiêm kho khỏi phải vào màn xuất kho bấm lần hai.
+     * Cần thêm quyền sales.delivery.confirm; chỉ dùng khi duyệt, không dùng khi từ chối.
+     */
+    @IsOptional()
+    @IsBoolean()
+    issue?: boolean
 }
 
 /** Người duyệt sửa CK điều chỉnh trên một dòng đơn đang chờ duyệt. */

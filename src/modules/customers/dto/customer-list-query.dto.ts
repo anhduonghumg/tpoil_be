@@ -60,6 +60,10 @@ export class CustomerListQueryDto {
     documentOwnerEmpId?: string
 
     @IsOptional()
+    @IsString()
+    managerOwnerEmpId?: string
+
+    @IsOptional()
     @Type(() => Number)
     @IsInt()
     @Min(1)

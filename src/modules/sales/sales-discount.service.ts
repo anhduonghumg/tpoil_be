@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common'
+import { splitEmails } from 'src/common/utils/email-list'
 import {
     MasterStatus,
     PartyRoleType,
@@ -387,7 +388,7 @@ export class SalesDiscountService {
         })
         return rows
             .filter((row) => row.contactEmail?.includes('@'))
-            .map((row) => ({ ...row, contactEmail: row.contactEmail!.trim() }))
+            .map((row) => ({ ...row, contactEmail: splitEmails(row.contactEmail).join('; ') }))
     }
 
     /**
@@ -419,8 +420,8 @@ export class SalesDiscountService {
         const skipped: string[] = []
 
         for (const customer of customers) {
-            const email = customer.contactEmail?.trim()
-            if (!email?.includes('@')) {
+            const emails = splitEmails(customer.contactEmail).filter(email => email.includes('@'))
+            if (!emails.length) {
                 skipped.push(customer.name)
                 continue
             }
@@ -432,10 +433,12 @@ export class SalesDiscountService {
             // Không gửi lại cho người đã nhận, trừ khi được yêu cầu rõ ràng.
             if (already?.sentAt && !dto.resend) continue
 
+            const email = emails.join('; ')
             let errorMessage: string | null = null
             try {
                 await this.mail.sendMail({
-                    to: { email, name: customer.name },
+                    // Khách có nhiều email: gửi một thư tới tất cả.
+                    to: emails.map(email => ({ email, name: customer.name })),
                     subject,
                     text,
                     html: `<pre style="font-family:inherit;white-space:pre-wrap">${this.escapeHtml(text)}</pre>`,

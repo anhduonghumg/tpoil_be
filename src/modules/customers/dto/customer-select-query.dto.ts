@@ -15,12 +15,12 @@ export enum CustomerSelectRole {
     /**
      * Lọc theo chiều giao dịch xăng dầu — chỉ hiện đúng đối tác đặt được chứng từ, thay
      * vì để người dùng chọn rồi mới báo lỗi ở bước gửi duyệt.
-     * SELLABLE = TNPP + TNDL, PURCHASABLE = TNPP + TNDM.
+     * SELLABLE = loại thương nhân được bán cho (danh mục: canSell), PURCHASABLE = được mua của (canBuy).
      */
     SELLABLE = 'SELLABLE',
     PURCHASABLE = 'PURCHASABLE',
 
-    /** Äá»‘i tÃ¡c kinh doanh dÃ¹ng chung cho cáº¥u hÃ¬nh váº­n hÃ nh (khÃ¡ch hÃ ng hoáº·c nhÃ  cung cáº¥p). */
+    /** Đối tác kinh doanh dùng chung cho cấu hình vận hành (khách hàng hoặc nhà cung cấp). */
     PARTNER = 'PARTNER',
 }
 
@@ -37,7 +37,7 @@ export class CustomerSelectQueryDto {
     @IsEnum(CustomerSelectRole)
     role?: CustomerSelectRole
 
-    /** NgÃ y chÃ­nh xÃ¡c cáº§n xÃ©t hiá»‡u lá»±c loáº¡i thÆ°Æ¡ng nhÃ¢n. */
+    /** Ngày chính xác cần xét hiệu lực loại thương nhân. */
     @IsOptional()
     @IsDateString()
     effectiveAt?: string

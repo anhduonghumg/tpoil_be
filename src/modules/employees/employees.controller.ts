@@ -34,9 +34,10 @@ export class EmployeesController {
     }
 
     @Get('select')
-    select(@Query('keyword') keyword?: string, @Query('page') page?: string, @Query('pageSize') pageSize?: string) {
+    select(@Query('keyword') keyword?: string, @Query('page') page?: string, @Query('pageSize') pageSize?: string, @Query('departmentCode') departmentCode?: string) {
         return this.svc.select({
             keyword: keyword?.trim(),
+            departmentCode: departmentCode?.trim(),
             page: Number(page ?? 1),
             pageSize: Number(pageSize ?? 50),
         })

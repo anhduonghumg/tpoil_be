@@ -4,6 +4,7 @@ import {
     BankTransactionSource,
     BankTxnDirection,
     BankTxnMatchStatus,
+    BankTxnReconciliationStatus,
     PayableAllocationStatus,
     PayableEntryType,
     PayableOpenItemStatus,
@@ -15,6 +16,7 @@ import * as crypto from 'crypto'
 import { PrismaService } from '../../infra/prisma/prisma.service'
 import { QueryBankTransactionsDto } from './dto/query-bank-transactions.dto'
 import { bankAccountSearchWhere } from './bank-account-search'
+import { txnDateRange } from './txn-date-range'
 import { ConfirmBankTransactionDto } from './dto/confirm-bank-transaction.dto'
 import { CreateBankImportDto } from './dto/create-bank-import.dto'
 import { BankImportTemplatesService } from '../bank-import-templates/bank-import-templates.service'
@@ -249,14 +251,14 @@ export class BankingService {
             ...(query.matchStatus ? { matchStatus: query.matchStatus as BankTxnMatchStatus } : {}),
             ...(query.reconciliationStatus ? { reconciliationStatus: query.reconciliationStatus as any } : {}),
             ...(query.confirmed === 'true' ? { isConfirmed: true } : query.confirmed === 'false' ? { isConfirmed: false } : {}),
-            ...(query.fromDate || query.toDate
-                ? {
-                      txnDate: {
-                          ...(query.fromDate ? { gte: new Date(query.fromDate) } : {}),
-                          ...(query.toDate ? { lte: new Date(query.toDate) } : {}),
-                      },
-                  }
-                : {}),
+            ...(query.state === 'OPEN'
+                ? { reconciliationStatus: { in: [BankTxnReconciliationStatus.PENDING, BankTxnReconciliationStatus.SUGGESTED, BankTxnReconciliationStatus.PARTIALLY_ALLOCATED] } }
+                : query.state === 'MATCHED'
+                  ? { reconciliationStatus: BankTxnReconciliationStatus.ALLOCATED }
+                  : query.state === 'IGNORED'
+                    ? { reconciliationStatus: BankTxnReconciliationStatus.IGNORED }
+                    : {}),
+            ...txnDateRange(query.fromDate, query.toDate),
             ...(query.keyword
                 ? {
                       OR: [

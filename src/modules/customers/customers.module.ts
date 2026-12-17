@@ -12,10 +12,12 @@ import { CustomerGroupsService } from './customer-groups.service'
 import { PartyMerchantService } from './party-merchant.service'
 import { CustomerImportController } from './customer-import.controller'
 import { CustomerImportService } from './customer-import.service'
+import { MerchantTypesController } from './merchant-types.controller'
+import { MerchantTypesService } from './merchant-types.service'
 
 @Module({
     imports: [PrismaModule, AuditModule, ContractsModule],
-    controllers: [CustomerImportController, CustomersController, CustomerAddressesController, CustomerGroupsController],
+    controllers: [CustomerImportController, CustomersController, CustomerAddressesController, CustomerGroupsController, MerchantTypesController],
     providers: [
         CustomersService,
         CustomerOverviewService,
@@ -23,6 +25,7 @@ import { CustomerImportService } from './customer-import.service'
         CustomerGroupsService,
         PartyMerchantService,
         CustomerImportService,
+        MerchantTypesService,
     ],
     exports: [CustomersService, PartyMerchantService],
 })

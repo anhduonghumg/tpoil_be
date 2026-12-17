@@ -22,6 +22,7 @@ import { SalesIssuePostingService } from 'src/modules/inventory/sales-issue-post
 import { PurchaseTermCostLayerService } from 'src/modules/purchases/purchase-term/purchase-term-cost-layer.service'
 import { SalesOrdersController } from './sales-orders.controller'
 import { SalesOrdersService } from './sales-orders.service'
+import { NccReleaseListService } from './ncc-release-list.service'
 import { SalesApprovalsController } from './sales-approvals.controller'
 import { SalesApprovalsService } from './sales-approvals.service'
 import { SalesDeliveriesController } from './sales-deliveries.controller'
@@ -127,6 +128,7 @@ import { SalesHoldReallocationService } from './sales-hold-reallocation.service'
         PurchaseTermCostLayerService,
         SalesIssuePostingService,
         SalesOrdersService,
+        NccReleaseListService,
         SalesOrderPrintService,
         SalesPrintTemplatesService,
         SalesDocumentsPrintService,

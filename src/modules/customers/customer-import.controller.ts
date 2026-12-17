@@ -12,7 +12,7 @@ import { PermissionsGuard } from 'src/common/auth/permissions.guard'
 import { RequirePermissions } from 'src/common/auth/permissions.decorator'
 import { success } from 'src/common/http/http.response.util'
 import { LoggedInGuard } from '../auth/guards/logged-in.guard'
-import { CustomerImportLayout, CustomerImportService } from './customer-import.service'
+import { CustomerImportLayout, CustomerImportService, VALUE_FIELDS } from './customer-import.service'
 
 class ImportKindDto {
     @IsIn(['CUSTOMER', 'SUPPLIER'])
@@ -34,7 +34,25 @@ class ImportLayoutDto extends ImportSheetDto {
     /** JSON object { field: zero-based column index | null } chosen in the column matching step. */
     @IsOptional() @IsString() @MaxLength(4000)
     mapping?: string
+
+    /** JSON { số dòng Excel: { trường: mã trong hệ thống } } chọn lại trên bảng xem trước. */
+    @IsOptional() @IsString() @MaxLength(500_000)
+    rowValues?: string
+
+    /** JSON [số dòng Excel] đã lưu ở lần nhập trước: bỏ qua khi đọc lại file. */
+    @IsOptional() @IsString() @MaxLength(10_000)
+    skipRows?: string
+
+    /** JSON [số dòng Excel] trùng hồ sơ có sẵn mà người dùng chọn cập nhật hồ sơ cũ. */
+    @IsOptional() @IsString() @MaxLength(10_000)
+    updateRows?: string
+
+    /** 'true' = chỉ lưu các dòng hợp lệ. */
+    @IsOptional() @IsIn(['true', 'false'])
+    onlyValid?: string
 }
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 
 function layout(body: ImportLayoutDto): CustomerImportLayout {
     let mapping: CustomerImportLayout['mapping']
@@ -44,7 +62,26 @@ function layout(body: ImportLayoutDto): CustomerImportLayout {
             throw new BadRequestException('Cách ghép cột không hợp lệ. Vui lòng chọn lại cột.')
         }
     }
-    return { sheet: body.sheet || undefined, headerRow: body.headerRow, mapping }
+    let rowValues: CustomerImportLayout['rowValues']
+    if (body.rowValues) {
+        let parsed: unknown
+        try { parsed = JSON.parse(body.rowValues) } catch { /* handled below */ }
+        const valid = isPlainObject(parsed) && Object.entries(parsed).every(([rowNumber, values]) =>
+            /^\d{1,6}$/.test(rowNumber) && isPlainObject(values)
+            && Object.entries(values).every(([field, value]) => (VALUE_FIELDS as readonly string[]).includes(field) && typeof value === 'string' && value.length <= 1000))
+        if (!valid) throw new BadRequestException('Dữ liệu chọn lại trên bảng không hợp lệ. Vui lòng chọn lại.')
+        rowValues = parsed as CustomerImportLayout['rowValues']
+    }
+    const rowList = (text: string | undefined, message: string) => {
+        if (!text) return undefined
+        let parsed: unknown
+        try { parsed = JSON.parse(text) } catch { /* handled below */ }
+        if (!Array.isArray(parsed) || parsed.some(value => !Number.isInteger(value) || value < 1 || value > 1_000_000)) throw new BadRequestException(message)
+        return parsed as number[]
+    }
+    const skipRows = rowList(body.skipRows, 'Danh sách dòng đã lưu không hợp lệ. Vui lòng chọn lại file.')
+    const updateRows = rowList(body.updateRows, 'Danh sách dòng cập nhật không hợp lệ. Vui lòng chọn lại.')
+    return { sheet: body.sheet || undefined, headerRow: body.headerRow, mapping, rowValues, skipRows, updateRows, onlyValid: body.onlyValid === 'true' || undefined }
 }
 
 const upload = FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: 5 * 1024 * 1024, files: 1 } })
@@ -88,6 +125,6 @@ export class CustomerImportController {
     @AuditAction('IMPORT')
     @UseInterceptors(upload)
     async import(@UploadedFile() file: Express.Multer.File, @Body() body: ImportLayoutDto) {
-        return success(await this.service.import(this.buffer(file), body.kind, layout(body)), 'Đã nhập toàn bộ file.')
+        return success(await this.service.import(this.buffer(file), body.kind, layout(body)), body.onlyValid === 'true' ? 'Đã lưu các dòng hợp lệ.' : 'Đã nhập toàn bộ file.')
     }
 }

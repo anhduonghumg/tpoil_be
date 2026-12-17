@@ -15,7 +15,7 @@ import {
 } from '@prisma/client'
 import { PERMISSIONS } from 'src/common/auth/permissions.constant'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
-import { MERCHANT_LABELS, PartyMerchantService } from 'src/modules/customers/party-merchant.service'
+import { PartyMerchantService } from 'src/modules/customers/party-merchant.service'
 import {
     addDays,
     bucketWeekly,
@@ -99,8 +99,8 @@ export class Customer360Service {
         const since = new Date(`${addDays(today, -WINDOW_DAYS)}T00:00:00+07:00`)
 
         const customer = await this.loadCustomer(customerId)
-        const [merchantRole, deliveries, firstDelivery, returns, orders, withdrawals, adjustments, lots, debtData] = await Promise.all([
-            this.merchants.merchantRoleAt(customerId),
+        const [merchantType, deliveries, firstDelivery, returns, orders, withdrawals, adjustments, lots, debtData] = await Promise.all([
+            this.merchants.merchantTypeAt(customerId),
             this.loadDeliveries(customerId, since),
             this.prisma.salesDelivery.findFirst({
                 where: { status: SalesDeliveryStatus.POSTED, salesOrder: { customerPartyId: customerId }, deliveredAt: { not: null } },
@@ -268,8 +268,8 @@ export class Customer360Service {
                 name: customer.name,
                 status: customer.status,
                 taxCode: customer.taxCode,
-                merchantRole,
-                merchantLabel: merchantRole ? MERCHANT_LABELS[merchantRole] : null,
+                merchantRole: merchantType?.code ?? null,
+                merchantLabel: merchantType?.name ?? null,
                 groupName: customer.group?.name ?? customer.group?.code ?? null,
                 billingAddress: customer.billingAddress,
                 shippingAddress: customer.shippingAddress,

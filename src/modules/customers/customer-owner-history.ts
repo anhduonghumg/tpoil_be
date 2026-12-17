@@ -2,7 +2,7 @@ import { BadRequestException } from '@nestjs/common'
 import { CustomerOwnerRole, Prisma, PrismaClient } from '@prisma/client'
 
 /**
- * Lịch sử người phụ trách khách (kinh doanh, kế toán, chứng từ, pháp chế). Hồ sơ khách chỉ giữ người hiện tại; mỗi lần
+ * Lịch sử người phụ trách khách (kinh doanh, kế toán, chứng từ, pháp chế, người quản lý). Hồ sơ khách chỉ giữ người hiện tại; mỗi lần
  * đổi ghi một dòng có NGÀY ÁP DỤNG, để tra "ai phụ trách khách X vào ngày Y" (VD bộ chứng từ tháng cũ vẫn ra kế toán
  * của tháng đó dù sau này đã bàn giao).
  */
@@ -12,6 +12,7 @@ export type OwnerSnapshot = {
     accountingOwnerEmpId: string | null
     documentOwnerEmpId: string | null
     legalOwnerEmpId: string | null
+    managerOwnerEmpId: string | null
 }
 
 export const OWNER_FIELDS: Record<CustomerOwnerRole, keyof OwnerSnapshot> = {
@@ -19,6 +20,7 @@ export const OWNER_FIELDS: Record<CustomerOwnerRole, keyof OwnerSnapshot> = {
     ACCOUNTING: 'accountingOwnerEmpId',
     DOCUMENT: 'documentOwnerEmpId',
     LEGAL: 'legalOwnerEmpId',
+    MANAGER: 'managerOwnerEmpId',
 }
 
 export const ownerSnapshotKeys = Object.values(OWNER_FIELDS)
@@ -28,6 +30,7 @@ export const OWNER_ROLE_LABEL: Record<CustomerOwnerRole, string> = {
     ACCOUNTING: 'Kế toán',
     DOCUMENT: 'Chứng từ',
     LEGAL: 'Pháp chế',
+    MANAGER: 'Người quản lý',
 }
 
 type Db = Pick<PrismaClient | Prisma.TransactionClient, 'customerOwnerChange'>

@@ -41,6 +41,11 @@ export class BackupQueryDto {
 }
 
 export class BackupPolicyDto {
+    @IsOptional()
+    @IsString()
+    @MaxLength(1024)
+    directory?: string
+
     @IsBoolean()
     enabled: boolean
 

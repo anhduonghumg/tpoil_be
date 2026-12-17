@@ -2,7 +2,7 @@ import { Injectable, NotFoundException } from '@nestjs/common'
 import { ContractStatus } from '@prisma/client'
 import { CustomerOverviewResponseDto, CustomerOverviewContractMiniDto, CustomerOwnerMiniDto } from './dto/customer-overview.dto'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
-import { MERCHANT_LABELS, MerchantRole, PartyMerchantService } from './party-merchant.service'
+import { PartyMerchantService } from './party-merchant.service'
 
 @Injectable()
 export class CustomerOverviewService {
@@ -22,6 +22,9 @@ export class CustomerOverviewService {
                     select: { id: true, fullName: true, title: true, phone: true, workEmail: true },
                 },
                 legalOwnerEmp: {
+                    select: { id: true, fullName: true, title: true, phone: true, workEmail: true },
+                },
+                managerOwnerEmp: {
                     select: { id: true, fullName: true, title: true, phone: true, workEmail: true },
                 },
             },
@@ -166,15 +169,15 @@ export class CustomerOverviewService {
         // Loại thương nhân đang áp dụng hôm nay; null = đối tác dịch vụ, không mua bán
         // xăng dầu. Đây mới là phân loại quyết định chiều giao dịch, khác với `type`
         // (B2B/B2C) vốn không còn được khai ở đâu.
-        const merchantRole = await this.merchants.merchantRoleAt(customerId)
+        const merchantType = await this.merchants.merchantTypeAt(customerId)
 
         return {
             customer: {
                 id: customer.id,
                 code: customer.code,
                 name: customer.name,
-                merchantRole,
-                merchantLabel: merchantRole ? MERCHANT_LABELS[merchantRole as MerchantRole] : null,
+                merchantRole: merchantType?.code ?? null,
+                merchantLabel: merchantType?.name ?? null,
                 status: customer.status,
                 taxCode: customer.taxCode,
                 billingAddress: customer.billingAddress,
@@ -185,6 +188,7 @@ export class CustomerOverviewService {
                     sales: mapOwner(customer.salesOwnerEmp),
                     accounting: mapOwner(customer.accountingOwnerEmp),
                     legal: mapOwner(customer.legalOwnerEmp),
+                    manager: mapOwner(customer.managerOwnerEmp),
                 },
                 credit: {
                     creditLimit,

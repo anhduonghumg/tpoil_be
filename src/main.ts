@@ -11,6 +11,8 @@ import passport from 'passport'
 import helmet from 'helmet'
 import pgSession from 'connect-pg-simple'
 import { Pool } from 'pg'
+import type IORedis from 'ioredis'
+import { QUEUE_CONN } from './infra/queue/queue.tokens'
 import 'dotenv/config'
 
 async function bootstrap() {
@@ -46,13 +48,18 @@ async function bootstrap() {
     pgPool.on('error', error => app.get(Logger).error({ err: error }, 'Session database connection error'))
     const express = app.getHttpAdapter().getInstance()
     express.get('/healthz', (_req, res) => res.json({ status: 'ok' }))
+    // Hàng đợi (hóa đơn, PDF, thông báo) cần Redis: Redis hỏng thì cũng báo chưa sẵn sàng.
+    const redis = app.get<IORedis>(QUEUE_CONN, { strict: false })
+    const withTimeout = <T>(work: Promise<T>, ms: number) =>
+        Promise.race([work, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('timeout')), ms).unref())])
     express.get('/readyz', async (_req, res) => {
-        try {
-            await pgPool.query('SELECT 1')
-            res.json({ status: 'ok' })
-        } catch {
-            res.status(503).json({ status: 'unavailable' })
-        }
+        const [database, queue] = await Promise.allSettled([
+            pgPool.query('SELECT 1'),
+            redis.status === 'ready' ? withTimeout(redis.ping(), 2000) : Promise.reject(new Error(redis.status)),
+        ])
+        const checks = { database: database.status === 'fulfilled' ? 'ok' : 'down', redis: queue.status === 'fulfilled' ? 'ok' : 'down' }
+        const ok = checks.database === 'ok' && checks.redis === 'ok'
+        res.status(ok ? 200 : 503).json({ status: ok ? 'ok' : 'unavailable', checks })
     })
     app.use(
         session({

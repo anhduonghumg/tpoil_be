@@ -3,7 +3,7 @@ import { plainToInstance } from 'class-transformer'
 import { validateSync } from 'class-validator'
 import ExcelJS from 'exceljs'
 import * as XLSX from 'xlsx'
-import { CustomerImportService, IMPORT_COLUMNS } from './customer-import.service'
+import { CustomerImportService, IMPORT_COLUMNS, NEW_GROUP_PREFIX } from './customer-import.service'
 import { CreateCustomerDto } from './dto/create-customer.dto'
 
 function file(rows: Record<string, unknown>[], blankAfterHeader = false) {
@@ -16,14 +16,22 @@ function file(rows: Record<string, unknown>[], blankAfterHeader = false) {
     XLSX.utils.book_append_sheet(book, sheet, 'Nhập liệu')
     return XLSX.write(book, { type: 'buffer', bookType: 'xlsx' }) as Buffer
 }
+const MERCHANT_TYPES = [
+    { code: 'TNPP', name: 'Thương nhân phân phối', canSell: true, canBuy: true, isActive: true },
+    { code: 'TNDM', name: 'Thương nhân đầu mối', canSell: false, canBuy: true, isActive: true },
+    { code: 'TNDL', name: 'Thương nhân đại lý', canSell: true, canBuy: false, isActive: true },
+    { code: 'MBTTBB', name: 'Mua bán trực tiếp bán buôn', canSell: true, canBuy: false, isActive: true },
+    { code: 'MBTTBL', name: 'Mua bán trực tiếp bán lẻ', canSell: true, canBuy: false, isActive: true },
+]
 const valid = (overrides: Record<string, unknown> = {}) => ({ name: ' Công ty thử nghiệm ', taxCode: '0123456789', billingAddress: '123 Đường thử nghiệm', ...overrides })
 
 describe('Customer Excel import', () => {
     function setup(parties: any[] = []) {
         const db: any = {
             party: { findMany: jest.fn().mockResolvedValue(parties) },
-            customerGroup: { findMany: jest.fn().mockResolvedValue([{ id: 'group-1', code: 'NHOM01' }]) },
+            customerGroup: { findMany: jest.fn().mockResolvedValue([{ id: 'group-1', code: 'NHOM01' }]), create: jest.fn().mockResolvedValue({ id: 'group-new' }) },
             employee: { findMany: jest.fn().mockResolvedValue([{ id: 'emp-1', code: 'NV01' }]) },
+            merchantType: { findMany: jest.fn().mockResolvedValue(MERCHANT_TYPES) },
         }
         db.$transaction = jest.fn((callback: (tx: unknown) => Promise<unknown>) => callback(db))
         const customers: any = {
@@ -78,6 +86,23 @@ describe('Customer Excel import', () => {
         expect(report.rows[0].data).toMatchObject({ merchantRole: 'TNPP', merchantEffectiveFrom: '2026-01-01', partnerRoles: ['ROAD_CARRIER', 'INSURER'], groupId: 'group-1', accountingOwnerEmpId: 'emp-1', bankAccounts: [{ accountNo: '00123' }] })
     })
 
+    it('checks merchant types against the catalogue and the screen direction', async () => {
+        const { service, db } = setup()
+        db.merchantType.findMany.mockResolvedValue([...MERCHANT_TYPES, { code: 'CU', name: 'Loại cũ', canSell: true, canBuy: false, isActive: false }])
+        const report = await service.preview(file([
+            valid({ merchantRole: 'Bán lẻ', taxCode: '0100000001' }),
+            valid({ merchantRole: 'tndm', taxCode: '0100000002' }),
+            valid({ merchantRole: 'XYZ', taxCode: '0100000003' }),
+            valid({ merchantRole: 'CU', taxCode: '0100000004' }),
+        ]), 'CUSTOMER')
+        expect(report.rows[0]).toMatchObject({ errors: [], merchantRole: 'MBTTBL', data: { merchantRole: 'MBTTBL' } })
+        expect(report.rows[1].errors.join(' ')).toContain('không phù hợp với màn đang nhập')
+        expect(report.rows[2].errors.join(' ')).toContain('không có trong danh mục')
+        expect(report.rows[3].errors.join(' ')).toContain('đã ngưng dùng')
+        // Chọn lại trên bảng chỉ đưa ra các loại bán được và còn dùng.
+        expect(report.valueOptions?.find(field => field.key === 'merchantRole')?.options.map(option => option.value)).toEqual(['TNPP', 'TNDL', 'MBTTBB', 'MBTTBL'])
+    })
+
     it('rejects formulas and missing/duplicate/unknown headers', async () => {
         const { service } = setup()
         const book = XLSX.read(file([valid()]), { type: 'buffer' })
@@ -128,6 +153,124 @@ describe('Customer Excel import', () => {
         expect(() => service.parse(foreign(), 'CUSTOMER', { sheet: 'Không có' })).toThrow('Không tìm thấy sheet')
     })
 
+    it('marks unresolved reference cells per row and applies values chosen on the preview table', async () => {
+        const { service } = setup()
+        const buffer = file([valid({ groupCode: 'DL', salesOwnerCode: 'Anh Long', merchantRole: 'phân phối' }), valid({ taxCode: '9876543210', groupCode: 'DL' })])
+        const before = await service.preview(buffer, 'CUSTOMER')
+        expect(before.errorCount).toBe(2)
+        // "phân phối" tự hiểu là TNPP; DL và "Anh Long" chưa khớp; ô trống là để trống, trạng thái trống = Đang hoạt động.
+        expect(before.rows[0].resolved).toMatchObject({ merchantRole: 'TNPP', groupCode: null, salesOwnerCode: null, status: 'Active' })
+        expect(before.rows[0].source).toMatchObject({ groupCode: 'DL', salesOwnerCode: 'Anh Long' })
+        expect(before.valueOptions!.find(field => field.key === 'groupCode')).toMatchObject({ mapped: true, options: [{ value: 'NHOM01', label: 'NHOM01' }] })
+        // Dòng 2 chọn nhóm và NV kinh doanh dù file để trống; dòng 3 chỉ chọn nhóm và đặt trạng thái.
+        const rowValues = { 2: { groupCode: 'NHOM01', salesOwnerCode: 'NV01' }, 3: { groupCode: 'NHOM01', salesOwnerCode: 'NV01', status: 'Inactive' } }
+        const after = await service.preview(buffer, 'CUSTOMER', { rowValues })
+        expect(after.errorCount).toBe(0)
+        expect(after.rows.map(row => [row.data.groupId, row.data.salesOwnerEmpId, row.data.merchantRole ?? null, row.data.status])).toEqual([
+            ['group-1', 'emp-1', 'TNPP', 'Active'],
+            ['group-1', 'emp-1', null, 'Inactive'],
+        ])
+        expect(after.rows[1]).toMatchObject({ source: { salesOwnerCode: '' }, values: { salesOwnerCode: 'NV01' }, resolved: { salesOwnerCode: 'NV01' } })
+    })
+
+    it('creates a new group chosen on the preview table inside the import transaction', async () => {
+        const { service, db, customers } = setup()
+        const buffer = file([valid({ groupCode: 'Đại lý' }), valid({ taxCode: '9876543210', groupCode: 'Đại lý' }), valid({ taxCode: '1111111111', groupCode: 'nhom01' })])
+        const rowValues = { 2: { groupCode: `${NEW_GROUP_PREFIX}DAILY` }, 3: { groupCode: `${NEW_GROUP_PREFIX}DAILY` }, 4: { groupCode: `${NEW_GROUP_PREFIX}NHOM01` } }
+        const report = await service.preview(buffer, 'CUSTOMER', { rowValues })
+        expect(report.errorCount).toBe(0)
+        // NHOM01 đã có thì dùng lại, chỉ DAILY là nhóm mới (tên lấy theo giá trị trong file).
+        expect(report.newGroups).toEqual([{ code: 'DAILY', name: 'Đại lý' }])
+        expect(report.rows.every(row => row.resolved!.groupCode?.startsWith(NEW_GROUP_PREFIX))).toBe(true)
+        expect(db.customerGroup.create).not.toHaveBeenCalled()
+
+        const result = await service.import(buffer, 'CUSTOMER', { rowValues })
+        expect(result).toEqual({ imported: 3, updated: 0, skipped: 0, savedRows: [2, 3, 4], createdGroups: ['DAILY'] })
+        expect(db.customerGroup.create).toHaveBeenCalledTimes(1)
+        expect(db.customerGroup.create).toHaveBeenCalledWith({ data: { code: 'DAILY', name: 'Đại lý' }, select: { id: true } })
+        expect(customers.createInTransaction.mock.calls.map(([dto]) => dto.groupId)).toEqual(['group-new', 'group-new', 'group-1'])
+    })
+
+    it('fixes an invalid email typed on the preview table', async () => {
+        const { service } = setup()
+        const buffer = file([valid({ contactEmail: 'ketoan@abc' })])
+        const before = await service.preview(buffer, 'CUSTOMER')
+        expect(before.errorCount).toBe(1)
+        expect(before.rows[0].resolved).toMatchObject({ contactEmail: null })
+        expect(before.valueOptions!.find(field => field.key === 'contactEmail')).toMatchObject({ text: true, mapped: true })
+        const after = await service.preview(buffer, 'CUSTOMER', { rowValues: { 2: { contactEmail: 'ketoan@abc.vn' } } })
+        expect(after.errorCount).toBe(0)
+        expect(after.rows[0].data.contactEmail).toBe('ketoan@abc.vn')
+    })
+
+    it('accepts several emails in one cell and stores them as one list', async () => {
+        const { service } = setup()
+        const report = await service.preview(file([valid({ contactEmail: 'khongnguyenkhanhdat@gmail.com; cttanbinhan@gmail.com' }), valid({ taxCode: '9876543210', contactEmail: 'a@x.vn, A@x.vn ;sai' })]), 'CUSTOMER')
+        expect(report.rows[0].errors).toEqual([])
+        expect(report.rows[0].data.contactEmail).toBe('khongnguyenkhanhdat@gmail.com; cttanbinhan@gmail.com')
+        expect(report.rows[0].resolved).toMatchObject({ contactEmail: 'khongnguyenkhanhdat@gmail.com; cttanbinhan@gmail.com' })
+        expect(report.rows[1].resolved).toMatchObject({ contactEmail: null })
+        expect(report.rows[1].errors.join(' ')).toContain('chấm phẩy')
+    })
+
+    it('saves only valid rows when asked, then skips them on the next check', async () => {
+        const { service, db, customers } = setup()
+        const buffer = file([valid({ groupCode: 'Đại lý' }), valid({ taxCode: '9876543210', contactEmail: 'sai', groupCode: 'Khác' })])
+        const rowValues = { 2: { groupCode: `${NEW_GROUP_PREFIX}DAILY` }, 3: { groupCode: `${NEW_GROUP_PREFIX}KHAC` } }
+        await expect(service.import(buffer, 'CUSTOMER', { rowValues })).rejects.toThrow('File còn lỗi')
+        const result = await service.import(buffer, 'CUSTOMER', { rowValues, onlyValid: true })
+        // Nhóm KHAC chỉ dòng lỗi dùng nên chưa tạo.
+        expect(result).toEqual({ imported: 1, updated: 0, skipped: 1, savedRows: [2], createdGroups: ['DAILY'] })
+        expect(customers.createInTransaction).toHaveBeenCalledTimes(1)
+        expect(db.customerGroup.create).toHaveBeenCalledTimes(1)
+        const rest = await service.preview(buffer, 'CUSTOMER', { rowValues, skipRows: [2] })
+        expect(rest.rows.map(row => row.rowNumber)).toEqual([3])
+    })
+
+    it('takes typed values for any text column, including a numeric tax code cell', async () => {
+        const { service } = setup()
+        const buffer = file([valid({ taxCode: 123456789, name: '' })])
+        const before = await service.preview(buffer, 'CUSTOMER')
+        expect(before.rows[0].resolved).toMatchObject({ name: null })
+        expect(before.valueOptions!.find(field => field.key === 'taxCode')).toMatchObject({ text: true, unique: true })
+        const after = await service.preview(buffer, 'CUSTOMER', { rowValues: { 2: { taxCode: '0123456789', name: 'Công ty sửa tay' } } })
+        expect(after.errorCount).toBe(0)
+        expect(after.rows[0].data).toMatchObject({ taxCode: '0123456789', name: 'Công ty sửa tay' })
+    })
+
+    it('updates an existing partner from the file only when asked, keeping blank cells unchanged', async () => {
+        const { service, db, customers } = setup([{ id: 'p1', code: 'KH01', name: 'Tên cũ', taxCode: '0123456789', deletedAt: null }])
+        customers.updateInTransaction = jest.fn().mockResolvedValue({})
+        db.party.findMany.mockImplementation((args: any) => args?.where?.id
+            ? Promise.resolve([{ id: 'p1', name: 'Tên cũ', billingAddress: '123 Đường thử nghiệm', shippingAddress: null, contactEmail: 'cu@abc.vn', contactPhone: '0900000000', note: null, status: 'Active', groupId: null, salesOwnerEmpId: null, accountingOwnerEmpId: null, documentOwnerEmpId: null, legalOwnerEmpId: null, managerOwnerEmpId: null, roles: [{ role: 'SUPPLIER', merchantType: null }] }])
+            : Promise.resolve([{ id: 'p1', code: 'KH01', name: 'Tên cũ', taxCode: '0123456789', deletedAt: null }]))
+        const buffer = file([valid({ name: 'Tên mới', contactEmail: 'moi@abc.vn', salesOwnerCode: 'NV01' }), valid({ taxCode: '9876543210' })])
+        const plain = await service.preview(buffer, 'CUSTOMER')
+        expect(plain.rows[0]).toMatchObject({ existing: true, badFields: ['taxCode'], resolved: { taxCode: null } })
+        const asked = await service.preview(buffer, 'CUSTOMER', { updateRows: [2] })
+        expect(asked.errorCount).toBe(0)
+        expect(asked.rows[0].update).toEqual({ id: 'p1', code: 'KH01', name: 'Tên cũ', changes: ['tên', 'email', 'NV kinh doanh', 'thêm vai trò khách hàng'] })
+        const result = await service.import(buffer, 'CUSTOMER', { updateRows: [2] })
+        expect(result).toMatchObject({ imported: 1, updated: 1 })
+        const [id, dto, , , source] = customers.updateInTransaction.mock.calls[0]
+        expect([id, source]).toEqual(['p1', 'IMPORT'])
+        // Ô trống (điện thoại) không gửi lên = giữ nguyên; không đổi MST, không gửi partyType/vai trò dịch vụ.
+        expect(dto).toEqual({ name: 'Tên mới', billingAddress: '123 Đường thử nghiệm', contactEmail: 'moi@abc.vn', salesOwnerEmpId: 'emp-1', isCustomer: true })
+        expect(customers.createInTransaction).toHaveBeenCalledTimes(1)
+    })
+
+    it('refuses to update when code and tax code point to two different partners', async () => {
+        const { service } = setup([{ id: 'p1', code: 'KH01', name: 'A', taxCode: '1111111111', deletedAt: null }, { id: 'p2', code: 'KH02', name: 'B', taxCode: '0123456789', deletedAt: null }])
+        const report = await service.preview(file([valid({ code: 'KH01' })]), 'CUSTOMER', { updateRows: [2] })
+        expect(report.rows[0].errors.join(' ')).toContain('hai hồ sơ khác nhau')
+    })
+
+    it('refuses to save valid rows when none are valid', async () => {
+        const { service, customers } = setup()
+        await expect(service.import(file([valid({ contactEmail: 'sai' })]), 'CUSTOMER', { onlyValid: true })).rejects.toThrow('Chưa có dòng hợp lệ')
+        expect(customers.createInTransaction).not.toHaveBeenCalled()
+    })
+
     it('rejects empty files and more than 500 rows', () => {
         const { service } = setup()
         expect(() => service.parse(file([]), 'CUSTOMER')).toThrow('chưa có dòng dữ liệu')
@@ -147,7 +290,7 @@ describe('Customer Excel import', () => {
     it('reserves explicit codes before allocating automatic codes and uses one transaction for the entire file', async () => {
         const { service, db, customers } = setup()
         const result = await service.import(file([valid(), valid({ code: 'C2026110001', taxCode: '9876543210' })]), 'CUSTOMER')
-        expect(result).toEqual({ imported: 2 })
+        expect(result).toEqual({ imported: 2, updated: 0, skipped: 0, savedRows: [2, 3], createdGroups: [] })
         expect(db.$transaction).toHaveBeenCalledTimes(1)
         expect(customers.createInTransaction.mock.calls.map(([dto, tx]) => [dto.code, tx === db])).toEqual([['C2026110002', true], ['C2026110001', true]])
     })
@@ -173,7 +316,7 @@ describe('Customer Excel import', () => {
         expect(book.worksheets.map(sheet => sheet.name)).toEqual(['Nhập liệu', 'Hướng dẫn'])
         const sheet = book.getWorksheet('Nhập liệu')!
         expect(sheet.getCell('C2').numFmt).toBe('@')
-        expect(sheet.getCell('H2').dataValidation.formulae?.[0]).toBe(kind === 'CUSTOMER' ? '"TNPP,TNDL"' : '"TNPP,TNDM"')
+        expect(sheet.getCell('H2').dataValidation.formulae?.[0]).toBe(kind === 'CUSTOMER' ? '"TNPP,TNDL,MBTTBB,MBTTBL"' : '"TNPP,TNDM"')
         expect(() => service.parse(buffer, kind)).toThrow('chưa có dòng dữ liệu')
         sheet.getCell('B2').value = 'Công ty thử nghiệm'
         sheet.getCell('C2').value = '0123456789'

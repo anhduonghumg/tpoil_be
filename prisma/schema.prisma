@@ -1055,12 +1055,10 @@ enum PartyKind {
 }
 
 enum PartyRoleType {
-  /// Ba loại thương nhân xăng dầu — quyết định CHIỀU được phép giao dịch.
-  /// TNPP mua và bán, TNDM chỉ mua của họ, TNDL chỉ bán cho họ.
-  /// CUSTOMER/SUPPLIER dưới đây được suy ra từ ba loại này, không nhập tay.
-  TNPP
-  TNDM
-  TNDL
+  /// Loại thương nhân xăng dầu (TNPP, TNDM, TNDL...): loại cụ thể nằm ở danh mục MerchantType
+  /// (PartyRole.merchantTypeId), quyết định CHIỀU được phép giao dịch. CUSTOMER/SUPPLIER dưới
+  /// đây được suy ra từ loại thương nhân (bán được → CUSTOMER, mua được → SUPPLIER), không nhập tay.
+  MERCHANT
 
   CUSTOMER
   SUPPLIER
@@ -1608,6 +1606,7 @@ model Employee {
   customersAccountingOwner    Party[]               @relation("customer_accounting_owner_emp")
   customersLegalOwner         Party[]               @relation("customer_legal_owner_emp")
   customersDocumentOwner      Party[]               @relation("customer_document_owner_emp")
+  customersManagerOwner       Party[]               @relation("customer_manager_owner_emp")
   salesInvoicesAccountant     SalesInvoice[]        @relation("SalesInvoiceAccountant")
   customerOwnerChanges        CustomerOwnerChange[] @relation("customer_owner_change_employee")
   documentSetsSalesOwner      DocumentCheckSet[]    @relation("doc_check_sales_owner")
@@ -5949,6 +5948,8 @@ model Party {
   accountingOwnerEmpId String? @db.Uuid
   legalOwnerEmpId      String? @db.Uuid
   documentOwnerEmpId   String? @db.Uuid
+  /// Người quản lý khách (cấp trên của NV kinh doanh phụ trách).
+  managerOwnerEmpId    String? @db.Uuid
 
   defaultPurchaseContractNo String?
   defaultDeliveryLocation   String?
@@ -5962,6 +5963,7 @@ model Party {
   accountingOwnerEmp Employee?      @relation("customer_accounting_owner_emp", fields: [accountingOwnerEmpId], references: [id], onDelete: SetNull, onUpdate: Cascade)
   legalOwnerEmp      Employee?      @relation("customer_legal_owner_emp", fields: [legalOwnerEmpId], references: [id], onDelete: SetNull, onUpdate: Cascade)
   documentOwnerEmp   Employee?      @relation("customer_document_owner_emp", fields: [documentOwnerEmpId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  managerOwnerEmp    Employee?      @relation("customer_manager_owner_emp", fields: [managerOwnerEmpId], references: [id], onDelete: SetNull, onUpdate: Cascade)
 
   roles                         PartyRole[]
   purchaseOrderTemplates        PurchaseOrderTemplate[]
@@ -6037,23 +6039,47 @@ model Party {
   @@index([salesOwnerEmpId])
   @@index([accountingOwnerEmpId])
   @@index([legalOwnerEmpId])
+  @@index([managerOwnerEmpId])
   @@index([documentOwnerEmpId])
   @@index([masterStatus])
 }
 
 model PartyRole {
-  id        String        @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
-  partyId   String        @db.Uuid
-  role      PartyRoleType
-  validFrom DateTime      @default(now()) @db.Date
-  validTo   DateTime?     @db.Date
-  note      String?
-  createdAt DateTime      @default(now()) @db.Timestamptz(6)
+  id             String        @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  partyId        String        @db.Uuid
+  role           PartyRoleType
+  /// Chỉ có khi role = MERCHANT: loại thương nhân trong danh mục.
+  merchantTypeId String?       @db.Uuid
+  validFrom      DateTime      @default(now()) @db.Date
+  validTo        DateTime?     @db.Date
+  note           String?
+  createdAt      DateTime      @default(now()) @db.Timestamptz(6)
 
-  party Party @relation(fields: [partyId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  party        Party         @relation(fields: [partyId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  merchantType MerchantType? @relation(fields: [merchantTypeId], references: [id], onDelete: Restrict, onUpdate: Cascade)
 
   @@unique([partyId, role, validFrom])
   @@index([role, validFrom, validTo])
+  @@index([merchantTypeId])
+}
+
+/// Danh mục loại thương nhân xăng dầu (TNPP, TNDM, TNDL, MBTTBB...). Mỗi loại nói mình được bán cho họ
+/// và/hoặc mua của họ; đối tác gắn loại theo kỳ hiệu lực ở PartyRole (role = MERCHANT).
+model MerchantType {
+  id        String   @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  code      String   @unique @db.VarChar(20)
+  name      String   @db.VarChar(200)
+  /// Được bán cho đối tác loại này (sinh vai trò khách hàng).
+  canSell   Boolean  @default(false)
+  /// Được mua của đối tác loại này (sinh vai trò nhà cung cấp).
+  canBuy    Boolean  @default(false)
+  isActive  Boolean  @default(true)
+  sortOrder Int      @default(0)
+  note      String?
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @db.Timestamptz(6)
+
+  partyRoles PartyRole[]
 }
 
 model LegalEntity {
@@ -7860,6 +7886,7 @@ enum CustomerOwnerRole {
   ACCOUNTING
   DOCUMENT
   LEGAL
+  MANAGER
 }
 
 /// Lịch sử người phụ trách khách: mỗi lần đổi một dòng, có ngày áp dụng — để tra người phụ trách tại một thời điểm
@@ -7885,4 +7912,43 @@ model CustomerOwnerChange {
   employee Employee? @relation("customer_owner_change_employee", fields: [employeeId], references: [id], onDelete: SetNull, onUpdate: Cascade)
 
   @@index([partyId, role, effectiveFrom])
+}
+
+model ArchivePlace {
+  id       String @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  kind     String
+  label    String
+  parentId String? @db.Uuid
+  parent   ArchivePlace? @relation("PlaceTree", fields: [parentId], references: [id], onDelete: Restrict)
+  children ArchivePlace[] @relation("PlaceTree")
+  records  ArchiveRecord[]
+
+  @@unique([parentId, label])
+}
+
+model ArchiveRecord {
+  id         String @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  placeId    String @db.Uuid
+  place      ArchivePlace @relation(fields: [placeId], references: [id], onDelete: Restrict)
+  position   String
+  title      String
+  department String
+  category   String
+  year       Int?
+  documents  Json
+  links      ArchiveLink[]
+  updatedAt  DateTime @updatedAt
+
+  @@unique([placeId, position])
+  @@index([department, category, year])
+}
+
+model ArchiveLink {
+  source   String
+  sourceId String @db.Uuid
+  recordId String @db.Uuid
+  record   ArchiveRecord @relation(fields: [recordId], references: [id], onDelete: Cascade)
+
+  @@id([source, sourceId])
+  @@index([recordId])
 }

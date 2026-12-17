@@ -1,3 +1,4 @@
+import { paymentReliability } from './payment-reliability'
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
 import {
     BankTxnDirection,
@@ -53,6 +54,10 @@ export function startOfToday() {
  */
 @Injectable()
 export class ReceivablesService {
+    paymentReliability(query: CreditManagementQueryDto) {
+        return paymentReliability(this.prisma, query)
+    }
+
     constructor(
         private readonly prisma: PrismaService,
         private readonly events: SalesWorkflowEventsService,
@@ -1062,7 +1067,7 @@ export class ReceivablesService {
     }
 
     async createCollectionPlan(dto: CreateCollectionPlanDto, actor: ScopedActor) {
-        const plannedDate = new Date(`${dto.plannedDate}T00:00:00`)
+        const plannedDate = new Date(`${dto.plannedDate}T00:00:00Z`)
         if (Number.isNaN(plannedDate.getTime())) throw new BadRequestException('COLLECTION_PLAN_DATE_INVALID')
         const customer = await this.prisma.party.findUnique({ where: { id: dto.customerPartyId }, select: { id: true } })
         if (!customer) throw new NotFoundException('CUSTOMER_NOT_FOUND')
@@ -1079,7 +1084,7 @@ export class ReceivablesService {
     }
 
     async carryForwardCollectionPlan(id: string, dto: CarryForwardCollectionPlanDto, actor: ScopedActor) {
-        const plannedDate = new Date(`${dto.plannedDate}T00:00:00`)
+        const plannedDate = new Date(`${dto.plannedDate}T00:00:00Z`)
         if (Number.isNaN(plannedDate.getTime())) throw new BadRequestException('COLLECTION_PLAN_DATE_INVALID')
         return this.prisma.$transaction(async (tx) => {
             const plan = await tx.customerCollectionPlan.findUnique({

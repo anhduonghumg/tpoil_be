@@ -32,6 +32,11 @@ export class QueryBankTransactionsDto extends PaginationQueryDto {
     @IsIn(['PENDING', 'SUGGESTED', 'PARTIALLY_ALLOCATED', 'ALLOCATED', 'IGNORED'])
     reconciliationStatus?: 'PENDING' | 'SUGGESTED' | 'PARTIALLY_ALLOCATED' | 'ALLOCATED' | 'IGNORED'
 
+    /** Gộp cho màn tra cứu: OPEN = chưa khớp xong, MATCHED = đã khớp đủ, IGNORED = đã bỏ qua. */
+    @IsOptional()
+    @IsIn(['OPEN', 'MATCHED', 'IGNORED'])
+    state?: 'OPEN' | 'MATCHED' | 'IGNORED'
+
     @IsOptional()
     @IsIn(['IN', 'OUT'])
     direction?: 'IN' | 'OUT'

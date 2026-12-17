@@ -10,8 +10,11 @@ import { CustomerListRole } from './dto/customer-list-query.dto'
 import { CustomerSelectRole } from './dto/customer-select-query.dto'
 import { UpdateCustomerPurchaseDefaultsDto } from './dto/update-customer-purchase-defaults.dto'
 import {
-    MERCHANT_DERIVED_ROLES,
-    MerchantRole,
+    derivedRolesOf,
+    merchantCodeOf,
+    merchantRoleWhere,
+    normalizeMerchantCode,
+    PARTY_ROLE_SELECT,
     PartyMerchantService,
 } from './party-merchant.service'
 import {
@@ -54,11 +57,7 @@ export class CustomersService {
         PartyRoleType.INTERNAL_COMPANY,
     ])
 
-    private readonly merchantRoles = new Set<PartyRoleType>([
-        PartyRoleType.TNPP,
-        PartyRoleType.TNDM,
-        PartyRoleType.TNDL,
-    ])
+    private readonly merchantRoles = new Set<PartyRoleType>([PartyRoleType.MERCHANT])
 
     private toPartyRole(role: PartyRoleType): PartyRoleType {
         return role
@@ -79,7 +78,7 @@ export class CustomersService {
             : (role as unknown as OperationalPartyRole)
     }
 
-    private apiParty<T extends { roles: Array<{ role: PartyRoleType }>; customerRoles: unknown }>(party: T) {
+    private apiParty<T extends { roles: Array<{ role: PartyRoleType; merchantType?: { code: string } | null }>; customerRoles: unknown }>(party: T) {
         const { roles, customerRoles, ...data } = party
         const roleSet = new Set(roles.map((item) => item.role))
         return {
@@ -89,10 +88,7 @@ export class CustomersService {
             isSupplier: roleSet.has(PartyRoleType.SUPPLIER),
             isInternal: roleSet.has(PartyRoleType.INTERNAL_COMPANY),
             /** Loại thương nhân đang áp dụng; null = đối tác dịch vụ. */
-            merchantRole:
-                ([PartyRoleType.TNPP, PartyRoleType.TNDM, PartyRoleType.TNDL] as PartyRoleType[]).find(
-                    (role) => roleSet.has(role),
-                ) ?? null,
+            merchantRole: merchantCodeOf(roles),
             partyType: roleSet.has(PartyRoleType.INTERNAL_COMPANY)
                 ? 'INTERNAL'
                 : roleSet.has(PartyRoleType.SUPPLIER)
@@ -232,7 +228,7 @@ export class CustomersService {
         if (hadShipRole && !keepsShipRole) {
             const activeVesselCount = await tx.vessel.count({ where: { ownerCustomerId: partyId, isActive: true } })
             if (activeVesselCount > 0) {
-                throw new BadRequestException('KhÃ´ng thá»ƒ bá» vai trÃ² chá»§ tÃ u khi Ä‘á»‘i tÃ¡c váº«n cÃ²n tÃ u Ä‘ang hoáº¡t Ä‘á»™ng.')
+                throw new BadRequestException('Không thể bỏ vai trò chủ tàu khi đối tác vẫn còn tàu đang hoạt động.')
             }
         }
 
@@ -253,7 +249,7 @@ export class CustomersService {
     }
 
     async list(query: CustomerListQueryDto) {
-        const { keyword, code, name, taxCode, billingAddress, role, partyType, type, status, salesOwnerEmpId, accountingOwnerEmpId, documentOwnerEmpId, page = 1, pageSize = 20 } = query
+        const { keyword, code, name, taxCode, billingAddress, role, partyType, type, status, salesOwnerEmpId, accountingOwnerEmpId, documentOwnerEmpId, managerOwnerEmpId, page = 1, pageSize = 20 } = query
 
         const requestedRole = role
             ? role === CustomerListRole.INTERNAL
@@ -290,6 +286,7 @@ export class CustomersService {
             ...(salesOwnerEmpId ? { salesOwnerEmpId } : {}),
             ...(accountingOwnerEmpId ? { accountingOwnerEmpId } : {}),
             ...(documentOwnerEmpId ? { documentOwnerEmpId } : {}),
+            ...(managerOwnerEmpId ? { managerOwnerEmpId } : {}),
         }
 
         const [items, total] = await this.prisma.$transaction([
@@ -302,7 +299,8 @@ export class CustomersService {
                     salesOwnerEmp: { select: { fullName: true } },
                     accountingOwnerEmp: { select: { fullName: true } },
                     documentOwnerEmp: { select: { fullName: true } },
-                    roles: { where: { validTo: null }, select: { role: true } },
+                    managerOwnerEmp: { select: { fullName: true } },
+                    roles: { where: { validTo: null }, select: PARTY_ROLE_SELECT },
                 },
             }),
             this.prisma.party.count({ where }),
@@ -313,6 +311,7 @@ export class CustomersService {
             salesOwnerName: it.salesOwnerEmp?.fullName ?? null,
             accountingOwnerName: it.accountingOwnerEmp?.fullName ?? null,
             documentOwnerName: it.documentOwnerEmp?.fullName ?? null,
+            managerOwnerName: it.managerOwnerEmp?.fullName ?? null,
         }))
 
         return { items: mapped, total, page, pageSize }
@@ -384,11 +383,11 @@ export class CustomersService {
                     taxCode: true,
                     roles: {
                         where: {
-                            role: { in: [PartyRoleType.TNPP, PartyRoleType.TNDM, PartyRoleType.TNDL] },
+                            ...merchantRoleWhere(),
                             validFrom: { lte: effectiveAt },
                             OR: [{ validTo: null }, { validTo: { gte: effectiveAt } }],
                         },
-                        select: { role: true },
+                        select: { merchantType: { select: { code: true } } },
                         orderBy: { validFrom: 'desc' },
                         take: 1,
                     },
@@ -400,7 +399,7 @@ export class CustomersService {
         return {
             items: items.map(({ roles, ...item }) => ({
                 ...item,
-                merchantRole: roles[0]?.role ?? null,
+                merchantRole: roles[0]?.merchantType?.code ?? null,
             })),
             total,
             page,
@@ -446,7 +445,7 @@ export class CustomersService {
         dto = this.normalizeRequiredFields(dto)
         let code = dto.code
 
-        // Náº¿u FE khÃ´ng gá»­i code hoáº·c gá»­i rá»—ng â†’ BE tá»± gen
+        // Nếu FE không gửi code hoặc gửi rỗng → BE tự gen
         if (!code || !code.trim()) {
             const gen = await this.generateCode(tx)
             code = gen.code
@@ -462,9 +461,10 @@ export class CustomersService {
         const partnerRoles = [...new Set(dto.partnerRoles ?? [])]
         // Chọn loại thương nhân là đủ — CUSTOMER/SUPPLIER suy ra từ đó, khỏi tick tay.
         // Trục thương nhân do PartyMerchantService mở kỳ vì nó cần ngày hiệu lực riêng.
-        const merchantRole = (dto.merchantRole ?? null) as MerchantRole | null
-        const merchantManaged: PartyRoleType[] = merchantRole
-            ? [merchantRole, ...MERCHANT_DERIVED_ROLES[merchantRole]]
+        const merchantType = dto.merchantRole ? await this.merchants.typeByCode(dto.merchantRole, tx, true) : null
+        const merchantRole = merchantType?.code ?? null
+        const merchantManaged: PartyRoleType[] = merchantType
+            ? [PartyRoleType.MERCHANT, ...derivedRolesOf(merchantType)]
             : []
         const bankAccounts = this.normalizeBankAccounts(dto.bankAccounts)
 
@@ -490,6 +490,7 @@ export class CustomersService {
             taxSyncedAt: dto.taxSyncedAt,
             ...(dto.groupId && { group: { connect: { id: dto.groupId } } }),
             ...(dto.documentOwnerEmpId && { documentOwnerEmp: { connect: { id: dto.documentOwnerEmpId } } }),
+            ...(dto.managerOwnerEmpId && { managerOwnerEmp: { connect: { id: dto.managerOwnerEmpId } } }),
             billingAddress: dto.billingAddress,
             shippingAddress: dto.shippingAddress,
             contactEmail: dto.contactEmail,
@@ -539,7 +540,7 @@ export class CustomersService {
         }
         const roles = await tx.partyRole.findMany({
             where: { partyId: created.id, validTo: null },
-            select: { role: true },
+            select: PARTY_ROLE_SELECT,
         })
         return this.apiParty({ ...created, roles })
     }
@@ -575,11 +576,11 @@ export class CustomersService {
         const customer = await this.prisma.party.findFirst({
             where: { id, deletedAt: null },
             include: {
-                roles: { where: { validTo: null }, select: { role: true } },
+                roles: { where: { validTo: null }, select: PARTY_ROLE_SELECT },
                 bankAccounts: { orderBy: [{ isActive: 'desc' }, { isDefault: 'desc' }, { createdAt: 'asc' }] },
             },
         })
-        if (!customer) throw new NotFoundException('KhÃ´ng tÃ¬m tháº¥y khÃ¡ch hÃ ng')
+        if (!customer) throw new NotFoundException('Không tìm thấy khách hàng')
         // Lịch sử loại thương nhân đi kèm hồ sơ: người dùng cần thấy kỳ nào áp dụng từ
         // khi nào trước khi đổi sang loại mới.
         const merchantHistory = await this.merchants.merchantHistory(id)
@@ -591,13 +592,14 @@ export class CustomersService {
         return this.prisma.$transaction(tx => this.updateInTransaction(id, dto, tx, changedById), { timeout: 15_000 })
     }
 
-    private async updateInTransaction(id: string, dto: UpdateCustomerDto, tx: Prisma.TransactionClient, changedById?: string | null) {
+    /** Dùng chung cho form sửa và nhập Excel (cập nhật hồ sơ đã có). */
+    async updateInTransaction(id: string, dto: UpdateCustomerDto, tx: Prisma.TransactionClient, changedById?: string | null, source: 'EDIT' | 'IMPORT' = 'EDIT') {
         await this.lockPartyWrites(tx)
         const existing = await tx.party.findFirst({
             where: { id, deletedAt: null },
-            include: { roles: { where: { validTo: null }, select: { role: true } } },
+            include: { roles: { where: { validTo: null }, select: PARTY_ROLE_SELECT } },
         })
-        if (!existing) throw new NotFoundException('KhÃ´ng tÃ¬m tháº¥y khÃ¡ch hÃ ng')
+        if (!existing) throw new NotFoundException('Không tìm thấy khách hàng')
 
         dto = { ...dto, ...this.normalizeRequiredFields({
             name: dto.name === undefined ? existing.name : dto.name,
@@ -624,11 +626,11 @@ export class CustomersService {
             .map((item) => this.toOperationalRole(item.role))
             .filter((role): role is OperationalPartyRole => role != null)
         const nextPartnerRoles = dto.partnerRoles ?? currentPartnerRoles
-        const currentMerchantRole = ([PartyRoleType.TNPP, PartyRoleType.TNDM, PartyRoleType.TNDL] as MerchantRole[]).find(
-            (role) => activeRoleSet.has(role),
-        ) ?? null
-        const merchantRole = dto.merchantRole !== undefined ? (dto.merchantRole as MerchantRole | null) : currentMerchantRole
+        const currentMerchantRole = merchantCodeOf(existing.roles)
+        const merchantRole = dto.merchantRole !== undefined ? (dto.merchantRole ? normalizeMerchantCode(dto.merchantRole) : null) : currentMerchantRole
         const merchantChanged = merchantRole !== currentMerchantRole
+        // Loại mới phải còn dùng; giữ nguyên loại cũ (kể cả loại đã ngưng) thì vẫn lưu được hồ sơ.
+        const merchantType = merchantRole ? await this.merchants.typeByCode(merchantRole, tx, merchantChanged) : null
         // Không gửi mảng = không đụng tới tài khoản ngân hàng; gửi mảng rỗng = xóa hết.
         const bankAccounts = dto.bankAccounts ? this.normalizeBankAccounts(dto.bankAccounts) : null
 
@@ -640,8 +642,8 @@ export class CustomersService {
          * Tính theo loại MỚI chứ không phải loại cũ: khi người dùng bỏ loại thương nhân,
          * CUSTOMER/SUPPLIER quay về do các tick thủ công quyết định.
          */
-        const merchantManaged: PartyRoleType[] = merchantRole
-            ? [merchantRole, ...MERCHANT_DERIVED_ROLES[merchantRole]]
+        const merchantManaged: PartyRoleType[] = merchantType
+            ? [PartyRoleType.MERCHANT, ...derivedRolesOf(merchantType)]
             : []
 
         const assignedRoles: PartyRoleType[] = [
@@ -652,7 +654,7 @@ export class CustomersService {
         ]
 
         if (!merchantRole && !nextIsCustomer && !nextIsSupplier && !nextIsInternal && nextPartnerRoles.length === 0) {
-            throw new BadRequestException('Pháº£i chá»n Ã­t nháº¥t má»™t vai trÃ² Ä‘á»‘i tÃ¡c.')
+            throw new BadRequestException('Phải chọn ít nhất một vai trò đối tác.')
         }
 
         const data: Prisma.PartyUpdateInput = {
@@ -668,6 +670,11 @@ export class CustomersService {
                 ? { documentOwnerEmp: { disconnect: true } }
                 : dto.documentOwnerEmpId
                   ? { documentOwnerEmp: { connect: { id: dto.documentOwnerEmpId } } }
+                  : {}),
+            ...(dto.managerOwnerEmpId === null
+                ? { managerOwnerEmp: { disconnect: true } }
+                : dto.managerOwnerEmpId
+                  ? { managerOwnerEmp: { connect: { id: dto.managerOwnerEmpId } } }
                   : {}),
             billingAddress: dto.billingAddress,
             shippingAddress: dto.shippingAddress,
@@ -701,7 +708,7 @@ export class CustomersService {
             before: ownerSnapshot(existing),
             after: ownerSnapshot(updated),
             effectiveFrom: ownerEffectiveDates(dto.ownerEffectiveDates, dto.ownersEffectiveFrom),
-            source: 'EDIT',
+            source,
             changedById,
         })
         // Trục thương nhân chạy TRƯỚC: đổi loại là mở một kỳ mới chứ không ghi đè, kỳ
@@ -720,7 +727,7 @@ export class CustomersService {
         if (bankAccounts) await this.syncBankAccounts(tx, id, bankAccounts)
         const roles = await tx.partyRole.findMany({
             where: { partyId: id, validTo: null },
-            select: { role: true },
+            select: PARTY_ROLE_SELECT,
         })
         return this.apiParty({ ...updated, roles })
     }
@@ -789,7 +796,7 @@ export class CustomersService {
         const existing = await this.prisma.party.findFirst({
             where: { id, deletedAt: null },
         })
-        if (!existing) throw new NotFoundException('KhÃ´ng tÃ¬m tháº¥y khÃ¡ch hÃ ng')
+        if (!existing) throw new NotFoundException('Không tìm thấy khách hàng')
 
         const updated = await this.prisma.party.update({
             where: { id },
@@ -813,6 +820,7 @@ export class CustomersService {
                 salesOwnerEmp: { select: { fullName: true } },
                 accountingOwnerEmp: { select: { fullName: true } },
                 legalOwnerEmp: { select: { fullName: true } },
+                managerOwnerEmp: { select: { fullName: true } },
             },
         })
 
@@ -853,6 +861,7 @@ export class CustomersService {
             salesOwnerName: customer.salesOwnerEmp?.fullName ?? null,
             accountingOwnerName: customer.accountingOwnerEmp?.fullName ?? null,
             legalOwnerName: customer.legalOwnerEmp?.fullName ?? null,
+            managerOwnerName: customer.managerOwnerEmp?.fullName ?? null,
             contracts,
         }
     }

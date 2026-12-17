@@ -2,7 +2,7 @@ import { ownerEffectiveDates, ownersAt, ownersEffectiveFrom, recordOwnerChanges,
 
 describe('customer owner history', () => {
     const db = { customerOwnerChange: { createMany: jest.fn(), findMany: jest.fn() } }
-    const none = { salesOwnerEmpId: null, accountingOwnerEmpId: null, documentOwnerEmpId: null, legalOwnerEmpId: null }
+    const none = { salesOwnerEmpId: null, accountingOwnerEmpId: null, documentOwnerEmpId: null, legalOwnerEmpId: null, managerOwnerEmpId: null }
 
     beforeEach(() => jest.clearAllMocks())
 

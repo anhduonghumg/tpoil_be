@@ -8,7 +8,7 @@ import { MODULE_CODES } from 'src/common/constants/modules'
 
 export type AuditFieldType = 'text' | 'money' | 'number' | 'date' | 'bool' | 'enum' | 'list'
 export type AuditFieldDef = { label: string; type?: AuditFieldType; options?: Record<string, string> }
-type Db = Pick<PrismaService, 'party' | 'employee' | 'department' | 'contract' | 'contractType' | 'customerGroup' | 'customerAddress' | 'user' | 'role'>
+type Db = Pick<PrismaService, 'party' | 'employee' | 'department' | 'contract' | 'contractType' | 'customerGroup' | 'customerAddress' | 'user' | 'role' | 'merchantType'>
 
 export type AuditEntityDef = {
     label: string
@@ -144,6 +144,21 @@ export const AUDIT_ENTITIES: Record<string, AuditEntityDef> = {
         label: 'Nhóm khách hàng',
         fields: { code: { label: 'Mã' }, name: { label: 'Tên nhóm' }, note: { label: 'Ghi chú' } },
         load: (db, id) => db.customerGroup.findUnique({ where: { id } }),
+        code: (o) => str(o.code),
+        name: (o) => str(o.name),
+    },
+    MERCHANT_TYPE: {
+        label: 'Loại thương nhân',
+        fields: {
+            code: { label: 'Mã' },
+            name: { label: 'Tên loại' },
+            canSell: { label: 'Được bán cho họ', type: 'enum', options: { true: 'Có', false: 'Không' } },
+            canBuy: { label: 'Được mua của họ', type: 'enum', options: { true: 'Có', false: 'Không' } },
+            isActive: { label: 'Trạng thái', type: 'enum', options: { true: 'Đang dùng', false: 'Ngưng dùng' } },
+            sortOrder: { label: 'Thứ tự' },
+            note: { label: 'Ghi chú' },
+        },
+        load: (db, id) => db.merchantType.findUnique({ where: { id } }),
         code: (o) => str(o.code),
         name: (o) => str(o.name),
     },

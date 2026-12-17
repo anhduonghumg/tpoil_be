@@ -2,36 +2,39 @@ import { BadRequestException, Injectable } from '@nestjs/common'
 import { PartyRoleType, Prisma } from '@prisma/client'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 
-/** Ba loại thương nhân xăng dầu; các vai trò khác không thuộc trục này. */
-export const MERCHANT_ROLES = [
-    PartyRoleType.TNPP,
-    PartyRoleType.TNDM,
-    PartyRoleType.TNDL,
-] as const
-
-export type MerchantRole = (typeof MERCHANT_ROLES)[number]
-
-/** Bán cho ai được: TNPP (mua bán hai chiều) và TNDL (chỉ bán cho họ). */
-export const SELLABLE_ROLES: MerchantRole[] = [PartyRoleType.TNPP, PartyRoleType.TNDL]
-
-/** Mua của ai được: TNPP và TNDM (chỉ mua của họ). */
-export const PURCHASABLE_ROLES: MerchantRole[] = [PartyRoleType.TNPP, PartyRoleType.TNDM]
-
-export const MERCHANT_LABELS: Record<MerchantRole, string> = {
-    TNPP: 'Thương nhân phân phối',
-    TNDM: 'Thương nhân đầu mối',
-    TNDL: 'Thương nhân đại lý',
-}
-
 /**
- * Vai trò CUSTOMER/SUPPLIER mà mỗi loại thương nhân sinh ra. Người dùng chỉ khai loại
- * thương nhân; hai vai trò này do hệ thống giữ đồng bộ để mọi truy vấn cũ vẫn chạy.
+ * Loại thương nhân xăng dầu (TNPP, TNDM, TNDL, MBTTBB...) là DỮ LIỆU trong danh mục MerchantType, không phải danh
+ * sách cố định: mỗi loại nói mình được bán cho họ (canSell) và/hoặc mua của họ (canBuy). Đối tác gắn loại theo kỳ
+ * hiệu lực bằng dòng PartyRole role = MERCHANT + merchantTypeId. Ra ngoài API, loại vẫn đi bằng MÃ (VD 'TNPP').
  */
-export const MERCHANT_DERIVED_ROLES: Record<MerchantRole, PartyRoleType[]> = {
-    TNPP: [PartyRoleType.CUSTOMER, PartyRoleType.SUPPLIER],
-    TNDM: [PartyRoleType.SUPPLIER],
-    TNDL: [PartyRoleType.CUSTOMER],
+export type MerchantRole = string
+export type TradeDirection = 'SELL' | 'BUY'
+type Db = Prisma.TransactionClient | PrismaService
+type MerchantTypeFlags = { canSell: boolean; canBuy: boolean }
+
+/** Dòng PartyRole là loại thương nhân (lọc thêm theo chiều nếu cần). */
+export function merchantRoleWhere(direction?: TradeDirection): Prisma.PartyRoleWhereInput {
+    return {
+        role: PartyRoleType.MERCHANT,
+        ...(direction ? { merchantType: direction === 'SELL' ? { canSell: true } : { canBuy: true } } : {}),
+    }
 }
+
+/** Vai trò CUSTOMER/SUPPLIER mà loại thương nhân sinh ra: bán được → khách hàng, mua được → nhà cung cấp. */
+export function derivedRolesOf(type: MerchantTypeFlags | null | undefined): PartyRoleType[] {
+    if (!type) return []
+    return [...(type.canSell ? [PartyRoleType.CUSTOMER] : []), ...(type.canBuy ? [PartyRoleType.SUPPLIER] : [])]
+}
+
+/** Chọn kèm mã loại thương nhân khi đọc vai trò của đối tác. */
+export const PARTY_ROLE_SELECT = { role: true, merchantType: { select: { code: true } } } satisfies Prisma.PartyRoleSelect
+
+/** Mã loại thương nhân trong các vai trò đang mở của đối tác; null = không phải thương nhân. */
+export function merchantCodeOf(roles: Array<{ role: PartyRoleType; merchantType?: { code: string } | null }>): MerchantRole | null {
+    return roles.find((item) => item.role === PartyRoleType.MERCHANT)?.merchantType?.code ?? null
+}
+
+export const normalizeMerchantCode = (code: string) => code.trim().toUpperCase()
 
 /**
  * Loại thương nhân của đối tác, có hiệu lực theo thời gian.
@@ -54,7 +57,7 @@ export class PartyMerchantService {
         return day
     }
 
-    private activeAtWhere(at: Date): Prisma.PartyRoleWhereInput {
+    activeAtWhere(at: Date): Prisma.PartyRoleWhereInput {
         const day = this.startOfDay(at)
         return {
             validFrom: { lte: day },
@@ -62,103 +65,107 @@ export class PartyMerchantService {
         }
     }
 
-    /** Loại thương nhân của một đối tác tại một thời điểm; null nếu không phải thương nhân. */
-    async merchantRoleAt(
-        partyId: string,
-        at: Date = new Date(),
-        db: Prisma.TransactionClient | PrismaService = this.prisma,
-    ): Promise<MerchantRole | null> {
+    /** Loại trong danh mục theo mã (không phân biệt hoa thường). `forAssign`: chặn loại đã ngưng dùng. */
+    async typeByCode(code: string, db: Db = this.prisma, forAssign = false) {
+        const type = await db.merchantType.findUnique({ where: { code: normalizeMerchantCode(code) } })
+        if (!type) throw new BadRequestException(`Loại thương nhân "${code}" không có trong danh mục.`)
+        if (forAssign && !type.isActive) throw new BadRequestException(`Loại thương nhân ${type.code} đã ngưng dùng, chọn loại khác.`)
+        return type
+    }
+
+    /** Loại thương nhân (kèm chiều bán/mua) của một đối tác tại một thời điểm; null nếu không phải thương nhân. */
+    async merchantTypeAt(partyId: string, at: Date = new Date(), db: Db = this.prisma) {
         const row = await db.partyRole.findFirst({
-            where: { partyId, role: { in: [...MERCHANT_ROLES] }, ...this.activeAtWhere(at) },
+            where: { partyId, ...merchantRoleWhere(), ...this.activeAtWhere(at) },
             orderBy: { validFrom: 'desc' },
-            select: { role: true },
+            select: { merchantType: { select: { code: true, name: true, canSell: true, canBuy: true } } },
         })
-        return (row?.role as MerchantRole) ?? null
+        return row?.merchantType ?? null
+    }
+
+    /** Mã loại thương nhân của một đối tác tại một thời điểm; null nếu không phải thương nhân. */
+    async merchantRoleAt(partyId: string, at: Date = new Date(), db: Db = this.prisma): Promise<MerchantRole | null> {
+        return (await this.merchantTypeAt(partyId, at, db))?.code ?? null
     }
 
     /** Điều kiện lọc đối tác bán được / mua được tại một thời điểm. */
-    tradableWhere(direction: 'SELL' | 'BUY', at: Date = new Date()): Prisma.PartyWhereInput {
-        const roles = direction === 'SELL' ? SELLABLE_ROLES : PURCHASABLE_ROLES
-        return { roles: { some: { role: { in: roles }, ...this.activeAtWhere(at) } } }
+    tradableWhere(direction: TradeDirection, at: Date = new Date()): Prisma.PartyWhereInput {
+        return { roles: { some: { ...merchantRoleWhere(direction), ...this.activeAtWhere(at) } } }
     }
 
     /**
-     * Chặn đặt sai chiều: không bán cho thương nhân đầu mối, không mua của thương nhân
-     * đại lý. Xét theo phân loại tại ngày chứng từ.
+     * Chặn đặt sai chiều: không bán cho loại chỉ-mua (VD thương nhân đầu mối), không mua của loại chỉ-bán
+     * (VD thương nhân đại lý). Xét theo phân loại tại ngày chứng từ.
      */
-    async assertCanTrade(
-        partyId: string,
-        direction: 'SELL' | 'BUY',
-        at: Date,
-        db: Prisma.TransactionClient | PrismaService = this.prisma,
-    ) {
+    async assertCanTrade(partyId: string, direction: TradeDirection, at: Date, db: Db = this.prisma) {
         // A draft document may have been entered with an earlier date before
         // the counterparty was classified. If there is no historical role at
         // that date, use the currently selected classification; once a
         // historical classification exists, it remains authoritative.
-        const roleAtDocumentDate = await this.merchantRoleAt(partyId, at, db)
-        const role = roleAtDocumentDate ?? (await this.merchantRoleAt(partyId, new Date(), db))
-        const allowed = direction === 'SELL' ? SELLABLE_ROLES : PURCHASABLE_ROLES
-        if (role && allowed.includes(role)) return role
+        const type = (await this.merchantTypeAt(partyId, at, db)) ?? (await this.merchantTypeAt(partyId, new Date(), db))
+        if (type && (direction === 'SELL' ? type.canSell : type.canBuy)) return type.code
 
-        const party = await db.party.findUnique({ where: { id: partyId }, select: { name: true } })
+        const [party, allowed] = await Promise.all([
+            db.party.findUnique({ where: { id: partyId }, select: { name: true } }),
+            db.merchantType.findMany({
+                where: direction === 'SELL' ? { canSell: true, isActive: true } : { canBuy: true, isActive: true },
+                orderBy: [{ sortOrder: 'asc' }, { code: 'asc' }],
+                select: { name: true },
+            }),
+        ])
         const verb = direction === 'SELL' ? 'bán cho' : 'mua của'
-        const allowedText = allowed.map((r) => MERCHANT_LABELS[r]).join(' hoặc ')
+        const allowedText = allowed.map((item) => item.name).join(' hoặc ') || 'loại thương nhân phù hợp'
         throw new BadRequestException({
             code: direction === 'SELL' ? 'PARTY_NOT_SELLABLE' : 'PARTY_NOT_PURCHASABLE',
-            message: role
-                ? `Không ${verb} ${party?.name ?? 'đối tác này'} được: họ là ${MERCHANT_LABELS[role]}, chỉ ${allowedText} mới hợp lệ.`
+            message: type
+                ? `Không ${verb} ${party?.name ?? 'đối tác này'} được: họ là ${type.name}, chỉ ${allowedText} mới hợp lệ.`
                 : `${party?.name ?? 'Đối tác này'} chưa được phân loại thương nhân xăng dầu — phải là ${allowedText} mới ${verb} được.`,
-            detail: { partyId, merchantRole: role },
+            detail: { partyId, merchantRole: type?.code ?? null },
         })
     }
 
     /**
-     * Đặt loại thương nhân từ một ngày. Đóng kỳ của loại cũ và của các vai trò suy ra
-     * không còn đúng, rồi mở kỳ mới — nhờ vậy lịch sử đọc lại được.
+     * Đặt loại thương nhân (theo mã) từ một ngày. Đóng kỳ của loại cũ và của các vai trò suy ra
+     * không còn đúng, rồi mở kỳ mới — nhờ vậy lịch sử đọc lại được. Đổi loại ngay trong ngày kỳ cũ
+     * bắt đầu thì sửa luôn kỳ đó (là sửa nhầm, không phải một kỳ mới).
      */
-    async setMerchantRole(
-        partyId: string,
-        role: MerchantRole | null,
-        effectiveFrom: Date,
-        db: Prisma.TransactionClient | PrismaService = this.prisma,
-    ) {
+    async setMerchantRole(partyId: string, code: MerchantRole | null, effectiveFrom: Date, db: Db = this.prisma) {
         const day = this.startOfDay(effectiveFrom)
+        const next = code ? await this.typeByCode(code, db, true) : null
         const current = await db.partyRole.findMany({
             where: { partyId, validTo: null },
-            select: { id: true, role: true, validFrom: true },
+            select: { id: true, role: true, validFrom: true, merchantTypeId: true, merchantType: { select: { canSell: true, canBuy: true } } },
         })
-
-        const nextDerived = role ? MERCHANT_DERIVED_ROLES[role] : []
-        const keep = new Set<PartyRoleType>([...(role ? [role] : []), ...nextDerived])
+        const previous = current.find((row) => row.role === PartyRoleType.MERCHANT) ?? null
 
         // CUSTOMER/SUPPLIER chỉ thuộc quyền quản của hệ thống khi chúng ĐƯỢC SUY RA từ
         // loại thương nhân trước đó. Đối tác dịch vụ (vận tải, giám định...) được tick
         // tay hai vai trò này mà không thuộc loại thương nhân nào — đụng vào là cắt mất
         // quan hệ đang có của họ.
-        const previous = current
-            .map((row) => row.role)
-            .find((r): r is MerchantRole => MERCHANT_ROLES.includes(r as MerchantRole))
-        const derivedBefore: PartyRoleType[] = previous ? MERCHANT_DERIVED_ROLES[previous] : []
-
-        for (const existing of current) {
-            const isManaged =
-                MERCHANT_ROLES.includes(existing.role as MerchantRole) ||
-                derivedBefore.includes(existing.role)
-            if (!isManaged || keep.has(existing.role)) continue
+        const derivedBefore = derivedRolesOf(previous?.merchantType)
+        const nextDerived = derivedRolesOf(next)
+        const closeBefore = (row: { id: string; validFrom: Date }) => {
             // Kỳ mới bắt đầu từ `day` nên kỳ cũ đóng ngay trước đó.
             const validTo = new Date(day)
             validTo.setUTCDate(validTo.getUTCDate() - 1)
-            await db.partyRole.update({
-                where: { id: existing.id },
-                data: { validTo: validTo < existing.validFrom ? existing.validFrom : validTo },
-            })
+            return db.partyRole.update({ where: { id: row.id }, data: { validTo: validTo < row.validFrom ? row.validFrom : validTo } })
         }
 
-        const stillOpen = new Set(
-            current.filter((row) => keep.has(row.role)).map((row) => row.role),
-        )
-        for (const wanted of keep) {
+        let merchantDone = false
+        if (previous) {
+            if (next && previous.merchantTypeId === next.id) merchantDone = true
+            else if (next && previous.validFrom.getTime() === day.getTime()) {
+                await db.partyRole.update({ where: { id: previous.id }, data: { merchantTypeId: next.id } })
+                merchantDone = true
+            } else await closeBefore(previous)
+        }
+        for (const existing of current) {
+            if (!derivedBefore.includes(existing.role) || nextDerived.includes(existing.role)) continue
+            await closeBefore(existing)
+        }
+
+        const stillOpen = new Set(current.filter((row) => nextDerived.includes(row.role)).map((row) => row.role))
+        for (const wanted of nextDerived) {
             if (stillOpen.has(wanted)) continue
             await db.partyRole.upsert({
                 where: { partyId_role_validFrom: { partyId, role: wanted, validFrom: day } },
@@ -166,19 +173,27 @@ export class PartyMerchantService {
                 update: { validTo: null },
             })
         }
+        if (next && !merchantDone) {
+            await db.partyRole.upsert({
+                where: { partyId_role_validFrom: { partyId, role: PartyRoleType.MERCHANT, validFrom: day } },
+                create: { partyId, role: PartyRoleType.MERCHANT, merchantTypeId: next.id, validFrom: day },
+                update: { validTo: null, merchantTypeId: next.id },
+            })
+        }
     }
 
     /** Lịch sử phân loại: loại nào áp dụng từ khi nào đến khi nào. */
     async merchantHistory(partyId: string) {
         const rows = await this.prisma.partyRole.findMany({
-            where: { partyId, role: { in: [...MERCHANT_ROLES] } },
+            where: { partyId, ...merchantRoleWhere() },
             orderBy: { validFrom: 'desc' },
-            select: { id: true, role: true, validFrom: true, validTo: true, note: true },
+            select: { id: true, validFrom: true, validTo: true, note: true, merchantType: { select: { code: true, name: true } } },
         })
         const today = this.startOfDay(new Date())
-        return rows.map((row) => ({
+        return rows.map(({ merchantType, ...row }) => ({
             ...row,
-            label: MERCHANT_LABELS[row.role as MerchantRole],
+            role: merchantType?.code ?? null,
+            label: merchantType?.name ?? null,
             isCurrent: row.validFrom <= today && (row.validTo == null || row.validTo >= today),
         }))
     }

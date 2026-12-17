@@ -1,5 +1,5 @@
 import { Type } from 'class-transformer'
-import { ArrayMaxSize, ArrayMinSize, IsArray, IsInt, IsNumber, IsOptional, IsString, IsUUID, Matches, Max, MaxLength, Min, MinLength, ValidateNested } from 'class-validator'
+import { ArrayMaxSize, ArrayMinSize, IsArray, IsDateString, IsInt, IsNumber, IsOptional, IsString, IsUUID, Matches, Max, MaxLength, Min, MinLength, ValidateNested } from 'class-validator'
 
 export class OutgoingQueueQueryDto {
     @IsOptional()
@@ -14,6 +14,14 @@ export class OutgoingQueueQueryDto {
     @IsOptional()
     @IsUUID()
     importId?: string
+
+    @IsOptional()
+    @IsDateString()
+    fromDate?: string
+
+    @IsOptional()
+    @IsDateString()
+    toDate?: string
 }
 
 export class OutgoingDoneQueryDto extends OutgoingQueueQueryDto {

@@ -4,7 +4,6 @@ import {
     IsBoolean,
     IsDate,
     IsDateString,
-    IsEmail,
     IsEnum,
     IsIn,
     IsOptional,
@@ -15,6 +14,7 @@ import {
 } from 'class-validator'
 import { CustomerRole, CustomerStatus, PartyRoleType, PartyType, TaxSource } from '@prisma/client'
 import { PartyBankAccountInputDto } from './party-bank-account.dto'
+import { IsEmailList, normalizeEmailList } from 'src/common/utils/email-list'
 
 /** Ngày áp dụng người phụ trách mới, từng vai trò (YYYY-MM-DD). */
 export class OwnerEffectiveDatesDto {
@@ -22,6 +22,7 @@ export class OwnerEffectiveDatesDto {
     @IsOptional() @IsDateString() ACCOUNTING?: string
     @IsOptional() @IsDateString() DOCUMENT?: string
     @IsOptional() @IsDateString() LEGAL?: string
+    @IsOptional() @IsDateString() MANAGER?: string
 }
 
 export class CreateCustomerDto {
@@ -85,8 +86,11 @@ export class CreateCustomerDto {
     @IsString()
     shippingAddress?: string
 
+    /** Một hoặc nhiều email, ngăn bằng dấu chấm phẩy. */
     @IsOptional()
-    @IsEmail()
+    @Transform(({ value }) => (typeof value === 'string' ? normalizeEmailList(value) || undefined : value))
+    @MaxLength(500)
+    @IsEmailList()
     contactEmail?: string
 
     @IsOptional()
@@ -128,12 +132,13 @@ export class CreateCustomerDto {
     partyType?: PartyType
 
     /**
-     * Loại thương nhân xăng dầu. Khi có, hệ thống tự sinh CUSTOMER/SUPPLIER tương ứng
-     * nên không cần tick tay isCustomer/isSupplier nữa.
+     * Mã loại thương nhân xăng dầu trong danh mục (VD TNPP). Khi có, hệ thống tự sinh CUSTOMER/SUPPLIER
+     * tương ứng nên không cần tick tay isCustomer/isSupplier nữa. Mã được kiểm với danh mục khi lưu.
      */
     @IsOptional()
-    @IsIn([PartyRoleType.TNPP, PartyRoleType.TNDM, PartyRoleType.TNDL] as string[])
-    merchantRole?: 'TNPP' | 'TNDM' | 'TNDL' | null
+    @IsString()
+    @MaxLength(20)
+    merchantRole?: string | null
 
     /**
      * Ngày loại thương nhân bắt đầu có hiệu lực. Phân loại đổi theo từng năm và chứng từ
@@ -174,4 +179,9 @@ export class CreateCustomerDto {
     @IsOptional()
     @IsString()
     documentOwnerEmpId?: string | null
+
+    /** Người quản lý khách; null = bỏ người quản lý. */
+    @IsOptional()
+    @IsString()
+    managerOwnerEmpId?: string | null
 }

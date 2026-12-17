@@ -60,7 +60,7 @@ export class CustomerGroupsService {
 
     async detail(id: string): Promise<CustomerGroup> {
         const row = await this.prisma.customerGroup.findUnique({ where: { id } })
-        if (!row) throw new NotFoundException('KhÃ´ng tÃ¬m tháº¥y nhÃ³m khÃ¡ch hÃ ng')
+        if (!row) throw new NotFoundException('Không tìm thấy nhóm khách hàng')
         return row
     }
 
@@ -76,19 +76,19 @@ export class CustomerGroupsService {
                 },
             })
         } catch (e: unknown) {
-            throw new BadRequestException('MÃ£ Group Ä‘Ã£ tá»“n táº¡i')
+            throw new BadRequestException('Mã Group đã tồn tại')
         }
     }
 
     async update(id: string, dto: UpdateCustomerGroupDto): Promise<CustomerGroup> {
         const existing = await this.prisma.customerGroup.findUnique({ where: { id } })
-        if (!existing) throw new NotFoundException('KhÃ´ng tÃ¬m tháº¥y nhÃ³m khÃ¡ch hÃ ng')
+        if (!existing) throw new NotFoundException('Không tìm thấy nhóm khách hàng')
 
         const code = dto.code ? dto.code.trim().toUpperCase() : undefined
 
         if (code && code !== existing.code) {
             const dup = await this.prisma.customerGroup.findUnique({ where: { code } })
-            if (dup) throw new BadRequestException('MÃ£ Group Ä‘Ã£ tá»“n táº¡i')
+            if (dup) throw new BadRequestException('Mã Group đã tồn tại')
         }
 
         return this.prisma.customerGroup.update({
@@ -103,10 +103,10 @@ export class CustomerGroupsService {
 
     async remove(id: string): Promise<CustomerGroup> {
         const existing = await this.prisma.customerGroup.findUnique({ where: { id } })
-        if (!existing) throw new NotFoundException('KhÃ´ng tÃ¬m tháº¥y nhÃ³m khÃ¡ch hÃ ng')
+        if (!existing) throw new NotFoundException('Không tìm thấy nhóm khách hàng')
 
         const used = await this.prisma.party.count({ where: { groupId: id, deletedAt: null } })
-        if (used > 0) throw new BadRequestException('NhÃ³m Ä‘ang Ä‘Æ°á»£c sá»­ dá»¥ng, khÃ´ng thá»ƒ xoÃ¡')
+        if (used > 0) throw new BadRequestException('Nhóm đang được sử dụng, không thể xoá')
 
         return this.prisma.customerGroup.delete({ where: { id } })
     }
