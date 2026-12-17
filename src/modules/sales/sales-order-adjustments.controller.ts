@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Query, Req, UseGuards } from '@nestjs/common'
+import { Body, Controller, Get, Param, Post, Query, Req, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import type { Request } from 'express'
 import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
 import { PermissionsGuard } from 'src/common/auth/permissions.guard'
@@ -34,7 +34,7 @@ export class SalesOrderAdjustmentsController {
 
     @Get(':id')
     @RequirePermissions(PERMISSIONS.sales.view)
-    detail(@Param('id') id: string) {
+    detail(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.detail(id)
     }
 
@@ -54,7 +54,7 @@ export class SalesOrderAdjustmentsController {
     @Post(':id/approve')
     @RequirePermissions(PERMISSIONS.sales.approveOrder)
     approve(
-        @Param('id') id: string,
+        @Param('id', ParseUUIDPipe) id: string,
         @Body() dto: DecideSalesOrderAdjustmentDto,
         @Req() req: Request,
     ) {
@@ -64,7 +64,7 @@ export class SalesOrderAdjustmentsController {
     @Post(':id/reject')
     @RequirePermissions(PERMISSIONS.sales.approveOrder)
     reject(
-        @Param('id') id: string,
+        @Param('id', ParseUUIDPipe) id: string,
         @Body() dto: DecideSalesOrderAdjustmentDto,
         @Req() req: Request,
     ) {

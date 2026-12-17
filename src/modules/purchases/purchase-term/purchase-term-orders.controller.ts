@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common'
+import { Body, Controller, Get, Param, Patch, Post, Query, Req, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import type { Request } from 'express'
 import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
 import { PermissionsGuard } from 'src/common/auth/permissions.guard'
@@ -98,31 +98,31 @@ export class PurchaseTermOrdersController {
 
     @Get(':id')
     @RequirePermissions(PERMISSIONS.purchases.view)
-    detail(@Param('id') id: string) {
+    detail(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.findById(id)
     }
 
     @Patch(':id')
     @RequirePermissions(PERMISSIONS.purchases.update)
-    update(@Param('id') id: string, @Body() dto: UpdateTermPurchaseOrderDto) {
+    update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateTermPurchaseOrderDto) {
         return this.service.update(id, dto)
     }
 
     @Post(':id/cancel')
     @RequirePermissions(PERMISSIONS.purchases.cancel)
-    cancel(@Param('id') id: string) {
+    cancel(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.cancel(id)
     }
 
     @Get(':id/next-action')
     @RequirePermissions(PERMISSIONS.purchases.view)
-    getNextAction(@Param('id') id: string) {
+    getNextAction(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.getNextAction(id)
     }
 
     @Post(':id/complete')
     @RequirePermissions(PERMISSIONS.purchases.update)
-    complete(@Param('id') id: string) {
+    complete(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.complete(id)
     }
 }

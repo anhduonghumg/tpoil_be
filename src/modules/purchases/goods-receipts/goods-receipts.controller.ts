@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Query, Req, UseGuards } from '@nestjs/common'
+import { Body, Controller, Get, Param, Post, Query, Req, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import type { Request } from 'express'
 import { GoodsReceiptsService } from './goods-receipts.service'
 import {
@@ -41,7 +41,7 @@ export class GoodsReceiptsController {
     }
 
     @Get(':id')
-    detail(@Param('id') id: string) {
+    detail(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.detail(id)
     }
 
@@ -52,20 +52,20 @@ export class GoodsReceiptsController {
 
     @Post(':id/confirm')
     @RequirePermissions(PERMISSIONS.operations.warehouseManage)
-    confirm(@Param('id') id: string, @Body() dto: ConfirmGoodsReceiptDto, @Req() req: Request) {
+    confirm(@Param('id', ParseUUIDPipe) id: string, @Body() dto: ConfirmGoodsReceiptDto, @Req() req: Request) {
         return this.service.confirm(id, (req as any).user?.id, actorFrom(req), dto?.issueMode)
     }
 
     /** Mở xuất: hàng TERM kho đã duyệt "được bán, chưa được xuất" nay được xuất kho (cả phiếu). */
     @Post(':id/release-issue')
     @RequirePermissions(PERMISSIONS.operations.warehouseManage)
-    releaseIssue(@Param('id') id: string, @Req() req: Request) {
+    releaseIssue(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
         return this.service.releaseIssue(id, (req as any).user?.id, actorFrom(req))
     }
 
     @Post(':id/void')
     @RequirePermissions(PERMISSIONS.operations.warehouseManage)
-    voidRequest(@Param('id') id: string, @Req() req: Request) {
+    voidRequest(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
         return this.service.voidRequest(id, (req as any).user?.id, actorFrom(req))
     }
 }

@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, Post, Query } from '@nestjs/common'
+import { Body, Controller, Delete, Get, Param, Post, Query, ParseUUIDPipe } from '@nestjs/common'
 import { BulkUpsertCommodityPriceQuotesDto } from './dto/bulk-upsert-commodity-price-quotes.dto'
 import { QueryCommodityPriceQuotesDto } from './dto/query-commodity-price-quotes.dto'
 import { UpsertCommodityPriceQuoteDto } from './dto/upsert-commodity-price-quote.dto'
@@ -24,7 +24,7 @@ export class CommodityPriceQuotesController {
     }
 
     @Delete(':id')
-    delete(@Param('id') id: string) {
+    delete(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.delete(id)
     }
 }

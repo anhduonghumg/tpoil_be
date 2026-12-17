@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Query, Req, UseGuards } from '@nestjs/common'
+import { Body, Controller, Get, Param, Post, Query, Req, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import type { Request } from 'express'
 import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
 import { PermissionsGuard } from 'src/common/auth/permissions.guard'
@@ -36,13 +36,13 @@ export class CommercialLotsController {
     }
 
     @Get(':id')
-    detail(@Param('id') id: string) {
+    detail(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.detail(id)
     }
 
     @Post(':id/withdrawals')
     createWithdrawal(
-        @Param('id') id: string,
+        @Param('id', ParseUUIDPipe) id: string,
         @Body() dto: CreateCommercialLotWithdrawalDto,
         @Req() req: Request,
     ) {
@@ -52,7 +52,7 @@ export class CommercialLotsController {
     @Post(':id/withdrawals/:withdrawalId/confirm')
     @RequirePermissions(PERMISSIONS.operations.warehouseManage)
     confirmWithdrawal(
-        @Param('id') id: string,
+        @Param('id', ParseUUIDPipe) id: string,
         @Param('withdrawalId') withdrawalId: string,
         @Req() req: Request,
     ) {
@@ -62,7 +62,7 @@ export class CommercialLotsController {
     @Post(':id/withdrawals/:withdrawalId/cancel')
     @RequirePermissions(PERMISSIONS.operations.warehouseManage)
     cancelWithdrawal(
-        @Param('id') id: string,
+        @Param('id', ParseUUIDPipe) id: string,
         @Param('withdrawalId') withdrawalId: string,
         @Req() req: Request,
     ) {

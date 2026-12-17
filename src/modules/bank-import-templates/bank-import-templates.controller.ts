@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, Post, Query } from '@nestjs/common'
+import { Body, Controller, Get, Param, Patch, Post, Query, ParseUUIDPipe } from '@nestjs/common'
 import { BankImportTemplatesService } from './bank-import-templates.service'
 import { CreateBankImportTemplateDto } from './dto/create-bank-import-template.dto'
 import { QueryBankImportTemplatesDto } from './dto/query-bank-import-templates.dto'
@@ -14,7 +14,7 @@ export class BankImportTemplatesController {
     }
 
     @Get(':id')
-    detail(@Param('id') id: string) {
+    detail(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.detail(id)
     }
 
@@ -24,7 +24,7 @@ export class BankImportTemplatesController {
     }
 
     @Patch(':id')
-    update(@Param('id') id: string, @Body() body: UpdateBankImportTemplateDto) {
+    update(@Param('id', ParseUUIDPipe) id: string, @Body() body: UpdateBankImportTemplateDto) {
         return this.service.update(id, body)
     }
 }

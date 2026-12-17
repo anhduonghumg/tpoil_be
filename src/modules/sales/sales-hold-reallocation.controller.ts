@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Put, Query, Req, UseGuards } from '@nestjs/common'
+import { Body, Controller, Get, Param, Post, Put, Query, Req, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import type { Request } from 'express'
 import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
 import { PermissionsGuard } from 'src/common/auth/permissions.guard'
@@ -43,14 +43,14 @@ export class SalesHoldReallocationController {
     /** Sale xin bán vượt cho đơn đang thiếu hàng — gửi quản lý Sale duyệt. */
     @Post('orders/:orderId/oversell-request')
     @RequirePermissions(PERMISSIONS.sales.view)
-    requestOversell(@Param('orderId') orderId: string, @Body() dto: RequestOversellDto, @Req() req: Request) {
+    requestOversell(@Param('orderId', ParseUUIDPipe) orderId: string, @Body() dto: RequestOversellDto, @Req() req: Request) {
         return this.service.requestOversell(orderId, dto.note, actorFrom(req))
     }
 
     /** Quản lý Sale cho phép / không cho phép bán vượt. */
     @Post('orders/:orderId/oversell-decision')
     @RequirePermissions(PERMISSIONS.sales.oversell)
-    decideOversell(@Param('orderId') orderId: string, @Body() dto: DecideOversellDto, @Req() req: Request) {
+    decideOversell(@Param('orderId', ParseUUIDPipe) orderId: string, @Body() dto: DecideOversellDto, @Req() req: Request) {
         return this.service.decideOversell(orderId, dto.approve, dto.note, actorFrom(req))
     }
 
@@ -70,7 +70,7 @@ export class SalesHoldReallocationController {
 
     @Get(':id')
     @RequirePermissions(PERMISSIONS.sales.view)
-    detail(@Param('id') id: string) {
+    detail(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.detail(id)
     }
 
@@ -83,7 +83,7 @@ export class SalesHoldReallocationController {
         PERMISSIONS.sales.approveException,
         PERMISSIONS.sales.deliveryConfirm,
     )
-    backfill(@Param('id') id: string, @Req() req: Request) {
+    backfill(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
         return this.service.backfillNow(id, actorFrom(req))
     }
 }

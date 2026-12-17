@@ -38,12 +38,14 @@ import { GoodsOriginsModule } from 'src/modules/purchases/goods-origins/goods-or
 @Module({
     imports: [PrismaModule, VcbFxRatesModule, EnvironmentTaxesModule, UploadModule, GoogleDriveModule, CommercialPaymentsModule, PurchaseOrderTemplatesModule, GoodsOriginsModule],
     controllers: [
+        // Phải đứng trước PurchaseTermOrdersController: GET /purchase-terms/receipt-adjustments
+        // sẽ bị route GET /purchase-terms/:id bắt mất nếu đăng ký sau (id = "receipt-adjustments" -> lỗi UUID).
+        PurchaseTermReceiptsController,
         PurchaseTermOrdersController,
         PurchaseTermOrderDocumentsController,
         PurchaseTermFlowDocumentsController,
         PurchaseTermDossierController,
         PurchaseTermHaiLinhController,
-        PurchaseTermReceiptsController,
         PurchaseTermPricingController,
         PurchaseTermCostLayerController,
         PurchaseTermShipmentsController,

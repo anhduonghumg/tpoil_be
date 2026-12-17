@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Query } from '@nestjs/common'
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, ParseUUIDPipe } from '@nestjs/common'
 import { CreateEnvironmentTaxDto } from './dto/create-environment-tax.dto'
 import { QueryEnvironmentTaxesDto } from './dto/query-environment-taxes.dto'
 import { UpdateEnvironmentTaxDto } from './dto/update-environment-tax.dto'
@@ -19,12 +19,12 @@ export class EnvironmentTaxesController {
     }
 
     @Patch(':id')
-    update(@Param('id') id: string, @Body() dto: UpdateEnvironmentTaxDto) {
+    update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateEnvironmentTaxDto) {
         return this.service.update(id, dto)
     }
 
     @Delete(':id')
-    delete(@Param('id') id: string) {
+    delete(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.delete(id)
     }
 }

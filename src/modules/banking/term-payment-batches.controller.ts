@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Query, Req, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common'
+import { Body, Controller, Get, Param, Post, Query, Req, UploadedFile, UseGuards, UseInterceptors, ParseUUIDPipe } from '@nestjs/common'
 import type { Request } from 'express'
 import { FileInterceptor } from '@nestjs/platform-express'
 import { memoryStorage } from 'multer'
@@ -34,13 +34,13 @@ export class TermPaymentBatchesController {
 
     @Get(':id')
     @RequirePermissions(PERMISSIONS.banking.view)
-    detail(@Param('id') id: string) {
+    detail(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.detail(id)
     }
 
     @Post(':id/send')
     @RequirePermissions(PERMISSIONS.banking.update)
-    send(@Param('id') id: string) {
+    send(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.markSent(id)
     }
 
@@ -54,31 +54,31 @@ export class TermPaymentBatchesController {
             },
         }),
     )
-    uploadFile(@Param('id') id: string, @UploadedFile() file: Express.Multer.File, @Body() dto: UploadTermPaymentBatchFileDto) {
+    uploadFile(@Param('id', ParseUUIDPipe) id: string, @UploadedFile() file: Express.Multer.File, @Body() dto: UploadTermPaymentBatchFileDto) {
         return this.service.uploadFile(id, file, dto)
     }
 
     @Post(':id/items/:itemId/match')
     @RequirePermissions(PERMISSIONS.banking.update)
-    matchItem(@Param('id') id: string, @Param('itemId') itemId: string, @Body() dto: MatchTermPaymentBatchItemDto) {
+    matchItem(@Param('id', ParseUUIDPipe) id: string, @Param('itemId') itemId: string, @Body() dto: MatchTermPaymentBatchItemDto) {
         return this.service.matchItem(id, itemId, dto)
     }
 
     @Post(':id/items/:itemId/confirm-paid')
     @RequirePermissions(PERMISSIONS.banking.update)
-    confirmItemPaid(@Param('id') id: string, @Param('itemId') itemId: string) {
+    confirmItemPaid(@Param('id', ParseUUIDPipe) id: string, @Param('itemId') itemId: string) {
         return this.service.confirmItemPaid(id, itemId)
     }
 
     @Post(':id/items/:itemId/unmatch')
     @RequirePermissions(PERMISSIONS.banking.update)
-    unmatchItem(@Param('id') id: string, @Param('itemId') itemId: string, @Req() req: Request) {
+    unmatchItem(@Param('id', ParseUUIDPipe) id: string, @Param('itemId') itemId: string, @Req() req: Request) {
         return this.service.unmatchItem(id, itemId, (req as any).user?.id)
     }
 
     @Post(':id/cancel')
     @RequirePermissions(PERMISSIONS.banking.update)
-    cancel(@Param('id') id: string, @Req() req: Request) {
+    cancel(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
         return this.service.cancelBatch(id, (req as any).user?.id)
     }
 }

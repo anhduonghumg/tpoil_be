@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UploadedFile, UploadedFiles, UseInterceptors, UseGuards } from '@nestjs/common'
+import { BadRequestException, Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UploadedFile, UploadedFiles, UseInterceptors, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import type { Request } from 'express'
 import type { ScopedActor } from 'src/modules/sales/sales-warehouse-scope.service'
 import { ReviewReceiptAdjustmentDto, ResubmitReceiptAdjustmentDto } from './dto/receipt-adjustment.dto'
@@ -24,7 +24,7 @@ export class PurchaseTermReceiptsController {
 
     @Get(':orderId/receipts')
     @RequirePermissions(PERMISSIONS.purchases.view)
-    listByOrder(@Param('orderId') orderId: string) {
+    listByOrder(@Param('orderId', ParseUUIDPipe) orderId: string) {
         return this.service.listByOrder(orderId)
     }
 
@@ -54,7 +54,7 @@ export class PurchaseTermReceiptsController {
         ),
     )
     create(
-        @Param('orderId') orderId: string,
+        @Param('orderId', ParseUUIDPipe) orderId: string,
         @Body() dto: CreateTermGoodsReceiptDto,
         @UploadedFiles() uploaded?: { file?: Express.Multer.File[]; files?: Express.Multer.File[] },
     ) {
@@ -67,25 +67,25 @@ export class PurchaseTermReceiptsController {
 
     @Get('receipts/:id')
     @RequirePermissions(PERMISSIONS.purchases.view)
-    detail(@Param('id') id: string) {
+    detail(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.findById(id)
     }
 
     @Patch('receipts/:id')
     @RequirePermissions(PERMISSIONS.purchases.update)
-    update(@Param('id') id: string, @Body() dto: UpdateTermGoodsReceiptDto, @Req() req: Request) {
+    update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateTermGoodsReceiptDto, @Req() req: Request) {
         return this.service.update(id, dto, actorFrom(req))
     }
 
     @Get('receipts/:id/adjustment-requests')
     @RequirePermissions(PERMISSIONS.purchases.view)
-    adjustmentHistory(@Param('id') id: string) {
+    adjustmentHistory(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.receiptAdjustmentHistory(id)
     }
 
     @Post('receipts/:id/adjustment-requests')
     @RequirePermissions(PERMISSIONS.purchases.update)
-    resubmitAdjustment(@Param('id') id: string, @Body() dto: ResubmitReceiptAdjustmentDto, @Req() req: Request) {
+    resubmitAdjustment(@Param('id', ParseUUIDPipe) id: string, @Body() dto: ResubmitReceiptAdjustmentDto, @Req() req: Request) {
         return this.service.resubmitAdjustment(id, dto.reason, actorFrom(req))
     }
 
@@ -97,7 +97,7 @@ export class PurchaseTermReceiptsController {
 
     @Post('receipt-adjustments/:requestId/review')
     @RequirePermissions(PERMISSIONS.operations.warehouseManage)
-    reviewAdjustment(@Param('requestId') id: string, @Body() dto: ReviewReceiptAdjustmentDto, @Req() req: Request) {
+    reviewAdjustment(@Param('requestId', ParseUUIDPipe) id: string, @Body() dto: ReviewReceiptAdjustmentDto, @Req() req: Request) {
         return this.service.reviewAdjustment(id, dto, actorFrom(req))
     }
 
@@ -105,44 +105,44 @@ export class PurchaseTermReceiptsController {
     @Post('receipts/:id/source-file')
     @RequirePermissions(PERMISSIONS.purchases.update)
     @UseInterceptors(FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } }))
-    replaceSourceFile(@Param('id') id: string, @UploadedFile() file: Express.Multer.File) {
+    replaceSourceFile(@Param('id', ParseUUIDPipe) id: string, @UploadedFile() file: Express.Multer.File) {
         return this.service.replaceSourceFile(id, file)
     }
 
     @Delete('receipts/:id/source-file')
     @RequirePermissions(PERMISSIONS.purchases.update)
-    removeSourceFile(@Param('id') id: string) {
+    removeSourceFile(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.removeSourceFile(id)
     }
 
     @Get('receipts/:id/files')
     @RequirePermissions(PERMISSIONS.purchases.view)
-    listAttachments(@Param('id') id: string) {
+    listAttachments(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.listAttachments(id)
     }
 
     @Post('receipts/:id/files')
     @RequirePermissions(PERMISSIONS.purchases.update)
     @UseInterceptors(FilesInterceptor('files', 10, { storage: memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } }))
-    addAttachments(@Param('id') id: string, @UploadedFiles() files: Express.Multer.File[]) {
+    addAttachments(@Param('id', ParseUUIDPipe) id: string, @UploadedFiles() files: Express.Multer.File[]) {
         return this.service.addAttachments(id, files)
     }
 
     @Post('receipts/:id/confirm')
     @RequirePermissions(PERMISSIONS.purchases.update)
-    confirm(@Param('id') id: string) {
+    confirm(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.confirm(id)
     }
 
     @Post('receipts/:id/request-stock-in')
     @RequirePermissions(PERMISSIONS.purchases.update)
-    requestStockIn(@Param('id') id: string) {
+    requestStockIn(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.requestStockIn(id)
     }
 
     @Post('receipts/:id/void')
     @RequirePermissions(PERMISSIONS.purchases.update, PERMISSIONS.purchases.cancel)
-    void(@Param('id') id: string) {
+    void(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.void(id)
     }
 }

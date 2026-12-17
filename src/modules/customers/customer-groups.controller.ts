@@ -1,5 +1,5 @@
 import { AuditEntity } from 'src/audit/audit.decorator'
-import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UseGuards, UseInterceptors } from '@nestjs/common'
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UseGuards, UseInterceptors, ParseUUIDPipe } from '@nestjs/common'
 import type { Request } from 'express'
 import type { CustomerGroup } from '@prisma/client'
 import { paged, success } from 'src/common/http/http.response.util'
@@ -36,7 +36,7 @@ export class CustomerGroupsController {
     }
 
     @Get(':id')
-    async detail(@Param('id') id: string, @Req() req: Request) {
+    async detail(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
         const rs: CustomerGroup = await this.service.detail(id)
         return success(rs, 'OK', 200, getReqId(req))
     }
@@ -48,13 +48,13 @@ export class CustomerGroupsController {
     }
 
     @Patch(':id')
-    async update(@Param('id') id: string, @Body() dto: UpdateCustomerGroupDto, @Req() req: Request) {
+    async update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateCustomerGroupDto, @Req() req: Request) {
         const rs: CustomerGroup = await this.service.update(id, dto)
         return success(rs, 'Updated', 200, getReqId(req))
     }
 
     @Delete(':id')
-    async remove(@Param('id') id: string, @Req() req: Request) {
+    async remove(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
         const rs: CustomerGroup = await this.service.remove(id)
         return success(rs, 'Deleted', 200, getReqId(req))
     }

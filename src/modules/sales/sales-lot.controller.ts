@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Query, Req, Res, UseGuards } from '@nestjs/common'
+import { Body, Controller, Get, Param, Post, Query, Req, Res, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import type { Request, Response } from 'express'
 import { SalesConsignmentStatementService } from './sales-consignment-statement.service'
 import { DocumentCheckService } from './document-check/document-check.service'
@@ -39,7 +39,7 @@ export class SalesLotController {
     /** Lot order with its four numbers per line: total / drawn / held / remaining. */
     @Get(':id')
     @RequirePermissions(PERMISSIONS.sales.view)
-    detail(@Param('id') id: string) {
+    detail(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.detail(id)
     }
 
@@ -52,7 +52,7 @@ export class SalesLotController {
     @Post('adjustments/:id/approve')
     @RequirePermissions(PERMISSIONS.sales.approveException, PERMISSIONS.sales.approvePrice)
     approveAdjustment(
-        @Param('id') id: string,
+        @Param('id', ParseUUIDPipe) id: string,
         @Body() dto: DecideLotAdjustmentDto,
         @Req() req: Request,
     ) {
@@ -62,7 +62,7 @@ export class SalesLotController {
     @Post('adjustments/:id/reject')
     @RequirePermissions(PERMISSIONS.sales.approveException, PERMISSIONS.sales.approvePrice)
     rejectAdjustment(
-        @Param('id') id: string,
+        @Param('id', ParseUUIDPipe) id: string,
         @Body() dto: DecideLotAdjustmentDto,
         @Req() req: Request,
     ) {
@@ -90,7 +90,7 @@ export class SalesWithdrawalsController {
 
     @Get(':id')
     @RequirePermissions(PERMISSIONS.sales.view)
-    detail(@Param('id') id: string) {
+    detail(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.detail(id)
     }
 
@@ -103,7 +103,7 @@ export class SalesWithdrawalsController {
     @Post(':id/select-source')
     @RequirePermissions(PERMISSIONS.sales.update)
     selectSource(
-        @Param('id') id: string,
+        @Param('id', ParseUUIDPipe) id: string,
         @Body() dto: SelectWithdrawalSourceDto,
         @Req() req: Request,
     ) {
@@ -112,13 +112,13 @@ export class SalesWithdrawalsController {
 
     @Post(':id/submit')
     @RequirePermissions(PERMISSIONS.sales.submit)
-    submit(@Param('id') id: string, @Req() req: Request) {
+    submit(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
         return this.service.submit(id, actorFrom(req))
     }
 
     @Post(':id/cancel')
     @RequirePermissions(PERMISSIONS.sales.cancel)
-    cancel(@Param('id') id: string, @Body() dto: CancelWithdrawalDto, @Req() req: Request) {
+    cancel(@Param('id', ParseUUIDPipe) id: string, @Body() dto: CancelWithdrawalDto, @Req() req: Request) {
         return this.service.cancel(id, dto, actorFrom(req))
     }
 }

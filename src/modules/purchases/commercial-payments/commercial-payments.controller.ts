@@ -1,4 +1,4 @@
-import { Body, Controller, ForbiddenException, Get, Param, Post, Req, UseGuards } from '@nestjs/common'
+import { Body, Controller, ForbiddenException, Get, Param, Post, Req, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import type { Request } from 'express'
 import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
 import { CommercialPaymentsService } from './commercial-payments.service'
@@ -40,48 +40,48 @@ export class CommercialPaymentsController {
     }
 
     @Post(':id/payment-requests')
-    createPaymentRequest(@Param('id') id: string, @Body() dto: CreateCommercialPaymentRequestDto) {
+    createPaymentRequest(@Param('id', ParseUUIDPipe) id: string, @Body() dto: CreateCommercialPaymentRequestDto) {
         return this.service.createPaymentRequest(id, dto)
     }
 
     @Post(':id/payment-requests/:requestId/approve')
-    approvePaymentRequest(@Param('id') id: string, @Param('requestId') requestId: string, @Body() dto: PaymentRequestDecisionDto, @Req() req: Request) {
+    approvePaymentRequest(@Param('id', ParseUUIDPipe) id: string, @Param('requestId', ParseUUIDPipe) requestId: string, @Body() dto: PaymentRequestDecisionDto, @Req() req: Request) {
         if (!this.canApprovePaymentRequest((req as any).session?.auth)) throw new ForbiddenException('PAYMENT_REQUEST_APPROVAL_FORBIDDEN')
         return this.service.decidePaymentRequest(id, requestId, true, dto.note, (req as any).user?.id)
     }
 
     @Post(':id/payment-requests/:requestId/reject')
-    rejectPaymentRequest(@Param('id') id: string, @Param('requestId') requestId: string, @Body() dto: PaymentRequestDecisionDto, @Req() req: Request) {
+    rejectPaymentRequest(@Param('id', ParseUUIDPipe) id: string, @Param('requestId', ParseUUIDPipe) requestId: string, @Body() dto: PaymentRequestDecisionDto, @Req() req: Request) {
         if (!this.canApprovePaymentRequest((req as any).session?.auth)) throw new ForbiddenException('PAYMENT_REQUEST_APPROVAL_FORBIDDEN')
         return this.service.decidePaymentRequest(id, requestId, false, dto.note, (req as any).user?.id)
     }
 
     @Post(':id/payment-requests/:requestId/resubmit')
-    resubmitPaymentRequest(@Param('id') id: string, @Param('requestId') requestId: string, @Body() dto: PaymentRequestDecisionDto) {
+    resubmitPaymentRequest(@Param('id', ParseUUIDPipe) id: string, @Param('requestId', ParseUUIDPipe) requestId: string, @Body() dto: PaymentRequestDecisionDto) {
         return this.service.resubmitPaymentRequest(id, requestId, dto)
     }
 
     @Post(':id/payment-requests/:requestId/bank-verify')
-    bankVerifyPaymentRequest(@Param('requestId') requestId: string, @Body() dto: PaymentRequestDecisionDto, @Req() req: Request) {
+    bankVerifyPaymentRequest(@Param('requestId', ParseUUIDPipe) requestId: string, @Body() dto: PaymentRequestDecisionDto, @Req() req: Request) {
         if (!this.canManageBankPayment((req as any).session?.auth)) throw new ForbiddenException('BANK_PAYMENT_PROCESSING_FORBIDDEN')
         return this.service.bankCheckPaymentRequest(requestId, true, dto.note, (req as any).user?.id)
     }
 
     @Post(':id/payment-requests/:requestId/bank-return')
-    bankReturnPaymentRequest(@Param('requestId') requestId: string, @Body() dto: PaymentRequestDecisionDto, @Req() req: Request) {
+    bankReturnPaymentRequest(@Param('requestId', ParseUUIDPipe) requestId: string, @Body() dto: PaymentRequestDecisionDto, @Req() req: Request) {
         if (!this.canManageBankPayment((req as any).session?.auth)) throw new ForbiddenException('BANK_PAYMENT_PROCESSING_FORBIDDEN')
         // Ngân hàng trả lại ở bước lập kế hoạch, thay cho bước "kiểm tra hồ sơ" trước đây.
         return this.paymentPlans.returnToPurchasing(requestId, dto.note?.trim() || 'Ngân hàng yêu cầu mua hàng kiểm tra lại', (req as any).user?.id)
     }
 
     @Post(':id/payment-requests/:requestId/payments')
-    recordPayment(@Param('requestId') requestId: string, @Body() dto: RecordCommercialPaymentDto, @Req() req: Request) {
+    recordPayment(@Param('requestId', ParseUUIDPipe) requestId: string, @Body() dto: RecordCommercialPaymentDto, @Req() req: Request) {
         if (!this.canManageBankPayment((req as any).session?.auth)) throw new ForbiddenException('BANK_PAYMENT_PROCESSING_FORBIDDEN')
         return this.service.recordPayment(requestId, dto, (req as any).user?.id)
     }
 
     @Post(':id/payment-requests/:requestId/payments/:paymentId/remove')
-    removePayment(@Param('requestId') requestId: string, @Param('paymentId') paymentId: string, @Body() dto: PaymentPlanReasonDto, @Req() req: Request) {
+    removePayment(@Param('requestId', ParseUUIDPipe) requestId: string, @Param('paymentId') paymentId: string, @Body() dto: PaymentPlanReasonDto, @Req() req: Request) {
         if (!this.canManageBankPayment((req as any).session?.auth)) throw new ForbiddenException('BANK_PAYMENT_PROCESSING_FORBIDDEN')
         return this.service.removePayment(requestId, paymentId, dto.reason, (req as any).user?.id)
     }

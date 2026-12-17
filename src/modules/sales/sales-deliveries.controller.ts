@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Query, Req, UseGuards } from '@nestjs/common'
+import { Body, Controller, Get, Param, Post, Query, Req, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import type { Request } from 'express'
 import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
 import { PermissionsGuard } from 'src/common/auth/permissions.guard'
@@ -37,20 +37,20 @@ export class SalesDeliveriesController {
 
     @Get(':id')
     @RequirePermissions(PERMISSIONS.sales.view, PERMISSIONS.sales.deliveryConfirm)
-    detail(@Param('id') id: string, @Req() req: Request) {
+    detail(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
         return this.service.detail(id, actorFrom(req))
     }
 
     /** FIFO proposal the warehouse may override before confirming. */
     @Get(':id/fifo-suggestion')
     @RequirePermissions(PERMISSIONS.sales.deliveryConfirm)
-    fifoSuggestion(@Param('id') id: string, @Req() req: Request) {
+    fifoSuggestion(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
         return this.service.fifoSuggestion(id, actorFrom(req))
     }
 
     @Post(':id/confirm')
     @RequirePermissions(PERMISSIONS.sales.deliveryConfirm)
-    confirm(@Param('id') id: string, @Body() dto: ConfirmSalesDeliveryDto, @Req() req: Request) {
+    confirm(@Param('id', ParseUUIDPipe) id: string, @Body() dto: ConfirmSalesDeliveryDto, @Req() req: Request) {
         return this.service.confirm(id, dto, actorFrom(req))
     }
 
@@ -63,14 +63,14 @@ export class SalesDeliveriesController {
 
     @Post(':id/void')
     @RequirePermissions(PERMISSIONS.sales.deliveryVoid)
-    voidPosted(@Param('id') id: string, @Body() dto: VoidSalesDeliveryDto, @Req() req: Request) {
+    voidPosted(@Param('id', ParseUUIDPipe) id: string, @Body() dto: VoidSalesDeliveryDto, @Req() req: Request) {
         return this.service.voidPosted(id, dto, actorFrom(req))
     }
 
     @Post(':id/return')
     @RequirePermissions(PERMISSIONS.sales.deliveryReturn, PERMISSIONS.sales.deliveryConfirm)
     returnToSales(
-        @Param('id') id: string,
+        @Param('id', ParseUUIDPipe) id: string,
         @Body() dto: ReturnSalesDeliveryDto,
         @Req() req: Request,
     ) {
@@ -79,7 +79,7 @@ export class SalesDeliveriesController {
 
     @Post(':id/resend')
     @RequirePermissions(PERMISSIONS.sales.update)
-    resend(@Param('id') id: string, @Req() req: Request) {
+    resend(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
         return this.service.resend(id, actorFrom(req))
     }
 }

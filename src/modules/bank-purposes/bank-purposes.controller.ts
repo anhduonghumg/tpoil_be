@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Query } from '@nestjs/common'
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, ParseUUIDPipe } from '@nestjs/common'
 
 import { BankPurposesService } from './bank-purposes.service'
 import { BankPurposeQueryDto } from './dto/bank-purpose-query.dto'
@@ -20,7 +20,7 @@ export class BankPurposesController {
     }
 
     @Get(':id')
-    detail(@Param('id') id: string) {
+    detail(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.detail(id)
     }
 
@@ -30,12 +30,12 @@ export class BankPurposesController {
     }
 
     @Patch(':id')
-    update(@Param('id') id: string, @Body() dto: UpdateBankPurposeDto) {
+    update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateBankPurposeDto) {
         return this.service.update(id, dto)
     }
 
     @Delete(':id')
-    remove(@Param('id') id: string) {
+    remove(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.remove(id)
     }
 }

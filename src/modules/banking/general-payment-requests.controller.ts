@@ -1,4 +1,4 @@
-import { Body, Controller, ForbiddenException, Get, Param, Post, Req, UseGuards } from '@nestjs/common'
+import { Body, Controller, ForbiddenException, Get, Param, Post, Req, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import type { Request } from 'express'
 import { LoggedInGuard } from '../auth/guards/logged-in.guard'
 import {
@@ -46,49 +46,49 @@ export class GeneralPaymentRequestsController {
     }
 
     @Post(':id/approve')
-    approve(@Param('id') id: string, @Body() dto: GeneralPaymentRequestDecisionDto, @Req() req: Request) {
+    approve(@Param('id', ParseUUIDPipe) id: string, @Body() dto: GeneralPaymentRequestDecisionDto, @Req() req: Request) {
         if (!this.canApprove((req as any).session?.auth)) throw new ForbiddenException('PAYMENT_REQUEST_APPROVAL_FORBIDDEN')
         return this.service.decide(id, true, dto.note, (req as any).user?.id)
     }
 
     @Post(':id/reject')
-    reject(@Param('id') id: string, @Body() dto: GeneralPaymentRequestDecisionDto, @Req() req: Request) {
+    reject(@Param('id', ParseUUIDPipe) id: string, @Body() dto: GeneralPaymentRequestDecisionDto, @Req() req: Request) {
         if (!this.canApprove((req as any).session?.auth)) throw new ForbiddenException('PAYMENT_REQUEST_APPROVAL_FORBIDDEN')
         return this.service.decide(id, false, dto.note, (req as any).user?.id)
     }
 
     @Post(':id/bank-verify')
-    bankVerify(@Param('id') id: string, @Body() dto: GeneralPaymentRequestDecisionDto, @Req() req: Request) {
+    bankVerify(@Param('id', ParseUUIDPipe) id: string, @Body() dto: GeneralPaymentRequestDecisionDto, @Req() req: Request) {
         if (!this.canManageBankPayment((req as any).session?.auth)) throw new ForbiddenException('BANK_PAYMENT_PROCESSING_FORBIDDEN')
         return this.service.bankCheck(id, true, dto.note, (req as any).user?.id)
     }
 
     @Post(':id/bank-return')
-    bankReturn(@Param('id') id: string, @Body() dto: GeneralPaymentRequestDecisionDto, @Req() req: Request) {
+    bankReturn(@Param('id', ParseUUIDPipe) id: string, @Body() dto: GeneralPaymentRequestDecisionDto, @Req() req: Request) {
         if (!this.canManageBankPayment((req as any).session?.auth)) throw new ForbiddenException('BANK_PAYMENT_PROCESSING_FORBIDDEN')
         return this.service.bankCheck(id, false, dto.note, (req as any).user?.id)
     }
 
     @Post(':id/resubmit')
-    resubmit(@Param('id') id: string, @Body() dto: GeneralPaymentRequestDecisionDto) {
+    resubmit(@Param('id', ParseUUIDPipe) id: string, @Body() dto: GeneralPaymentRequestDecisionDto) {
         return this.service.resubmit(id, dto)
     }
 
     @Post(':id/payments')
-    recordPayment(@Param('id') id: string, @Body() dto: RecordGeneralPaymentDto, @Req() req: Request) {
+    recordPayment(@Param('id', ParseUUIDPipe) id: string, @Body() dto: RecordGeneralPaymentDto, @Req() req: Request) {
         if (!this.canManageBankPayment((req as any).session?.auth)) throw new ForbiddenException('BANK_PAYMENT_PROCESSING_FORBIDDEN')
         return this.service.recordPayment(id, dto, (req as any).user?.id)
     }
 
     @Post(':id/cancel')
-    cancel(@Param('id') id: string, @Body() dto: ReverseGeneralPaymentReconciliationDto, @Req() req: Request) {
+    cancel(@Param('id', ParseUUIDPipe) id: string, @Body() dto: ReverseGeneralPaymentReconciliationDto, @Req() req: Request) {
         const actor = (req as any).session?.auth
         if (!this.canManageBankPayment(actor) && !this.canApprove(actor)) throw new ForbiddenException('BANK_PAYMENT_PROCESSING_FORBIDDEN')
         return this.service.cancel(id, dto.reason, (req as any).user?.id)
     }
 
     @Post(':id/payments/:paymentId/remove')
-    removePayment(@Param('id') id: string, @Param('paymentId') paymentId: string, @Body() dto: ReverseGeneralPaymentReconciliationDto, @Req() req: Request) {
+    removePayment(@Param('id', ParseUUIDPipe) id: string, @Param('paymentId') paymentId: string, @Body() dto: ReverseGeneralPaymentReconciliationDto, @Req() req: Request) {
         if (!this.canManageBankPayment((req as any).session?.auth)) throw new ForbiddenException('BANK_PAYMENT_PROCESSING_FORBIDDEN')
         return this.service.removePayment(id, paymentId, dto.reason, (req as any).user?.id)
     }

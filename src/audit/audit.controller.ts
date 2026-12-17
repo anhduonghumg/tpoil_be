@@ -1,4 +1,4 @@
-import { Controller, Get, Param, Query, UseGuards } from '@nestjs/common'
+import { Controller, Get, Param, Query, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
 import { PermissionsGuard } from 'src/common/auth/permissions.guard'
 import { RequirePermissions } from 'src/common/auth/permissions.decorator'
@@ -50,7 +50,7 @@ export class AuditController {
     }
 
     @Get(':id')
-    detail(@Param('id') id: string) {
+    detail(@Param('id', ParseUUIDPipe) id: string) {
         return this.query.detail(id)
     }
 }

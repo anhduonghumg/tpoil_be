@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Query, Req, UseGuards } from '@nestjs/common'
+import { Body, Controller, Get, Param, Post, Query, Req, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import type { Request } from 'express'
 import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
 import { PermissionsGuard } from 'src/common/auth/permissions.guard'
@@ -35,19 +35,19 @@ export class SalesReturnsController {
 
     @Get(':id')
     @RequirePermissions(PERMISSIONS.sales.view, PERMISSIONS.sales.deliveryConfirm)
-    detail(@Param('id') id: string, @Req() req: Request) {
+    detail(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
         return this.service.detail(id, actorFrom(req))
     }
 
     @Post(':id/confirm')
     @RequirePermissions(PERMISSIONS.sales.deliveryConfirm)
-    confirm(@Param('id') id: string, @Body() dto: ConfirmSalesReturnDto, @Req() req: Request) {
+    confirm(@Param('id', ParseUUIDPipe) id: string, @Body() dto: ConfirmSalesReturnDto, @Req() req: Request) {
         return this.service.confirm(id, dto, actorFrom(req))
     }
 
     @Post(':id/cancel')
     @RequirePermissions(PERMISSIONS.sales.update, PERMISSIONS.sales.deliveryConfirm)
-    cancel(@Param('id') id: string, @Body() dto: CancelSalesReturnDto, @Req() req: Request) {
+    cancel(@Param('id', ParseUUIDPipe) id: string, @Body() dto: CancelSalesReturnDto, @Req() req: Request) {
         return this.service.cancel(id, dto, actorFrom(req))
     }
 }

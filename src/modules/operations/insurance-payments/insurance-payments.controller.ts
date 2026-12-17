@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Put, Req, UseGuards } from '@nestjs/common'
+import { Body, Controller, Get, Param, Post, Put, Req, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import type { Request } from 'express'
 import { PERMISSIONS } from 'src/common/auth/permissions.constant'
 import { RequirePermissions } from 'src/common/auth/permissions.decorator'
@@ -22,25 +22,25 @@ export class InsurancePaymentsController {
 
     @Get('charter-insurances/:id/payment-request')
     @RequirePermissions(...REQUESTER_PERMISSIONS, PERMISSIONS.operations.approvePaymentRequests, PERMISSIONS.banking.view)
-    draft(@Param('id') id: string, @Req() req: Request) {
+    draft(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
         return this.service.draft(id, actorOf(req))
     }
 
     @Post('charter-insurances/:id/payment-request')
     @RequirePermissions(...REQUESTER_PERMISSIONS)
-    create(@Param('id') id: string, @Body() dto: SaveInsurancePaymentRequestDto, @Req() req: Request) {
+    create(@Param('id', ParseUUIDPipe) id: string, @Body() dto: SaveInsurancePaymentRequestDto, @Req() req: Request) {
         return this.service.create(id, dto, actorOf(req).id)
     }
 
     @Put('charter-insurances/:id/payment-request')
     @RequirePermissions(...REQUESTER_PERMISSIONS)
-    update(@Param('id') id: string, @Body() dto: SaveInsurancePaymentRequestDto, @Req() req: Request) {
+    update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: SaveInsurancePaymentRequestDto, @Req() req: Request) {
         return this.service.update(id, dto, actorOf(req).id)
     }
 
     @Post('charter-insurances/:id/payment-request/cancel')
     @RequirePermissions(...REQUESTER_PERMISSIONS)
-    cancel(@Param('id') id: string, @Body() dto: CancelInsurancePaymentRequestDto, @Req() req: Request) {
+    cancel(@Param('id', ParseUUIDPipe) id: string, @Body() dto: CancelInsurancePaymentRequestDto, @Req() req: Request) {
         return this.service.cancel(id, dto.reason, actorOf(req).id)
     }
 

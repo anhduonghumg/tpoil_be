@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Query } from '@nestjs/common'
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, ParseUUIDPipe } from '@nestjs/common'
 import { CreateVatRateDto } from './dto/create-vat-rate.dto'
 import { UpdateVatRateDto } from './dto/update-vat-rate.dto'
 import { CreateVatRatePeriodDto, UpdateVatRatePeriodDto } from './dto/vat-rate-period.dto'
@@ -35,12 +35,12 @@ export class VatRatesController {
     }
 
     @Patch('periods/:id')
-    updatePeriod(@Param('id') id: string, @Body() dto: UpdateVatRatePeriodDto) {
+    updatePeriod(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateVatRatePeriodDto) {
         return this.service.updatePeriod(id, dto)
     }
 
     @Delete('periods/:id')
-    deletePeriod(@Param('id') id: string) {
+    deletePeriod(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.deletePeriod(id)
     }
 
@@ -50,12 +50,12 @@ export class VatRatesController {
     }
 
     @Patch(':id')
-    update(@Param('id') id: string, @Body() dto: UpdateVatRateDto) {
+    update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateVatRateDto) {
         return this.service.update(id, dto)
     }
 
     @Delete(':id')
-    delete(@Param('id') id: string) {
+    delete(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.delete(id)
     }
 }

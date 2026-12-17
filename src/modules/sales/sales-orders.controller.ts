@@ -85,7 +85,7 @@ export class SalesOrdersController {
     }
 
     @Get(':id')
-    detail(@Param('id') id: string) {
+    detail(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.detail(id)
     }
 
@@ -124,7 +124,7 @@ export class SalesOrdersController {
     /** Tách các dòng đã chọn của một đơn nháp sang một đơn nháp mới. */
     @Post(':id/split')
     @RequirePermissions(PERMISSIONS.sales.update)
-    split(@Param('id') id: string, @Body() dto: SplitSalesOrderDto, @Req() req: Request) {
+    split(@Param('id', ParseUUIDPipe) id: string, @Body() dto: SplitSalesOrderDto, @Req() req: Request) {
         return this.workflow.splitDraft(id, dto.lineIds, actorFrom(req))
     }
 
@@ -149,19 +149,19 @@ export class SalesOrdersController {
 
     @Patch(':id')
     @RequirePermissions(PERMISSIONS.sales.update)
-    update(@Param('id') id: string, @Body() dto: UpdateSalesOrderDto, @Req() req: Request) {
+    update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateSalesOrderDto, @Req() req: Request) {
         return this.workflow.updateDraft(id, dto, actorFrom(req))
     }
 
     @Delete(':id')
     @RequirePermissions(PERMISSIONS.sales.delete)
-    remove(@Param('id') id: string, @Req() req: Request) {
+    remove(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
         return this.workflow.deleteDraft(id, actorFrom(req))
     }
 
     @Get(':id/checks')
     @RequirePermissions(PERMISSIONS.sales.view)
-    checks(@Param('id') id: string) {
+    checks(@Param('id', ParseUUIDPipe) id: string) {
         return this.workflow.previewChecks(id)
     }
 
@@ -210,26 +210,26 @@ export class SalesOrdersController {
 
     @Post(':id/submit')
     @RequirePermissions(PERMISSIONS.sales.submit)
-    submit(@Param('id') id: string, @Req() req: Request) {
+    submit(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
         return this.workflow.submit(id, actorFrom(req))
     }
 
     /** Retry the hold for an order parked at AWAITING_STOCK/PARTIALLY_RESERVED. */
     @Post(':id/reserve')
     @RequirePermissions(PERMISSIONS.sales.submit, PERMISSIONS.sales.update)
-    reserve(@Param('id') id: string, @Req() req: Request) {
+    reserve(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
         return this.workflow.retryReserve(id, actorFrom(req))
     }
 
     @Post(':id/recall')
     @RequirePermissions(PERMISSIONS.sales.recall)
-    recall(@Param('id') id: string, @Req() req: Request) {
+    recall(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
         return this.workflow.recall(id, actorFrom(req))
     }
 
     @Post(':id/cancel')
     @RequirePermissions(PERMISSIONS.sales.cancel)
-    cancel(@Param('id') id: string, @Body() dto: CancelSalesOrderDto, @Req() req: Request) {
+    cancel(@Param('id', ParseUUIDPipe) id: string, @Body() dto: CancelSalesOrderDto, @Req() req: Request) {
         return this.workflow.cancel(id, dto.reason, actorFrom(req))
     }
 
@@ -252,7 +252,7 @@ export class SalesOrdersController {
     @Post(':id/attach/:purchaseOrderId')
     @RequirePermissions(PERMISSIONS.sales.update)
     attachPurchaseOrder(
-        @Param('id') id: string,
+        @Param('id', ParseUUIDPipe) id: string,
         @Param('purchaseOrderId') purchaseOrderId: string,
     ) {
         return this.service.attachPurchaseOrder(id, purchaseOrderId)

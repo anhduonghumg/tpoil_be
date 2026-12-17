@@ -9,6 +9,7 @@ import {
     Query,
     Req,
     UseGuards,
+    ParseUUIDPipe,
 } from '@nestjs/common'
 import type { Request } from 'express'
 import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
@@ -74,7 +75,7 @@ export class SalesDiscountController {
 
     @Get(':id')
     @RequirePermissions(PERMISSIONS.sales.discountManage, PERMISSIONS.sales.view)
-    detail(@Param('id') id: string) {
+    detail(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.detail(id)
     }
 
@@ -86,39 +87,39 @@ export class SalesDiscountController {
 
     @Patch(':id')
     @RequirePermissions(PERMISSIONS.sales.discountManage)
-    update(@Param('id') id: string, @Body() dto: UpdateDiscountBoardDto) {
+    update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateDiscountBoardDto) {
         return this.service.update(id, dto)
     }
 
     @Post(':id/publish')
     @RequirePermissions(PERMISSIONS.sales.discountManage)
-    publish(@Param('id') id: string, @Req() req: Request) {
+    publish(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
         return this.service.publish(id, actorFrom(req))
     }
 
     /** Thu hồi bản đã phát hành về nháp — chỉ khi chưa tới giờ hiệu lực. */
     @Post(':id/unpublish')
     @RequirePermissions(PERMISSIONS.sales.discountManage)
-    unpublish(@Param('id') id: string) {
+    unpublish(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.unpublish(id)
     }
 
     /** Đơn bán đã gửi duyệt trong lúc bản này đang hiệu lực. */
     @Get(':id/affected-orders')
     @RequirePermissions(PERMISSIONS.sales.discountManage, PERMISSIONS.sales.view)
-    affectedOrders(@Param('id') id: string) {
+    affectedOrders(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.affectedOrders(id)
     }
 
     @Post(':id/send')
     @RequirePermissions(PERMISSIONS.sales.discountManage)
-    send(@Param('id') id: string, @Body() dto: SendDiscountBoardDto) {
+    send(@Param('id', ParseUUIDPipe) id: string, @Body() dto: SendDiscountBoardDto) {
         return this.service.send(id, dto)
     }
 
     @Delete(':id')
     @RequirePermissions(PERMISSIONS.sales.discountManage)
-    cancel(@Param('id') id: string) {
+    cancel(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.cancel(id)
     }
 }

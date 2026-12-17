@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Delete, Get, Param, Post, Query, Req, Res, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common'
+import { BadRequestException, Body, Controller, Delete, Get, Param, Post, Query, Req, Res, UploadedFile, UseGuards, UseInterceptors, ParseUUIDPipe } from '@nestjs/common'
 import { FileInterceptor } from '@nestjs/platform-express'
 import type { Request, Response } from 'express'
 import { memoryStorage } from 'multer'
@@ -37,11 +37,11 @@ export class DailyReconciliationController {
 
     @Get('sessions/:id')
     @RequirePermissions(PERMISSIONS.operations.view)
-    detail(@Param('id') id: string, @Req() req: Request) { return this.service.detail(id, actorFrom(req)) }
+    detail(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) { return this.service.detail(id, actorFrom(req)) }
 
     @Get('sessions/:id/files/:fileId')
     @RequirePermissions(PERMISSIONS.operations.view)
-    async source(@Param('id') id: string, @Param('fileId') fileId: string, @Req() req: Request, @Res() res: Response) {
+    async source(@Param('id', ParseUUIDPipe) id: string, @Param('fileId', ParseUUIDPipe) fileId: string, @Req() req: Request, @Res() res: Response) {
         const file = await this.service.source(id, fileId, actorFrom(req))
         res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
         res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(file.fileName)}`)
@@ -67,31 +67,31 @@ export class DailyReconciliationController {
     @Post('sessions/:id/import')
     @RequirePermissions(PERMISSIONS.operations.warehouseManage)
     @UseInterceptors(FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: 8 * 1024 * 1024 } }))
-    replace(@Param('id') id: string, @UploadedFile() file: Uploaded, @Body('options') raw: string, @Req() req: Request) {
+    replace(@Param('id', ParseUUIDPipe) id: string, @UploadedFile() file: Uploaded, @Body('options') raw: string, @Req() req: Request) {
         return this.service.save(this.requireFile(file), fileNameOf(file), parseImportDto(raw), actorFrom(req), id)
     }
 
     @Post('sessions/:id/refresh')
     @RequirePermissions(PERMISSIONS.operations.warehouseManage)
-    refresh(@Param('id') id: string, @Body() dto: DailyVersionDto, @Req() req: Request) {
+    refresh(@Param('id', ParseUUIDPipe) id: string, @Body() dto: DailyVersionDto, @Req() req: Request) {
         return this.service.mutate(id, dto.version, actorFrom(req), 'REFRESH')
     }
 
     @Post('sessions/:id/decisions')
     @RequirePermissions(PERMISSIONS.operations.warehouseManage)
-    decide(@Param('id') id: string, @Body() dto: DailyDecisionDto, @Req() req: Request) {
+    decide(@Param('id', ParseUUIDPipe) id: string, @Body() dto: DailyDecisionDto, @Req() req: Request) {
         return this.service.mutate(id, dto.version, actorFrom(req), 'DECIDE', dto)
     }
 
     @Delete('sessions/:id')
     @RequirePermissions(PERMISSIONS.operations.warehouseManage)
-    remove(@Param('id') id: string, @Req() req: Request) {
+    remove(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
         return this.service.remove(id, actorFrom(req))
     }
 
     @Post('sessions/:id/close')
     @RequirePermissions(PERMISSIONS.operations.warehouseManage)
-    close(@Param('id') id: string, @Body() dto: DailyVersionDto, @Req() req: Request) {
+    close(@Param('id', ParseUUIDPipe) id: string, @Body() dto: DailyVersionDto, @Req() req: Request) {
         return this.service.mutate(id, dto.version, actorFrom(req), 'CLOSE')
     }
 

@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common'
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import type { Request } from 'express'
 import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
 import { PermissionsGuard } from 'src/common/auth/permissions.guard'
@@ -56,14 +56,14 @@ export class SalesAliasController {
 
     @Patch(':id')
     @RequirePermissions(PERMISSIONS.sales.aliasManage)
-    update(@Param('id') id: string, @Body() dto: UpdateAliasDto, @Req() req: Request) {
+    update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateAliasDto, @Req() req: Request) {
         return this.service.update(id, dto, actorFrom(req))
     }
 
     /** Retires the spelling; history is kept rather than deleted. */
     @Delete(':id')
     @RequirePermissions(PERMISSIONS.sales.aliasManage)
-    retire(@Param('id') id: string) {
+    retire(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.retire(id)
     }
 }

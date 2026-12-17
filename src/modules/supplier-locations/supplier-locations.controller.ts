@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, Post, Put, Query } from '@nestjs/common'
+import { Body, Controller, Get, Param, Patch, Post, Put, Query, ParseUUIDPipe } from '@nestjs/common'
 import { SupplierLocationsService } from './supplier-locations.service'
 import { ListSupplierLocationsDto } from './dto/list-supplier-locations.dto'
 import { CreateSupplierLocationDto } from './dto/create-supplier-location.dto'
@@ -33,7 +33,7 @@ export class SupplierLocationsController {
     }
 
     @Patch('areas/:id')
-    updateArea(@Param('id') id: string, @Body() dto: UpdateWarehouseAreaDto) {
+    updateArea(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateWarehouseAreaDto) {
         return this.service.updateArea(id, dto)
     }
 
@@ -58,7 +58,7 @@ export class SupplierLocationsController {
     }
 
     @Get(':id')
-    detail(@Param('id') id: string) {
+    detail(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.detail(id)
     }
 
@@ -68,22 +68,22 @@ export class SupplierLocationsController {
     }
 
     @Patch(':id')
-    update(@Param('id') id: string, @Body() dto: UpdateSupplierLocationDto) {
+    update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateSupplierLocationDto) {
         return this.service.update(id, dto)
     }
 
     @Patch(':id/deactivate')
-    deactivate(@Param('id') id: string) {
+    deactivate(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.deactivate(id)
     }
 
     @Patch(':id/activate')
-    activate(@Param('id') id: string) {
+    activate(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.activate(id)
     }
 
     @Patch(':id/batch')
-    batchUpdate(@Param('id') id: string, @Body() dto: UpdateSupplierLocationDto) {
+    batchUpdate(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateSupplierLocationDto) {
         return this.service.batchUpdate(id, dto)
     }
 }

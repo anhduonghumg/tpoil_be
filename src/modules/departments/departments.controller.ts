@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Query, UseGuards, UseInterceptors } from '@nestjs/common'
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, UseGuards, UseInterceptors, ParseUUIDPipe } from '@nestjs/common'
 import { DepartmentsService } from './departments.service'
 import { CreateDepartmentDto } from './dto/create-department.dto'
 import { UpdateDepartmentDto } from './dto/update-department.dto'
@@ -40,19 +40,19 @@ export class DepartmentsController {
     }
 
     @Get(':id')
-    get(@Param('id') id: string) {
+    get(@Param('id', ParseUUIDPipe) id: string) {
         if (!id) return
         return this.svc.findOne(id)
     }
 
     @Patch(':id')
-    update(@Param('id') id: string, @Body() dto: UpdateDepartmentDto) {
+    update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateDepartmentDto) {
         if (!id) return 'Lỗi rồi'
         return this.svc.update(id, dto)
     }
 
     @Delete(':id')
-    remove(@Param('id') id: string) {
+    remove(@Param('id', ParseUUIDPipe) id: string) {
         if (!id) return
         return this.svc.remove(id)
     }

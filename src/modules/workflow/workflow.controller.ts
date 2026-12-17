@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, ForbiddenException, Get, NotFoundException, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common'
+import { BadRequestException, Body, Controller, ForbiddenException, Get, NotFoundException, Param, Patch, Post, Query, Req, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import type { Request } from 'express'
 import { IsIn } from 'class-validator'
 import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
@@ -115,7 +115,7 @@ export class WorkflowController {
 
     /** Đánh dấu đang làm / chưa làm. Việc xong thì tự đóng theo chứng từ, không bấm tay. */
     @Patch('tasks/:id/status')
-    async updateStatus(@Req() req: Request, @Param('id') id: string, @Body() dto: UpdateTaskStatusDto) {
+    async updateStatus(@Req() req: Request, @Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateTaskStatusDto) {
         const { userId } = this.actor(req)
         const task = await this.prisma.workflowTask.findUnique({ where: { id } })
         if (!task) throw new NotFoundException('Không tìm thấy việc')

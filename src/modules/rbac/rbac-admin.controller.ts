@@ -1,6 +1,6 @@
 import { AuditInterceptor } from 'src/audit/audit.interceptor'
 import { AuditAction, AuditEntity } from 'src/audit/audit.decorator'
-import { Body, Controller, Delete, Get, Param, Patch, Post, Put, Query, UseGuards, UseInterceptors } from '@nestjs/common'
+import { Body, Controller, Delete, Get, Param, Patch, Post, Put, Query, UseGuards, UseInterceptors, ParseUUIDPipe } from '@nestjs/common'
 import { RequirePermissions } from 'src/common/auth/permissions.decorator'
 import { RbacAdminService } from './rbac-admin.service'
 import { PermissionsGuard } from 'src/common/auth/permissions.guard'
@@ -24,12 +24,12 @@ export class RbacAdminController {
     }
 
     @Patch('roles/:id')
-    updateRole(@Param('id') id: string, @Body() dto: UpdateRoleDto) {
+    updateRole(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateRoleDto) {
         return this.rbacAdmin.updateRole(id, dto)
     }
 
     @Delete('roles/:id')
-    deleteRole(@Param('id') id: string) {
+    deleteRole(@Param('id', ParseUUIDPipe) id: string) {
         return this.rbacAdmin.deleteRole(id)
     }
 
@@ -54,7 +54,7 @@ export class RbacAdminController {
      */
     @Get('roles/:id')
     @RequirePermissions(PERMISSIONS.system?.rbacAdmin ?? 'system.rbac')
-    async getRoleDetail(@Param('id') id: string) {
+    async getRoleDetail(@Param('id', ParseUUIDPipe) id: string) {
         const role = await this.rbacAdmin.getRoleDetail(id)
         return { role }
     }
@@ -75,7 +75,7 @@ export class RbacAdminController {
     @Put('roles/:id/permissions')
     @AuditAction('SET_PERMISSIONS')
     @RequirePermissions(PERMISSIONS.system?.rbacAdmin ?? 'system.rbac')
-    async updateRolePermissions(@Param('id') id: string, @Body() dto: UpdateRolePermissionsDto) {
+    async updateRolePermissions(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateRolePermissionsDto) {
         // console.log('body dto =', dto)
         // console.log('permissionIds =', dto.permissionIds?.length)
         await this.rbacAdmin.updateRolePermissions(id, dto.permissionIds ?? [])

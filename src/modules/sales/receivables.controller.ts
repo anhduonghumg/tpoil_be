@@ -74,7 +74,7 @@ export class ReceivablesController {
     @Post('collection-plans/:id/carry-forward')
     @RequirePermissions(PERMISSIONS.sales.receivableAllocate)
     carryForwardCollectionPlan(
-        @Param('id') id: string,
+        @Param('id', ParseUUIDPipe) id: string,
         @Body() dto: CarryForwardCollectionPlanDto,
         @Req() req: Request,
     ) {
@@ -96,14 +96,14 @@ export class ReceivablesController {
 
     @Post('customer-receipts/:id/confirm')
     @RequirePermissions(PERMISSIONS.sales.receivableAllocate)
-    confirmCustomerReceipt(@Param('id') id: string, @Req() req: Request) {
+    confirmCustomerReceipt(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
         return this.service.confirmCustomerReceipt(id, actorFrom(req))
     }
 
     @Post('customer-receipts/:id/reconcile/:bankTransactionId')
     @RequirePermissions(PERMISSIONS.sales.receivableAllocate)
     reconcileCustomerReceipt(
-        @Param('id') id: string,
+        @Param('id', ParseUUIDPipe) id: string,
         @Param('bankTransactionId', ParseUUIDPipe) bankTransactionId: string,
         @Req() req: Request,
     ) {
@@ -143,7 +143,7 @@ export class ReceivablesController {
 
     @Get(':id')
     @RequirePermissions(PERMISSIONS.sales.receivableView)
-    detail(@Param('id') id: string) {
+    detail(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.detail(id)
     }
 
@@ -181,13 +181,13 @@ export class ReceivablesController {
     /** Đảo một bút phân bổ; bút thuộc khoản thu FIFO thì đảo cả khoản thu. */
     @Post('allocations/:id/reverse')
     @RequirePermissions(PERMISSIONS.sales.receivableAllocate)
-    reverseAllocation(@Param('id') id: string, @Body() dto: ReverseReceiptDto, @Req() req: Request) {
+    reverseAllocation(@Param('id', ParseUUIDPipe) id: string, @Body() dto: ReverseReceiptDto, @Req() req: Request) {
         return this.service.reverseAllocation(id, actorFrom(req), dto ?? {})
     }
 
     @Post('customer-receipts/:id/reverse')
     @RequirePermissions(PERMISSIONS.sales.receivableAllocate)
-    reverseCustomerReceipt(@Param('id') id: string, @Body() dto: ReverseReceiptDto, @Req() req: Request) {
+    reverseCustomerReceipt(@Param('id', ParseUUIDPipe) id: string, @Body() dto: ReverseReceiptDto, @Req() req: Request) {
         return this.service.reverseCustomerReceipt(id, dto ?? {}, actorFrom(req))
     }
 

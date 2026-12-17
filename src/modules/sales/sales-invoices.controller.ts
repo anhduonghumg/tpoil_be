@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Put, Query, Req, Res, UseGuards } from '@nestjs/common'
+import { Body, Controller, Get, Param, Post, Put, Query, Req, Res, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import type { Request, Response } from 'express'
 import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
 import { PermissionsGuard } from 'src/common/auth/permissions.guard'
@@ -63,7 +63,7 @@ export class SalesInvoicesController {
 
     @Post(':id/misa-preview')
     @RequirePermissions(PERMISSIONS.sales.invoiceView, PERMISSIONS.sales.invoiceIssue)
-    draftMisaPreview(@Param('id') id: string) {
+    draftMisaPreview(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.draftMisaPreview(id)
     }
 
@@ -110,14 +110,14 @@ export class SalesInvoicesController {
     /** Link xem bản PDF trên meInvoice — chỉ hóa đơn đã phát hành. */
     @Get(':id/document')
     @RequirePermissions(PERMISSIONS.sales.invoiceView, PERMISSIONS.sales.invoiceIssue)
-    document(@Param('id') id: string) {
+    document(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.documentUrl(id)
     }
 
     /** Tải file gốc từ MISA: PDF có chữ ký số hoặc XML. */
     @Get(':id/document/file')
     @RequirePermissions(PERMISSIONS.sales.invoiceView, PERMISSIONS.sales.invoiceIssue)
-    async documentFile(@Param('id') id: string, @Query() query: InvoiceDocumentFileQueryDto, @Res() res: Response) {
+    async documentFile(@Param('id', ParseUUIDPipe) id: string, @Query() query: InvoiceDocumentFileQueryDto, @Res() res: Response) {
         const file = await this.service.documentFile(id, query.type)
         res.setHeader('Content-Type', file.mimeType)
         res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(file.fileName)}"`)
@@ -126,19 +126,19 @@ export class SalesInvoicesController {
 
     @Get(':id/accounting-change')
     @RequirePermissions(PERMISSIONS.sales.invoiceView, PERMISSIONS.sales.invoiceIssue, PERMISSIONS.sales.view, PERMISSIONS.sales.approveOrder, PERMISSIONS.sales.deliveryConfirm, PERMISSIONS.operations.warehouseManage)
-    accountingChange(@Param('id') id: string, @Req() req: Request) {
+    accountingChange(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
         return this.service.accountingChange(id, actorFrom(req))
     }
 
     @Post(':id/accounting-change/review')
     @RequirePermissions(PERMISSIONS.sales.view, PERMISSIONS.sales.approveOrder)
-    reviewAccountingChange(@Param('id') id: string, @Body() dto: ReviewInvoiceChangeDto, @Req() req: Request) {
+    reviewAccountingChange(@Param('id', ParseUUIDPipe) id: string, @Body() dto: ReviewInvoiceChangeDto, @Req() req: Request) {
         return this.service.reviewAccountingChange(id, dto, actorFrom(req))
     }
 
     @Get(':id')
     @RequirePermissions(PERMISSIONS.sales.invoiceView, PERMISSIONS.sales.invoiceIssue)
-    detail(@Param('id') id: string) {
+    detail(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.detail(id)
     }
 
@@ -159,26 +159,26 @@ export class SalesInvoicesController {
     /** Đổi mã lý do CQT của hóa đơn điều chỉnh / thay thế còn nháp hoặc phát hành lỗi. */
     @Post(':id/reason-code')
     @RequirePermissions(PERMISSIONS.sales.invoiceIssue)
-    updateReasonCode(@Param('id') id: string, @Body() dto: UpdateAdjustReplaceReasonDto, @Req() req: Request) {
+    updateReasonCode(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateAdjustReplaceReasonDto, @Req() req: Request) {
         return this.service.updateAdjustReplaceReason(id, dto.reasonCode, actorFrom(req))
     }
 
     @Post(':id/issue')
     @RequirePermissions(PERMISSIONS.sales.invoiceIssue)
-    issue(@Param('id') id: string, @Body() dto: IssueSalesInvoiceDto, @Req() req: Request) {
+    issue(@Param('id', ParseUUIDPipe) id: string, @Body() dto: IssueSalesInvoiceDto, @Req() req: Request) {
         return this.service.issue(id, actorFrom(req), dto)
     }
 
     /** Retry is the same call: it queries MISA first, so it can never double-publish. */
     @Post(':id/retry')
     @RequirePermissions(PERMISSIONS.sales.invoiceIssue)
-    retry(@Param('id') id: string, @Body() dto: IssueSalesInvoiceDto, @Req() req: Request) {
+    retry(@Param('id', ParseUUIDPipe) id: string, @Body() dto: IssueSalesInvoiceDto, @Req() req: Request) {
         return this.service.issue(id, actorFrom(req), dto)
     }
 
     @Post(':id/cancel')
     @RequirePermissions(PERMISSIONS.sales.invoiceIssue)
-    cancel(@Param('id') id: string, @Body() dto: CancelSalesInvoiceDto, @Req() req: Request) {
+    cancel(@Param('id', ParseUUIDPipe) id: string, @Body() dto: CancelSalesInvoiceDto, @Req() req: Request) {
         return this.service.cancel(id, dto, actorFrom(req))
     }
 }

@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, Sse, UseGuards } from '@nestjs/common'
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, Sse, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import type { MessageEvent } from '@nestjs/common'
 import type { Request } from 'express'
 import { interval, merge, Observable } from 'rxjs'
@@ -60,7 +60,7 @@ export class NotificationsController {
     }
 
     @Patch(':id/read')
-    markRead(@Req() req: Request, @Param('id') id: string) {
+    markRead(@Req() req: Request, @Param('id', ParseUUIDPipe) id: string) {
         return this.service.markRead(this.userId(req), id)
     }
 
@@ -70,7 +70,7 @@ export class NotificationsController {
     }
 
     @Patch(':id/archive')
-    archive(@Req() req: Request, @Param('id') id: string) {
+    archive(@Req() req: Request, @Param('id', ParseUUIDPipe) id: string) {
         return this.service.archive(this.userId(req), id)
     }
 

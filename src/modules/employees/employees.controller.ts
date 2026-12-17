@@ -1,5 +1,5 @@
 import { AuditAction, AuditEntity } from 'src/audit/audit.decorator'
-import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UseGuards, UseInterceptors } from '@nestjs/common'
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UseGuards, UseInterceptors, ParseUUIDPipe } from '@nestjs/common'
 import { EmployeesService } from './employees.service'
 import { MODULE_CODES } from 'src/common/constants/modules'
 import { ModuleName } from 'src/common/decorators/module-name.decorator'
@@ -69,20 +69,20 @@ export class EmployeesController {
     }
 
     @Patch(':id')
-    async update(@Req() req: Request, @Param('id') id: string, @Body() dto: Partial<UpdateEmployeeDto>) {
+    async update(@Req() req: Request, @Param('id', ParseUUIDPipe) id: string, @Body() dto: Partial<UpdateEmployeeDto>) {
         // console.log('UpdateEmployeeDto', dto)
         const emp = await this.svc.update(id, dto)
         return success(emp, 'Updated', 200, getReqId(req))
     }
 
     @Delete(':id')
-    async deleteOne(@Param('id') id: string) {
+    async deleteOne(@Param('id', ParseUUIDPipe) id: string) {
         const data = await this.svc.deleteOne(id)
         return success(data, 'Deleted', 200)
     }
 
     @Get(':id')
-    async getById(@Req() req: Request, @Param('id') id: string) {
+    async getById(@Req() req: Request, @Param('id', ParseUUIDPipe) id: string) {
         const item = await this.svc.getById(id)
         return success(item, 'OK', 200, getReqId(req))
     }

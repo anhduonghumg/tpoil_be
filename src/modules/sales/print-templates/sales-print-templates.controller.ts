@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, Res, UseGuards } from '@nestjs/common'
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, Res, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import type { Request, Response } from 'express'
 import { sessionUserId } from 'src/modules/document-signing/signing-settings.controller'
 import { DocumentCheckService } from '../document-check/document-check.service'
@@ -56,7 +56,7 @@ export class SalesPrintTemplatesController {
 
     @Get(':id')
     @RequirePermissions(PERMISSIONS.sales.view)
-    get(@Param('id') id: string) {
+    get(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.get(id)
     }
 
@@ -68,13 +68,13 @@ export class SalesPrintTemplatesController {
 
     @Patch(':id')
     @RequirePermissions(PERMISSIONS.sales.update)
-    update(@Param('id') id: string, @Body() dto: UpsertSalesPrintTemplateDto) {
+    update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertSalesPrintTemplateDto) {
         return this.service.update(id, dto)
     }
 
     @Delete(':id')
     @RequirePermissions(PERMISSIONS.sales.update)
-    remove(@Param('id') id: string) {
+    remove(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.remove(id)
     }
 }

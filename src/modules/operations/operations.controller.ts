@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, Post, Put, Query, Req, Res, UseGuards } from '@nestjs/common'
+import { Body, Controller, Get, Param, Patch, Post, Put, Query, Req, Res, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import { ShipCharterOrderStatus } from '@prisma/client'
 import type { Request, Response } from 'express'
 import type { ScopedActor } from 'src/modules/sales/sales-warehouse-scope.service'
@@ -190,7 +190,7 @@ export class OperationsController {
     }
 
     @Get('vessels/:id')
-    vessel(@Param('id') id: string) {
+    vessel(@Param('id', ParseUUIDPipe) id: string) {
         return this.charter.vessel(id)
     }
 
@@ -202,35 +202,35 @@ export class OperationsController {
 
     @Put('vessels/:id')
     @RequirePermissions(...SHIP_WORK_PERMISSIONS)
-    updateVessel(@Param('id') id: string, @Body() dto: UpsertVesselDto) {
+    updateVessel(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertVesselDto) {
         return this.charter.updateVessel(id, dto)
     }
 
     @Patch('vessels/:id')
     @RequirePermissions(...SHIP_WORK_PERMISSIONS)
-    patchVessel(@Param('id') id: string, @Body() dto: UpdateVesselDto) {
+    patchVessel(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateVesselDto) {
         return this.charter.updateVessel(id, dto)
     }
 
     @Get('vessels/:id/documents')
-    vesselDocuments(@Param('id') id: string, @Query() q: VesselDocumentListQueryDto) {
+    vesselDocuments(@Param('id', ParseUUIDPipe) id: string, @Query() q: VesselDocumentListQueryDto) {
         return this.charter.listVesselDocuments(id, q)
     }
 
     @Post('vessels/:id/documents')
     @RequirePermissions(...SHIP_WORK_PERMISSIONS)
-    createVesselDocument(@Param('id') id: string, @Body() dto: CreateVesselDocumentDto) {
+    createVesselDocument(@Param('id', ParseUUIDPipe) id: string, @Body() dto: CreateVesselDocumentDto) {
         return this.charter.createVesselDocument(id, dto)
     }
 
     @Patch('vessel-documents/:id')
     @RequirePermissions(...SHIP_WORK_PERMISSIONS)
-    updateVesselDocument(@Param('id') id: string, @Body() dto: UpdateVesselDocumentDto) {
+    updateVesselDocument(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateVesselDocumentDto) {
         return this.charter.updateVesselDocument(id, dto)
     }
 
     @Get('vessels/:id/document-check')
-    vesselDocumentCheck(@Param('id') id: string) {
+    vesselDocumentCheck(@Param('id', ParseUUIDPipe) id: string) {
         return this.charter.vesselDocumentCheck(id)
     }
 
@@ -240,7 +240,7 @@ export class OperationsController {
     }
 
     @Get('charter-contracts/:id')
-    charterContract(@Param('id') id: string) {
+    charterContract(@Param('id', ParseUUIDPipe) id: string) {
         return this.charter.contract(id)
     }
 
@@ -252,13 +252,13 @@ export class OperationsController {
 
     @Put('charter-contracts/:id')
     @RequirePermissions(PERMISSIONS.operations.charterManage)
-    updateCharterContract(@Param('id') id: string, @Body() dto: UpsertShipCharterContractDto) {
+    updateCharterContract(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertShipCharterContractDto) {
         return this.charter.saveContract(dto, id)
     }
 
     @Patch('charter-contracts/:id')
     @RequirePermissions(PERMISSIONS.operations.charterManage)
-    patchCharterContract(@Param('id') id: string, @Body() dto: UpsertShipCharterContractDto) {
+    patchCharterContract(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertShipCharterContractDto) {
         return this.charter.saveContract(dto, id)
     }
 
@@ -268,7 +268,7 @@ export class OperationsController {
     }
 
     @Get('charter-appendices/:id')
-    charterAppendix(@Param('id') id: string) {
+    charterAppendix(@Param('id', ParseUUIDPipe) id: string) {
         return this.charter.appendix(id)
     }
 
@@ -280,13 +280,13 @@ export class OperationsController {
 
     @Put('charter-appendices/:id')
     @RequirePermissions(PERMISSIONS.operations.charterManage)
-    updateCharterAppendix(@Param('id') id: string, @Body() dto: UpsertShipCharterAppendixDto) {
+    updateCharterAppendix(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertShipCharterAppendixDto) {
         return this.charter.saveAppendix(dto, id)
     }
 
     @Patch('charter-appendices/:id')
     @RequirePermissions(PERMISSIONS.operations.charterManage)
-    patchCharterAppendix(@Param('id') id: string, @Body() dto: UpsertShipCharterAppendixDto) {
+    patchCharterAppendix(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertShipCharterAppendixDto) {
         return this.charter.saveAppendix(dto, id)
     }
 
@@ -301,7 +301,7 @@ export class OperationsController {
     }
 
     @Get('charter-orders/:id')
-    charterOrder(@Param('id') id: string) {
+    charterOrder(@Param('id', ParseUUIDPipe) id: string) {
         return this.charter.order(id)
     }
 
@@ -322,49 +322,49 @@ export class OperationsController {
 
     @Put('charter-orders/:id')
     @RequirePermissions(...SHIP_WORK_PERMISSIONS)
-    updateCharterOrder(@Param('id') id: string, @Body() dto: UpsertShipCharterOrderDto) {
+    updateCharterOrder(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertShipCharterOrderDto) {
         return this.charter.saveOrder(dto, id)
     }
 
     @Patch('charter-orders/:id')
     @RequirePermissions(...SHIP_WORK_PERMISSIONS)
-    patchCharterOrder(@Param('id') id: string, @Body() dto: UpsertShipCharterOrderDto) {
+    patchCharterOrder(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertShipCharterOrderDto) {
         return this.charter.saveOrder(dto, id)
     }
 
     @Post('charter-orders/:id/confirm')
     @RequirePermissions(...SHIP_WORK_PERMISSIONS)
-    confirmCharterOrder(@Param('id') id: string, @Body() dto: ConfirmCharterOrderDto) {
+    confirmCharterOrder(@Param('id', ParseUUIDPipe) id: string, @Body() dto: ConfirmCharterOrderDto) {
         return this.charter.changeOrderStatus(id, ShipCharterOrderStatus.CONFIRMED, false)
     }
 
     @Post('charter-orders/:id/confirm-override')
     @RequirePermissions(PERMISSIONS.operations.overrideVesselDocuments)
-    confirmCharterOrderWithOverride(@Param('id') id: string, @Body() dto: ConfirmCharterOrderDto) {
+    confirmCharterOrderWithOverride(@Param('id', ParseUUIDPipe) id: string, @Body() dto: ConfirmCharterOrderDto) {
         return this.charter.changeOrderStatus(id, ShipCharterOrderStatus.CONFIRMED, dto.overrideDocumentCheck === true)
     }
 
     @Post('charter-orders/:id/create-appendix')
     @RequirePermissions(PERMISSIONS.operations.charterManage)
-    createAppendixFromOrder(@Param('id') id: string, @Body() dto: CreateAppendixFromOrderDto) {
+    createAppendixFromOrder(@Param('id', ParseUUIDPipe) id: string, @Body() dto: CreateAppendixFromOrderDto) {
         return this.charter.createAppendixFromOrder(id, dto)
     }
 
     @Post('charter-orders/:id/cancel')
     @RequirePermissions(...SHIP_WORK_PERMISSIONS)
-    cancelCharterOrder(@Param('id') id: string) {
+    cancelCharterOrder(@Param('id', ParseUUIDPipe) id: string) {
         return this.charter.changeOrderStatus(id, ShipCharterOrderStatus.CANCELLED)
     }
 
     @Patch('charter-orders/:id/status/:status')
     @RequirePermissions(...SHIP_WORK_PERMISSIONS)
-    changeCharterStatus(@Param('id') id: string, @Param('status') status: any) {
+    changeCharterStatus(@Param('id', ParseUUIDPipe) id: string, @Param('status') status: any) {
         return this.charter.changeOrderStatus(id, status)
     }
 
     @Post('charter-orders/:id/insurances')
     @RequirePermissions(...SHIP_WORK_PERMISSIONS)
-    createInsurance(@Param('id') id: string, @Body() dto: UpsertCharterInsuranceDto) {
+    createInsurance(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertCharterInsuranceDto) {
         return this.charter.saveInsurance(id, dto)
     }
 
@@ -375,19 +375,19 @@ export class OperationsController {
 
     @Put('charter-orders/:orderId/insurances/:id')
     @RequirePermissions(...SHIP_WORK_PERMISSIONS)
-    updateInsurance(@Param('orderId') orderId: string, @Param('id') id: string, @Body() dto: UpsertCharterInsuranceDto) {
+    updateInsurance(@Param('orderId', ParseUUIDPipe) orderId: string, @Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertCharterInsuranceDto) {
         return this.charter.saveInsurance(orderId, dto, id)
     }
 
     @Patch('charter-insurances/:id')
     @RequirePermissions(...SHIP_WORK_PERMISSIONS)
-    patchInsurance(@Param('id') id: string, @Body() dto: UpsertCharterInsuranceDto) {
+    patchInsurance(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertCharterInsuranceDto) {
         return this.charter.saveInsuranceForExisting(id, dto)
     }
 
     @Post('charter-orders/:id/inspections')
     @RequirePermissions(...SHIP_WORK_PERMISSIONS)
-    createInspection(@Param('id') id: string, @Body() dto: UpsertCharterInspectionDto) {
+    createInspection(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertCharterInspectionDto) {
         return this.charter.saveInspection(id, dto)
     }
 
@@ -398,19 +398,19 @@ export class OperationsController {
 
     @Put('charter-orders/:orderId/inspections/:id')
     @RequirePermissions(...SHIP_WORK_PERMISSIONS)
-    updateInspection(@Param('orderId') orderId: string, @Param('id') id: string, @Body() dto: UpsertCharterInspectionDto) {
+    updateInspection(@Param('orderId', ParseUUIDPipe) orderId: string, @Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertCharterInspectionDto) {
         return this.charter.saveInspection(orderId, dto, id)
     }
 
     @Patch('charter-inspections/:id')
     @RequirePermissions(...SHIP_WORK_PERMISSIONS)
-    patchInspection(@Param('id') id: string, @Body() dto: UpsertCharterInspectionDto) {
+    patchInspection(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertCharterInspectionDto) {
         return this.charter.saveInspectionForExisting(id, dto)
     }
 
     @Post('charter-orders/:id/agents')
     @RequirePermissions(...SHIP_WORK_PERMISSIONS)
-    createAgent(@Param('id') id: string, @Body() dto: UpsertShippingAgentDto) {
+    createAgent(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertShippingAgentDto) {
         return this.charter.saveAgent(id, dto)
     }
 
@@ -421,19 +421,19 @@ export class OperationsController {
 
     @Put('charter-orders/:orderId/agents/:id')
     @RequirePermissions(...SHIP_WORK_PERMISSIONS)
-    updateAgent(@Param('orderId') orderId: string, @Param('id') id: string, @Body() dto: UpsertShippingAgentDto) {
+    updateAgent(@Param('orderId', ParseUUIDPipe) orderId: string, @Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertShippingAgentDto) {
         return this.charter.saveAgent(orderId, dto, id)
     }
 
     @Patch('shipping-agent-registrations/:id')
     @RequirePermissions(...SHIP_WORK_PERMISSIONS)
-    patchAgent(@Param('id') id: string, @Body() dto: UpsertShippingAgentDto) {
+    patchAgent(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertShippingAgentDto) {
         return this.charter.saveAgentForExisting(id, dto)
     }
 
     @Post('charter-orders/:id/post-term-costs')
     @RequirePermissions(PERMISSIONS.operations.postTermCosts)
-    postTermCosts(@Param('id') id: string) {
+    postTermCosts(@Param('id', ParseUUIDPipe) id: string) {
         return this.charter.postCostsToTerm(id)
     }
 
@@ -455,13 +455,13 @@ export class OperationsController {
 
     @Put('freight-rates/:id')
     @RequirePermissions(PERMISSIONS.operations.charterManage)
-    updateFreightRate(@Param('id') id: string, @Body() dto: UpsertShipFreightRateDto) {
+    updateFreightRate(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertShipFreightRateDto) {
         return this.charter.saveFreightRate(dto, id)
     }
 
     @Patch('freight-rates/:id')
     @RequirePermissions(PERMISSIONS.operations.charterManage)
-    patchFreightRate(@Param('id') id: string, @Body() dto: UpsertShipFreightRateDto) {
+    patchFreightRate(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertShipFreightRateDto) {
         return this.charter.saveFreightRate(dto, id)
     }
 
@@ -471,7 +471,7 @@ export class OperationsController {
     }
 
     @Get('storage-contracts/:id')
-    storageContract(@Param('id') id: string) {
+    storageContract(@Param('id', ParseUUIDPipe) id: string) {
         return this.warehouse.storageContract(id)
     }
 
@@ -483,13 +483,13 @@ export class OperationsController {
 
     @Put('storage-contracts/:id')
     @RequirePermissions(PERMISSIONS.operations.warehouseManage)
-    updateStorageContract(@Param('id') id: string, @Body() dto: UpsertStorageRentalContractDto) {
+    updateStorageContract(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertStorageRentalContractDto) {
         return this.warehouse.saveStorageContract(dto, id)
     }
 
     @Post('storage-contracts/:id/post-term-cost')
     @RequirePermissions(PERMISSIONS.operations.postTermCosts)
-    postStorageTermCost(@Param('id') id: string, @Body() dto: PostStorageTermCostDto) {
+    postStorageTermCost(@Param('id', ParseUUIDPipe) id: string, @Body() dto: PostStorageTermCostDto) {
         return this.warehouse.postStorageTermCost(id, dto)
     }
 
@@ -535,13 +535,13 @@ export class OperationsController {
 
     @Post('expected-inventory/:id/allocate')
     @RequirePermissions(PERMISSIONS.operations.warehouseManage)
-    allocateExpected(@Param('id') id: string, @Body() dto: AllocateExpectedInventoryDto) {
+    allocateExpected(@Param('id', ParseUUIDPipe) id: string, @Body() dto: AllocateExpectedInventoryDto) {
         return this.warehouse.allocateExpected(id, dto)
     }
 
     @Patch('expected-inventory/:id/cancel')
     @RequirePermissions(PERMISSIONS.operations.warehouseManage)
-    cancelExpected(@Param('id') id: string) {
+    cancelExpected(@Param('id', ParseUUIDPipe) id: string) {
         return this.warehouse.cancelExpected(id)
     }
 
@@ -559,7 +559,7 @@ export class OperationsController {
     @Patch('warehouse-reservations/:id/:status')
     @RequirePermissions(PERMISSIONS.operations.warehouseManage)
     changeReservation(
-        @Param('id') id: string,
+        @Param('id', ParseUUIDPipe) id: string,
         @Param('status') status: WarehouseReservationStatus,
         @Req() req: Request,
     ) {
@@ -572,7 +572,7 @@ export class OperationsController {
     }
 
     @Get('warehouse-transfers/:id')
-    transfer(@Param('id') id: string) {
+    transfer(@Param('id', ParseUUIDPipe) id: string) {
         return this.warehouse.transfer(id)
     }
 
@@ -584,14 +584,14 @@ export class OperationsController {
 
     @Put('warehouse-transfers/:id')
     @RequirePermissions(PERMISSIONS.operations.warehouseManage)
-    updateTransfer(@Param('id') id: string, @Body() dto: UpsertWarehouseTransferDto, @Req() req: Request) {
+    updateTransfer(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertWarehouseTransferDto, @Req() req: Request) {
         return this.warehouse.saveTransfer(dto, id, actorFrom(req))
     }
 
     @Patch('warehouse-transfers/:id/status')
     @RequirePermissions(PERMISSIONS.operations.warehouseManage)
     changeTransferStatus(
-        @Param('id') id: string,
+        @Param('id', ParseUUIDPipe) id: string,
         @Body() dto: ChangeWarehouseTransferStatusDto,
         @Req() req: Request,
     ) {
@@ -604,7 +604,7 @@ export class OperationsController {
     }
 
     @Get('vehicles/:id')
-    vehicle(@Param('id') id: string) {
+    vehicle(@Param('id', ParseUUIDPipe) id: string) {
         return this.road.vehicle(id)
     }
 
@@ -616,13 +616,13 @@ export class OperationsController {
 
     @Put('vehicles/:id')
     @RequirePermissions(PERMISSIONS.operations.roadManage)
-    updateVehicle(@Param('id') id: string, @Body() dto: UpsertVehicleDto) {
+    updateVehicle(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertVehicleDto) {
         return this.road.saveVehicle(dto, id)
     }
 
     @Post('vehicles/:id/documents')
     @RequirePermissions(PERMISSIONS.operations.roadManage)
-    createVehicleDocument(@Param('id') id: string, @Body() dto: UpsertVehicleDocumentDto) {
+    createVehicleDocument(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertVehicleDocumentDto) {
         return this.road.saveVehicleDocument(id, dto)
     }
 
@@ -630,7 +630,7 @@ export class OperationsController {
     @RequirePermissions(PERMISSIONS.operations.roadManage)
     updateVehicleDocument(
         @Param('vehicleId') vehicleId: string,
-        @Param('id') id: string,
+        @Param('id', ParseUUIDPipe) id: string,
         @Body() dto: UpsertVehicleDocumentDto,
     ) {
         return this.road.saveVehicleDocument(vehicleId, dto, id)
@@ -642,7 +642,7 @@ export class OperationsController {
     }
 
     @Get('drivers/:id')
-    driver(@Param('id') id: string) {
+    driver(@Param('id', ParseUUIDPipe) id: string) {
         return this.road.driver(id)
     }
 
@@ -654,19 +654,19 @@ export class OperationsController {
 
     @Put('drivers/:id')
     @RequirePermissions(PERMISSIONS.operations.roadManage)
-    updateDriver(@Param('id') id: string, @Body() dto: UpsertDriverDto) {
+    updateDriver(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertDriverDto) {
         return this.road.saveDriver(dto, id)
     }
 
     @Post('drivers/:id/documents')
     @RequirePermissions(PERMISSIONS.operations.roadManage)
-    createDriverDocument(@Param('id') id: string, @Body() dto: UpsertDriverDocumentDto) {
+    createDriverDocument(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertDriverDocumentDto) {
         return this.road.saveDriverDocument(id, dto)
     }
 
     @Put('drivers/:driverId/documents/:id')
     @RequirePermissions(PERMISSIONS.operations.roadManage)
-    updateDriverDocument(@Param('driverId') driverId: string, @Param('id') id: string, @Body() dto: UpsertDriverDocumentDto) {
+    updateDriverDocument(@Param('driverId') driverId: string, @Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertDriverDocumentDto) {
         return this.road.saveDriverDocument(driverId, dto, id)
     }
 
@@ -678,19 +678,19 @@ export class OperationsController {
 
     @Get('sales-transport-requests/:id')
     @RequirePermissions(PERMISSIONS.operations.roadManage)
-    salesTransportRequest(@Param('id') id: string) {
+    salesTransportRequest(@Param('id', ParseUUIDPipe) id: string) {
         return this.road.salesTransportRequest(id)
     }
 
     @Patch('sales-transport-requests/:id/acknowledge')
     @RequirePermissions(PERMISSIONS.operations.roadManage)
-    acknowledgeSalesTransportRequest(@Param('id') id: string) {
+    acknowledgeSalesTransportRequest(@Param('id', ParseUUIDPipe) id: string) {
         return this.road.acknowledgeSalesTransportRequest(id)
     }
 
     @Put('sales-transport-requests/:id/actual')
     @RequirePermissions(PERMISSIONS.operations.roadManage)
-    saveSalesTransportActual(@Param('id') id: string, @Body() dto: UpsertSalesTransportActualDto) {
+    saveSalesTransportActual(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertSalesTransportActualDto) {
         return this.road.saveSalesTransportActual(id, dto)
     }
 
@@ -708,7 +708,7 @@ export class OperationsController {
 
     @Put('transport-vehicle-settings/:id')
     @RequirePermissions(PERMISSIONS.operations.roadManage)
-    updateTransportVehicleSetting(@Param('id') id: string, @Body() dto: UpsertTransportVehicleSettingDto) {
+    updateTransportVehicleSetting(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertTransportVehicleSettingDto) {
         return this.road.saveTransportVehicleSetting(dto, id)
     }
 
@@ -726,7 +726,7 @@ export class OperationsController {
 
     @Put('vehicle-fuel-logs/:id')
     @RequirePermissions(PERMISSIONS.operations.roadManage)
-    updateVehicleFuelLog(@Param('id') id: string, @Body() dto: UpsertVehicleFuelLogDto) {
+    updateVehicleFuelLog(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertVehicleFuelLogDto) {
         return this.road.saveVehicleFuelLog(dto, id)
     }
 
@@ -744,7 +744,7 @@ export class OperationsController {
 
     @Put('vehicle-maintenance-expenses/:id')
     @RequirePermissions(PERMISSIONS.operations.roadManage)
-    updateVehicleMaintenanceExpense(@Param('id') id: string, @Body() dto: UpsertVehicleMaintenanceExpenseDto) {
+    updateVehicleMaintenanceExpense(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertVehicleMaintenanceExpenseDto) {
         return this.road.saveVehicleMaintenanceExpense(dto, id)
     }
 
@@ -762,7 +762,7 @@ export class OperationsController {
 
     @Put('vehicle-monthly-fixed-costs/:id')
     @RequirePermissions(PERMISSIONS.operations.roadManage)
-    updateVehicleMonthlyFixedCost(@Param('id') id: string, @Body() dto: UpsertVehicleMonthlyFixedCostDto) {
+    updateVehicleMonthlyFixedCost(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertVehicleMonthlyFixedCostDto) {
         return this.road.saveVehicleMonthlyFixedCost(dto, id)
     }
 
@@ -778,7 +778,7 @@ export class OperationsController {
     }
 
     @Get('vehicle-dispatches/:id')
-    dispatch(@Param('id') id: string) {
+    dispatch(@Param('id', ParseUUIDPipe) id: string) {
         return this.road.dispatch(id)
     }
 
@@ -790,13 +790,13 @@ export class OperationsController {
 
     @Put('vehicle-dispatches/:id')
     @RequirePermissions(PERMISSIONS.operations.roadManage)
-    updateDispatch(@Param('id') id: string, @Body() dto: UpsertVehicleDispatchDto) {
+    updateDispatch(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertVehicleDispatchDto) {
         return this.road.saveDispatch(dto, id)
     }
 
     @Patch('vehicle-dispatches/:id/status')
     @RequirePermissions(PERMISSIONS.operations.roadManage)
-    changeDispatchStatus(@Param('id') id: string, @Body() dto: ChangeVehicleDispatchStatusDto) {
+    changeDispatchStatus(@Param('id', ParseUUIDPipe) id: string, @Body() dto: ChangeVehicleDispatchStatusDto) {
         return this.road.changeDispatchStatus(id, dto.status, dto.at)
     }
 }

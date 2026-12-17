@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, Post, Query } from '@nestjs/common'
+import { Body, Controller, Delete, Get, Param, Post, Query, ParseUUIDPipe } from '@nestjs/common'
 import { FetchVcbFxRateDto } from './dto/fetch-vcb-fx-rate.dto'
 import { QueryVcbFxRatesDto } from './dto/query-vcb-fx-rates.dto'
 import { UpsertVcbFxRateDto } from './dto/upsert-vcb-fx-rate.dto'
@@ -24,7 +24,7 @@ export class VcbFxRatesController {
     }
 
     @Delete(':id')
-    delete(@Param('id') id: string) {
+    delete(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.delete(id)
     }
 }

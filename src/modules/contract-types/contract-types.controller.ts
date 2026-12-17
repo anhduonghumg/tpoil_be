@@ -1,5 +1,5 @@
 import { AuditAction } from 'src/audit/audit.decorator'
-import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UseGuards, UseInterceptors } from '@nestjs/common'
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UseGuards, UseInterceptors, ParseUUIDPipe } from '@nestjs/common'
 import { ContractTypesService } from './contract-types.service'
 import { ContractTypeListQueryDto } from './dto/contract-type-list-query.dto'
 import { CreateContractTypeDto } from './dto/create-contract-type.dto'
@@ -26,7 +26,7 @@ export class ContractTypesController {
     }
 
     @Get(':id')
-    async detail(@Req() req: Request, @Param('id') id: string) {
+    async detail(@Req() req: Request, @Param('id', ParseUUIDPipe) id: string) {
         const result = await this.service.findOne(id)
         return success(result, 'OK', 200, getReqId(req))
     }
@@ -44,13 +44,13 @@ export class ContractTypesController {
     }
 
     @Patch(':id')
-    async update(@Req() req: Request, @Param('id') id: string, @Body() dto: UpdateContractTypeDto) {
+    async update(@Req() req: Request, @Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateContractTypeDto) {
         const rs = await this.service.update(id, dto)
         return success(rs, 'OK', 200, getReqId(req))
     }
 
     @Delete(':id')
-    async delete(@Req() req: Request, @Param('id') id: string) {
+    async delete(@Req() req: Request, @Param('id', ParseUUIDPipe) id: string) {
         const rs = await this.service.delete(id)
         return success(rs, 'OK', 200, getReqId(req))
     }

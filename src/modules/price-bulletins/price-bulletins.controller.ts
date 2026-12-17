@@ -1,5 +1,5 @@
 // src/modules/price-bulletins/price-bulletins.controller.ts
-import { BadRequestException, Body, Controller, Get, Header, Param, ParseIntPipe, Patch, Post, Put, Query, Req, Res, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common'
+import { BadRequestException, Body, Controller, Get, Header, Param, ParseIntPipe, Patch, Post, Put, Query, Req, Res, UploadedFile, UseGuards, UseInterceptors, ParseUUIDPipe } from '@nestjs/common'
 import type { Request, Response } from 'express'
 import { ListPriceBulletinsDto, ListPriceItemsDto } from './dto/list-price-bulletins.dto'
 import { PriceBulletinsService } from './price-bulletins.service'
@@ -52,14 +52,14 @@ export class PriceBulletinsController {
     }
 
     @Get(':id/moit-email')
-    moitDraft(@Param('id') id: string) {
+    moitDraft(@Param('id', ParseUUIDPipe) id: string) {
         return this.moitMail.draft(id)
     }
 
     @Post(':id/moit-email')
     @UseGuards(PermissionsGuard)
     @RequirePermissions(PERMISSIONS.priceBulletins.update)
-    sendMoit(@Param('id') id: string, @Body() dto: SendMoitEmailDto, @Req() req: Request) {
+    sendMoit(@Param('id', ParseUUIDPipe) id: string, @Body() dto: SendMoitEmailDto, @Req() req: Request) {
         return this.moitMail.send(id, dto, (req as any).user?.id)
     }
 
@@ -71,7 +71,7 @@ export class PriceBulletinsController {
     @Header('Content-Type', 'image/png')
     // Ảnh dựng lại mỗi lần theo dữ liệu hiện tại của bảng giá — không để trình duyệt giữ bản cũ.
     @Header('Cache-Control', 'no-store')
-    async noticePng(@Param('id') id: string, @Res() res: Response) {
+    async noticePng(@Param('id', ParseUUIDPipe) id: string, @Res() res: Response) {
         const { buffer, data } = await this.print.renderNoticePng(id)
         res.setHeader(
             'Content-Disposition',
@@ -84,7 +84,7 @@ export class PriceBulletinsController {
     @Get(':id/decision.pdf')
     @Header('Content-Type', 'application/pdf')
     @Header('Cache-Control', 'no-store')
-    async decisionPdf(@Param('id') id: string, @Res() res: Response) {
+    async decisionPdf(@Param('id', ParseUUIDPipe) id: string, @Res() res: Response) {
         const { buffer, data } = await this.print.renderDecisionPdf(id)
         res.setHeader(
             'Content-Disposition',
@@ -122,7 +122,7 @@ export class PriceBulletinsController {
     }
 
     @Get(':id')
-    detail(@Param('id') id: string) {
+    detail(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.detail(id)
     }
 
@@ -171,17 +171,17 @@ export class PriceBulletinsController {
     }
 
     @Patch(':id')
-    update(@Param('id') id: string, @Body() dto: UpdatePriceBulletinDto) {
+    update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdatePriceBulletinDto) {
         return this.service.update(id, dto)
     }
 
     @Post(':id/publish')
-    publish(@Param('id') id: string) {
+    publish(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.publish(id)
     }
 
     @Post(':id/void')
-    void(@Param('id') id: string) {
+    void(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.void(id)
     }
 

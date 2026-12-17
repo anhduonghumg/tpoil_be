@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, UseGuards } from '@nestjs/common'
+import { Body, Controller, Get, Param, Post, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
 import { PermissionsGuard } from 'src/common/auth/permissions.guard'
 import { RequirePermissions } from 'src/common/auth/permissions.decorator'
@@ -13,20 +13,20 @@ export class PurchaseTermOrderDocumentsController {
 
     @Post(':orderId/order-document/generate')
     @RequirePermissions(PERMISSIONS.purchases.update)
-    generate(@Param('orderId') orderId: string, @Body() dto: GenerateTermOrderDocumentDto = {}) {
+    generate(@Param('orderId', ParseUUIDPipe) orderId: string, @Body() dto: GenerateTermOrderDocumentDto = {}) {
         return this.service.generate(orderId, dto)
     }
 
     /** Xem trước đơn theo mẫu của NCC (không lưu) để người lập sửa câu chữ trước khi lập. */
     @Post(':orderId/order-document/preview')
     @RequirePermissions(PERMISSIONS.purchases.view)
-    preview(@Param('orderId') orderId: string, @Body() dto: GenerateTermOrderDocumentDto = {}) {
+    preview(@Param('orderId', ParseUUIDPipe) orderId: string, @Body() dto: GenerateTermOrderDocumentDto = {}) {
         return this.service.preview(orderId, dto)
     }
 
     @Get(':orderId/order-document')
     @RequirePermissions(PERMISSIONS.purchases.view)
-    detail(@Param('orderId') orderId: string) {
+    detail(@Param('orderId', ParseUUIDPipe) orderId: string) {
         return this.service.detail(orderId)
     }
 

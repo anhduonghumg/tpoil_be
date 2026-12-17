@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common'
+import { Body, Controller, Get, Param, Patch, Post, Query, Req, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import type { Request } from 'express'
 import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
 import { PermissionsGuard } from 'src/common/auth/permissions.guard'
@@ -113,7 +113,7 @@ export class SalesApprovalsController {
         PERMISSIONS.sales.approveCredit,
         PERMISSIONS.sales.approveException,
     )
-    approve(@Param('id') id: string, @Body() dto: DecideSalesApprovalDto, @Req() req: Request) {
+    approve(@Param('id', ParseUUIDPipe) id: string, @Body() dto: DecideSalesApprovalDto, @Req() req: Request) {
         return this.service.decide(id, 'APPROVED', dto.note, actorFrom(req))
     }
 
@@ -123,7 +123,7 @@ export class SalesApprovalsController {
         PERMISSIONS.sales.approveCredit,
         PERMISSIONS.sales.approveException,
     )
-    reject(@Param('id') id: string, @Body() dto: DecideSalesApprovalDto, @Req() req: Request) {
+    reject(@Param('id', ParseUUIDPipe) id: string, @Body() dto: DecideSalesApprovalDto, @Req() req: Request) {
         return this.service.decide(id, 'REJECTED', dto.note, actorFrom(req))
     }
 
@@ -134,7 +134,7 @@ export class SalesApprovalsController {
         PERMISSIONS.sales.approveCredit,
         PERMISSIONS.sales.approveException,
     )
-    returnToPending(@Param('id') id: string, @Req() req: Request) {
+    returnToPending(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
         return this.service.returnToPending(id, actorFrom(req))
     }
 }

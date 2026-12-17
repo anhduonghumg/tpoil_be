@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common'
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
 import { PermissionsGuard } from 'src/common/auth/permissions.guard'
 import { RequirePermissions } from 'src/common/auth/permissions.decorator'
@@ -26,7 +26,7 @@ export class PurchaseOrderTemplatesController {
 
     @Get(':id')
     @RequirePermissions(PERMISSIONS.purchases.view)
-    get(@Param('id') id: string) {
+    get(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.get(id)
     }
 
@@ -38,13 +38,13 @@ export class PurchaseOrderTemplatesController {
 
     @Patch(':id')
     @RequirePermissions(PERMISSIONS.purchases.update)
-    update(@Param('id') id: string, @Body() dto: UpsertPurchaseOrderTemplateDto) {
+    update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpsertPurchaseOrderTemplateDto) {
         return this.service.update(id, dto)
     }
 
     @Delete(':id')
     @RequirePermissions(PERMISSIONS.purchases.update)
-    remove(@Param('id') id: string) {
+    remove(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.remove(id)
     }
 }

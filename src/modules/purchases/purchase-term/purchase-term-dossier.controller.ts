@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Param, ParseIntPipe, Patch, Post, Req, UploadedFile, UploadedFiles, UseInterceptors, UseGuards } from '@nestjs/common'
+import { Body, Controller, Delete, Param, ParseIntPipe, Patch, Post, Req, UploadedFile, UploadedFiles, UseInterceptors, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
 import { PermissionsGuard } from 'src/common/auth/permissions.guard'
 import { RequirePermissions } from 'src/common/auth/permissions.decorator'
@@ -22,7 +22,7 @@ export class PurchaseTermDossierController {
     @RequirePermissions(PERMISSIONS.purchases.update)
     @UseInterceptors(FilesInterceptor('files', 10, { storage: memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } }))
     upload(
-        @Param('orderId') orderId: string,
+        @Param('orderId', ParseUUIDPipe) orderId: string,
         @Param('itemNo', ParseIntPipe) itemNo: number,
         @UploadedFiles() files: Express.Multer.File[],
         @Body() dto: UploadTermDossierFilesDto,
@@ -36,8 +36,8 @@ export class PurchaseTermDossierController {
     @RequirePermissions(PERMISSIONS.purchases.update)
     @UseInterceptors(FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } }))
     replaceFile(
-        @Param('orderId') orderId: string,
-        @Param('fileId') fileId: string,
+        @Param('orderId', ParseUUIDPipe) orderId: string,
+        @Param('fileId', ParseUUIDPipe) fileId: string,
         @UploadedFile() file: Express.Multer.File,
         @Req() req: Request,
     ) {
@@ -46,14 +46,14 @@ export class PurchaseTermDossierController {
 
     @Delete(':orderId/dossier/files/:fileId')
     @RequirePermissions(PERMISSIONS.purchases.update)
-    deleteFile(@Param('orderId') orderId: string, @Param('fileId') fileId: string) {
+    deleteFile(@Param('orderId', ParseUUIDPipe) orderId: string, @Param('fileId', ParseUUIDPipe) fileId: string) {
         return this.service.deleteFile(orderId, fileId)
     }
 
     @Patch(':orderId/dossier/:itemNo')
     @RequirePermissions(PERMISSIONS.purchases.update)
     updateItem(
-        @Param('orderId') orderId: string,
+        @Param('orderId', ParseUUIDPipe) orderId: string,
         @Param('itemNo', ParseIntPipe) itemNo: number,
         @Body() dto: UpdateTermDossierItemDto,
         @Req() req: Request,

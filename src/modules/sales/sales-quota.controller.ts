@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common'
+import { Body, Controller, Get, Param, Patch, Post, Query, Req, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import type { Request } from 'express'
 import { Type } from 'class-transformer'
 import {
@@ -183,27 +183,27 @@ export class SalesQuotaController {
 
     @Patch(':id')
     @RequirePermissions(PERMISSIONS.sales.quotaManage)
-    update(@Param('id') id: string, @Body() dto: UpdateSalesQuotaDto) {
+    update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateSalesQuotaDto) {
         return this.service.update(id, dto)
     }
 
     @Post(':id/close')
     @RequirePermissions(PERMISSIONS.sales.quotaManage)
-    close(@Param('id') id: string, @Req() req: Request) {
+    close(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
         return this.service.close(id, actorFrom(req))
     }
 
     /** Sale xin vượt hạn mức cho đơn — gửi quản lý Sale. */
     @Post('orders/:orderId/override-request')
     @RequirePermissions(PERMISSIONS.sales.view)
-    requestOverride(@Param('orderId') orderId: string, @Body() dto: RequestQuotaOverrideDto, @Req() req: Request) {
+    requestOverride(@Param('orderId', ParseUUIDPipe) orderId: string, @Body() dto: RequestQuotaOverrideDto, @Req() req: Request) {
         return this.service.requestOverride(orderId, dto.note, actorFrom(req))
     }
 
     /** Quản lý Sale cho phép / không cho phép vượt hạn mức. */
     @Post('orders/:orderId/override-decision')
     @RequirePermissions(PERMISSIONS.sales.oversell)
-    decideOverride(@Param('orderId') orderId: string, @Body() dto: DecideQuotaOverrideDto, @Req() req: Request) {
+    decideOverride(@Param('orderId', ParseUUIDPipe) orderId: string, @Body() dto: DecideQuotaOverrideDto, @Req() req: Request) {
         return this.service.decideOverride(orderId, dto.approve, dto.note, actorFrom(req))
     }
 }

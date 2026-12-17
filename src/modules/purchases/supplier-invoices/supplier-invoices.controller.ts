@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common'
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UploadedFile, UseGuards, UseInterceptors, ParseUUIDPipe } from '@nestjs/common'
 import type { Request } from 'express'
 import { CreateSupplierInvoiceDto, PostSupplierInvoiceDto, UpdateSupplierInvoiceDto } from './dto/supplier-invoice.dto'
 import { SupplierInvoiceImportPdfDto } from './dto/import-pdf.dto'
@@ -52,31 +52,31 @@ export class SupplierInvoicesController {
     }
 
     @Get(':id')
-    detail(@Param('id') id: string) {
+    detail(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.detail(id)
     }
 
     @Patch(':id')
     @RequirePermissions(PERMISSIONS.purchases.update)
-    update(@Param('id') id: string, @Body() dto: UpdateSupplierInvoiceDto) {
+    update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateSupplierInvoiceDto) {
         return this.service.update(id, dto)
     }
 
     @Delete(':id')
     @RequirePermissions(PERMISSIONS.purchases.update)
-    remove(@Param('id') id: string) {
+    remove(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.remove(id)
     }
 
     @Post(':id/post')
-    post(@Param('id') id: string, @Body() dto: PostSupplierInvoiceDto, @Req() req: Request) {
+    post(@Param('id', ParseUUIDPipe) id: string, @Body() dto: PostSupplierInvoiceDto, @Req() req: Request) {
         return this.service.post(id, dto, (req as any).user?.id)
     }
 
     /** Bỏ ghi sổ để sửa lại hóa đơn. */
     @Post(':id/unpost')
     @RequirePermissions(PERMISSIONS.purchases.update)
-    unpost(@Param('id') id: string, @Req() req: Request) {
+    unpost(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
         return this.service.unpost(id, (req as any).user?.id)
     }
 }

@@ -1,5 +1,5 @@
 import { AuditAction } from 'src/audit/audit.decorator'
-import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, Res, UseGuards, UseInterceptors } from '@nestjs/common'
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, Res, UseGuards, UseInterceptors, ParseUUIDPipe } from '@nestjs/common'
 import { ContractsService } from './contracts.service'
 import { ContractListQueryDto } from './dto/contract-list-query.dto'
 import { CreateContractDto } from './dto/create-contract.dto'
@@ -103,22 +103,22 @@ export class ContractsController {
     }
 
     @Get(':id')
-    detail(@Param('id') id: string) {
+    detail(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.detail(id)
     }
 
     @Patch(':id')
-    update(@Param('id') id: string, @Body() dto: UpdateContractDto) {
+    update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateContractDto) {
         return this.service.update(id, dto)
     }
 
     @Delete(':id')
-    delete(@Param('id') id: string) {
+    delete(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.remove(id)
     }
 
     @Get(':id/contracts')
-    async getCustomerContracts(@Param('id') id: string, @Req() req: Request) {
+    async getCustomerContracts(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
         const contracts = await this.service.listByCustomer(id)
         return success(contracts, 'OK', 200, getReqId(req))
     }

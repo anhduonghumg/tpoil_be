@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Put, Query } from '@nestjs/common'
+import { Body, Controller, Get, Param, Post, Put, Query, ParseUUIDPipe } from '@nestjs/common'
 import { ProductsService } from './products.service'
 import { ProductsSelectQueryDto } from './dto/products-select.dto'
 import { ProductCreateDto } from './dto/product-create.dto'
@@ -24,7 +24,7 @@ export class ProductsController {
     }
 
     @Get(':id')
-    detail(@Param('id') id: string) {
+    detail(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.detail(id)
     }
 
@@ -34,7 +34,7 @@ export class ProductsController {
     }
 
     @Put(':id')
-    update(@Param('id') id: string, @Body() dto: ProductUpdateDto) {
+    update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: ProductUpdateDto) {
         return this.service.update(id, dto)
     }
 }

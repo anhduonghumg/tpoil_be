@@ -1,4 +1,4 @@
-import { Controller, Get, Param, Query, UseGuards } from '@nestjs/common'
+import { Controller, Get, Param, Query, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import { CronJobsService } from './cron-jobs.service'
 import { LoggedInGuard } from '../auth/guards/logged-in.guard'
 
@@ -13,7 +13,7 @@ export class CronJobsController {
     }
 
     @Get(':id/runs')
-    listRuns(@Param('id') id: string, @Query('page') page = '1', @Query('pageSize') pageSize = '20') {
+    listRuns(@Param('id', ParseUUIDPipe) id: string, @Query('page') page = '1', @Query('pageSize') pageSize = '20') {
         return this.service.listRunsByJob(id, Number.isNaN(+page) ? 1 : +page, Number.isNaN(+pageSize) ? 20 : +pageSize)
     }
 }

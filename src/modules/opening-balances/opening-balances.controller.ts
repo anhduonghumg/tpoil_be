@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Delete, Get, Param, Patch, Post, Put, Query, Req, Res, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common'
+import { BadRequestException, Body, Controller, Delete, Get, Param, Patch, Post, Put, Query, Req, Res, UploadedFile, UseGuards, UseInterceptors, ParseUUIDPipe } from '@nestjs/common'
 import { OpeningDebtSide } from '@prisma/client'
 import { FileInterceptor } from '@nestjs/platform-express'
 import type { Request, Response } from 'express'
@@ -60,7 +60,7 @@ export class OpeningBalancesController {
 
     @Get(':id')
     @RequirePermissions(PERMISSIONS.system.openingBalancesView)
-    detail(@Param('id') id: string) { return this.service.detail(id) }
+    detail(@Param('id', ParseUUIDPipe) id: string) { return this.service.detail(id) }
 
     @Post()
     @RequirePermissions(PERMISSIONS.system.openingBalancesManage)
@@ -68,87 +68,87 @@ export class OpeningBalancesController {
 
     @Patch(':id')
     @RequirePermissions(PERMISSIONS.system.openingBalancesManage)
-    update(@Param('id') id: string, @Body() dto: UpdateOpeningBalanceBatchDto) { return this.service.update(id, dto) }
+    update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateOpeningBalanceBatchDto) { return this.service.update(id, dto) }
 
     @Put(':id/lines')
     @RequirePermissions(PERMISSIONS.system.openingBalancesManage)
-    replaceLines(@Param('id') id: string, @Body() dto: ReplaceOpeningBalanceLinesDto) { return this.service.replaceLines(id, dto) }
+    replaceLines(@Param('id', ParseUUIDPipe) id: string, @Body() dto: ReplaceOpeningBalanceLinesDto) { return this.service.replaceLines(id, dto) }
 
     @Post(':id/import')
     @RequirePermissions(PERMISSIONS.system.openingBalancesManage)
     @UseInterceptors(FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } }))
-    import(@Param('id') id: string, @UploadedFile() file: Express.Multer.File) { return this.service.import(id, file) }
+    import(@Param('id', ParseUUIDPipe) id: string, @UploadedFile() file: Express.Multer.File) { return this.service.import(id, file) }
 
     @Post(':id/import/:section')
     @RequirePermissions(PERMISSIONS.system.openingBalancesManage)
     @UseInterceptors(FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } }))
-    importSection(@Param('id') id: string, @Param('section') section: string, @UploadedFile() file: Express.Multer.File) {
+    importSection(@Param('id', ParseUUIDPipe) id: string, @Param('section') section: string, @UploadedFile() file: Express.Multer.File) {
         return this.service.import(id, file, section)
     }
 
     @Post(':id/inventory-lines')
     @RequirePermissions(PERMISSIONS.system.openingBalancesManage)
-    createInventoryLine(@Param('id') id: string, @Body() dto: OpeningInventoryLineDto) {
+    createInventoryLine(@Param('id', ParseUUIDPipe) id: string, @Body() dto: OpeningInventoryLineDto) {
         return this.service.createInventoryLine(id, dto)
     }
 
     @Patch(':id/inventory-lines/:lineId')
     @RequirePermissions(PERMISSIONS.system.openingBalancesManage)
-    updateInventoryLine(@Param('id') id: string, @Param('lineId') lineId: string, @Body() dto: OpeningInventoryLineDto) {
+    updateInventoryLine(@Param('id', ParseUUIDPipe) id: string, @Param('lineId') lineId: string, @Body() dto: OpeningInventoryLineDto) {
         return this.service.updateInventoryLine(id, lineId, dto)
     }
 
     @Delete(':id/inventory-lines/:lineId')
     @RequirePermissions(PERMISSIONS.system.openingBalancesManage)
-    deleteInventoryLine(@Param('id') id: string, @Param('lineId') lineId: string) {
+    deleteInventoryLine(@Param('id', ParseUUIDPipe) id: string, @Param('lineId') lineId: string) {
         return this.service.deleteInventoryLine(id, lineId)
     }
 
     @Post(':id/debt-lines/:side')
     @RequirePermissions(PERMISSIONS.system.openingBalancesManage)
-    createDebtLine(@Param('id') id: string, @Param('side') side: string, @Body() dto: OpeningDebtLineDto) {
+    createDebtLine(@Param('id', ParseUUIDPipe) id: string, @Param('side') side: string, @Body() dto: OpeningDebtLineDto) {
         return this.service.createDebtLine(id, debtSide(side), dto)
     }
 
     @Patch(':id/debt-lines/:lineId')
     @RequirePermissions(PERMISSIONS.system.openingBalancesManage)
-    updateDebtLine(@Param('id') id: string, @Param('lineId') lineId: string, @Body() dto: OpeningDebtLineDto) {
+    updateDebtLine(@Param('id', ParseUUIDPipe) id: string, @Param('lineId') lineId: string, @Body() dto: OpeningDebtLineDto) {
         return this.service.updateDebtLine(id, lineId, dto)
     }
 
     @Delete(':id/debt-lines/:lineId')
     @RequirePermissions(PERMISSIONS.system.openingBalancesManage)
-    deleteDebtLine(@Param('id') id: string, @Param('lineId') lineId: string) {
+    deleteDebtLine(@Param('id', ParseUUIDPipe) id: string, @Param('lineId') lineId: string) {
         return this.service.deleteDebtLine(id, lineId)
     }
 
     @Post(':id/bank-lines')
     @RequirePermissions(PERMISSIONS.system.openingBalancesManage)
-    createBankLine(@Param('id') id: string, @Body() dto: OpeningBankLineDto) {
+    createBankLine(@Param('id', ParseUUIDPipe) id: string, @Body() dto: OpeningBankLineDto) {
         return this.service.createBankLine(id, dto)
     }
 
     @Patch(':id/bank-lines/:lineId')
     @RequirePermissions(PERMISSIONS.system.openingBalancesManage)
-    updateBankLine(@Param('id') id: string, @Param('lineId') lineId: string, @Body() dto: OpeningBankLineDto) {
+    updateBankLine(@Param('id', ParseUUIDPipe) id: string, @Param('lineId') lineId: string, @Body() dto: OpeningBankLineDto) {
         return this.service.updateBankLine(id, lineId, dto)
     }
 
     @Delete(':id/bank-lines/:lineId')
     @RequirePermissions(PERMISSIONS.system.openingBalancesManage)
-    deleteBankLine(@Param('id') id: string, @Param('lineId') lineId: string) {
+    deleteBankLine(@Param('id', ParseUUIDPipe) id: string, @Param('lineId') lineId: string) {
         return this.service.deleteBankLine(id, lineId)
     }
 
     @Post(':id/validate')
     @RequirePermissions(PERMISSIONS.system.openingBalancesManage)
-    validate(@Param('id') id: string, @Req() req: Request) { return this.service.validate(id, actorId(req)) }
+    validate(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) { return this.service.validate(id, actorId(req)) }
 
     @Post(':id/post')
     @RequirePermissions(PERMISSIONS.system.openingBalancesPost)
-    post(@Param('id') id: string, @Req() req: Request) { return this.service.post(id, actorId(req)) }
+    post(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) { return this.service.post(id, actorId(req)) }
 
     @Post(':id/reverse')
     @RequirePermissions(PERMISSIONS.system.openingBalancesPost)
-    reverse(@Param('id') id: string, @Req() req: Request) { return this.service.reverse(id, actorId(req)) }
+    reverse(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) { return this.service.reverse(id, actorId(req)) }
 }

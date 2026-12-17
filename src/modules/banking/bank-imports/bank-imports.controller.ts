@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post } from '@nestjs/common'
+import { Body, Controller, Get, Param, Post, ParseUUIDPipe } from '@nestjs/common'
 import { BankImportsService } from './bank-imports.service'
 import { CreateBankImportDto } from './dto/create-bank-import.dto'
 
@@ -12,12 +12,12 @@ export class BankImportsController {
     }
 
     @Post(':id/process-sync')
-    processSync(@Param('id') id: string) {
+    processSync(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.processSync(id)
     }
 
     @Get(':id')
-    detail(@Param('id') id: string) {
+    detail(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.detail(id)
     }
 }

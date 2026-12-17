@@ -1,5 +1,5 @@
 // src/modules/purchases/purchase-orders/purchase-orders.controller.ts
-import { Body, Controller, Get, NotFoundException, Param, Patch, Post, Query, Req, Res, UseGuards } from '@nestjs/common'
+import { Body, Controller, Get, NotFoundException, Param, Patch, Post, Query, Req, Res, UseGuards, ParseUUIDPipe } from '@nestjs/common'
 import type { Request, Response } from 'express'
 import path from 'path'
 import { PurchaseOrdersService } from './purchase-orders.service'
@@ -37,7 +37,7 @@ export class PurchaseOrdersController {
     }
 
     @Get('payment-requests/:requestId/print')
-    async printPaymentRequest(@Param('requestId') requestId: string, @Res() res: Response) {
+    async printPaymentRequest(@Param('requestId', ParseUUIDPipe) requestId: string, @Res() res: Response) {
         const pdfBuffer = await this.service.printPaymentRequestByRequestId(requestId)
         res.setHeader('Content-Type', 'application/pdf')
         res.setHeader('Content-Disposition', `inline; filename="payment-request-${requestId}.pdf"`)
@@ -45,7 +45,7 @@ export class PurchaseOrdersController {
     }
 
     @Get(':id')
-    detail(@Param('id') id: string) {
+    detail(@Param('id', ParseUUIDPipe) id: string) {
         return this.service.detail(id)
     }
 
@@ -55,42 +55,42 @@ export class PurchaseOrdersController {
     }
 
     @Patch(':id')
-    updateDraft(@Param('id') id: string, @Body() dto: CreatePurchaseOrderDto) {
+    updateDraft(@Param('id', ParseUUIDPipe) id: string, @Body() dto: CreatePurchaseOrderDto) {
         return this.service.updateDraft(id, dto)
     }
 
     @Patch(':id/actual-received')
     updateActualReceived(
-        @Param('id') id: string,
+        @Param('id', ParseUUIDPipe) id: string,
         @Body() body: { lines: Array<{ purchaseOrderLineId: string; actualReceivedQty: number }> },
     ) {
         return this.service.updateActualReceived(id, body?.lines ?? [])
     }
 
     @Post(':id/approve')
-    approve(@Param('id') id: string, @Body() _dto: ApprovePurchaseOrderDto, @Req() req: Request) {
+    approve(@Param('id', ParseUUIDPipe) id: string, @Body() _dto: ApprovePurchaseOrderDto, @Req() req: Request) {
         return this.service.approve(id, (req as any).user?.id)
     }
 
     @Post(':id/cancel')
-    cancel(@Param('id') id: string, @Req() req: Request) {
+    cancel(@Param('id', ParseUUIDPipe) id: string, @Req() req: Request) {
         return this.service.cancel(id, (req as any).user?.id)
     }
 
     /** Xem trước đơn đặt hàng theo mẫu của NCC (không lưu). */
     @Post(':id/print-preview')
-    printPreview(@Param('id') id: string, @Body() dto: OrderTemplatePrintDto) {
+    printPreview(@Param('id', ParseUUIDPipe) id: string, @Body() dto: OrderTemplatePrintDto) {
         return this.service.printPreview(id, dto)
     }
 
     /** Lưu mẫu + câu chữ cho bản in đơn đặt hàng. */
     @Patch(':id/print-content')
-    savePrintContent(@Param('id') id: string, @Body() dto: OrderTemplatePrintDto) {
+    savePrintContent(@Param('id', ParseUUIDPipe) id: string, @Body() dto: OrderTemplatePrintDto) {
         return this.service.savePrintContent(id, dto)
     }
 
     @Get(':id/print')
-    async printSingle(@Param('id') id: string, @Res() res: Response) {
+    async printSingle(@Param('id', ParseUUIDPipe) id: string, @Res() res: Response) {
         const pdfBuffer = await this.service.generateSinglePrintPdf(id)
 
         res.setHeader('Content-Type', 'application/pdf')
