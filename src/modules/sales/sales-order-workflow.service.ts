@@ -1,3 +1,4 @@
+import { pricingMomentOf } from 'src/common/utils/date.utils'
 import { BadRequestException, HttpException, Injectable, Logger, NotFoundException } from '@nestjs/common'
 import { SalesQuotaService } from './sales-quota.service'
 import {
@@ -1015,8 +1016,9 @@ export class SalesOrderWorkflowService {
      * Áp CK gốc theo bảng chiết khấu công bố có hiệu lực vào ngày đơn, cho các đơn nháp
      * đã chọn. CK điều chỉnh Sale đã nhập giữ nguyên.
      *
-     * Mốc tra bảng là cuối ngày đơn (giờ VN), nhưng không quá hiện tại: đơn nhập cho ngày
-     * mai thì lấy bảng đang áp dụng, sang ngày mai bấm lại sẽ lấy bảng mới của ngày đó.
+     * Mốc tra bảng giống form nhập đơn và bước gửi duyệt: đơn của hôm nay tra tại lúc bấm,
+     * đơn ngày khác tra tại 00:00 đầu ngày đơn (giờ VN). CK riêng cho khách không nằm ở đây
+     * mà ở CKDC (người duyệt chỉnh trên hàng đợi duyệt).
      *
      * Dòng không tra được CK (bảng chưa có kho × mặt hàng đó) hoặc CK cuối không hợp lệ thì
      * để nguyên và báo lại, không chặn các dòng khác.
@@ -1085,9 +1087,9 @@ export class SalesOrderWorkflowService {
                 skippedOrders.push(order.orderNo)
                 continue
             }
-            const dayOfOrder = new Date(order.orderDate.getTime() + 7 * 3600_000).toISOString().slice(0, 10)
-            const endOfOrderDay = new Date(`${dayOfOrder}T23:59:59.999+07:00`)
-            const at = endOfOrderDay < now ? endOfOrderDay : now
+            // orderDate là cột DATE (nửa đêm UTC) nên toISOString().slice(0, 10) đúng là ngày đơn.
+            // Cùng mốc với form nhập đơn và bước gửi duyệt: hôm nay = lúc này, ngày khác = đầu ngày.
+            const at = pricingMomentOf(order.orderDate.toISOString().slice(0, 10), now)
 
             const pairs = order.lines.flatMap((line) =>
                 warehousesOfLine(line).map((warehouseId) => ({ warehouseId, productId: line.productId })),

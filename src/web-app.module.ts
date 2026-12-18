@@ -1,3 +1,5 @@
+import { InputWebModule } from './modules/purchases/input-invoices/input.module'
+import { OutputWebModule } from './modules/sales/output-invoices/output.module'
 import { Module } from '@nestjs/common'
 import { ServeStaticModule } from '@nestjs/serve-static'
 import { join } from 'path'
@@ -104,6 +106,8 @@ import { ArchiveModule } from './modules/archive/archive.module'
         PurchaseOrdersModule,
         GoodsReceiptsModule,
         SupplierInvoicesModule,
+        InputWebModule,
+        OutputWebModule,
         CommercialLotsModule,
         CommercialPaymentsModule,
         CommercialRetailModule,

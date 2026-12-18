@@ -155,13 +155,13 @@ describe('applyAnnouncedDiscounts', () => {
         ])
     })
 
-    it('tra bảng ở cuối ngày đơn khi ngày đơn đã qua', async () => {
+    it('tra bảng ở đầu ngày đơn (giờ VN) khi ngày đơn đã qua', async () => {
         const { discounts, workflow } = setup(
             [order({ orderDate: new Date('2026-01-05T00:00:00.000Z') })],
             new Map(),
         )
         await workflow.applyAnnouncedDiscounts(['o1'], actor)
-        expect(discounts.resolveDiscounts.mock.calls[0][1].toISOString()).toBe('2026-01-05T16:59:59.999Z')
+        expect(discounts.resolveDiscounts.mock.calls[0][1].toISOString()).toBe('2026-01-04T17:00:00.000Z')
     })
 
     it('bỏ qua đơn không còn là nháp, kể cả khi vừa bị gửi duyệt giữa chừng', async () => {

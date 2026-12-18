@@ -15,6 +15,8 @@ import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { PurchaseTermCostLayerService } from 'src/modules/purchases/purchase-term/purchase-term-cost-layer.service'
 import { salesLineNetAmount } from './sales-order-amount'
 import { startOfToday } from './receivables.service'
+import { SalesDiscountService } from './sales-discount.service'
+import { pricingMomentOf } from 'src/common/utils/date.utils'
 
 export type SalesCheckViolation = {
     approvalType: SalesApprovalType
@@ -62,6 +64,7 @@ export class SalesOrderChecksService {
         private readonly costLayers: PurchaseTermCostLayerService,
         private readonly contractTerms: ContractTermsService,
         private readonly quotas: SalesQuotaService,
+        private readonly discounts: SalesDiscountService,
     ) {}
 
     /**
@@ -192,6 +195,8 @@ export class SalesOrderChecksService {
                                         status: MasterStatus.ACTIVE,
                                         isOperationalWarehouse: true,
                                     },
+                                    // Cùng thứ tự với form nhập đơn khi tra CK theo khu vực.
+                                    orderBy: { code: 'asc' },
                                     select: {
                                         id: true,
                                         legalEntityId: true,
@@ -302,6 +307,38 @@ export class SalesOrderChecksService {
                 }
             }
         }
+        // CK gốc phải đúng bảng chiết khấu đã công bố tại ngày đơn (cùng mốc với form nhập đơn:
+        // hôm nay = lúc gửi, ngày khác = đầu ngày). Phần lệch có chủ ý phải nằm ở CKDC để người
+        // duyệt nhìn ra; CK gốc lệch bảng thường là đơn lập lùi ngày nhưng lấy nhầm bảng mới.
+        const orderDayKey = orderDate.toISOString().slice(0, 10)
+        const warehousesOfLine = (line: (typeof order.lines)[number]) => {
+            const direct = line.receivingWarehouseId ?? line.issueWarehouseId
+            return direct ? [direct] : (line.receivingWarehouseArea?.warehouses ?? []).map((warehouse) => warehouse.id)
+        }
+        const announced = await this.discounts.resolveDiscounts(
+            order.lines.flatMap((line) => warehousesOfLine(line).map((warehouseId) => ({ warehouseId, productId: line.productId }))),
+            pricingMomentOf(orderDayKey),
+            db,
+        )
+        for (const line of order.lines) {
+            const expected = warehousesOfLine(line)
+                .map((warehouseId) => announced.get(`${warehouseId}:${line.productId}`))
+                .find((value) => value != null)
+            if (expected == null || expected.equals(line.discountBaseAmount)) continue
+            violations.push({
+                approvalType: SalesApprovalType.PRICE,
+                code: 'DISCOUNT_BASE_MISMATCH',
+                message: `Dòng ${line.lineNo} (${line.product.name}): CK ${line.discountBaseAmount.toString()} khác bảng chiết khấu tại ngày đơn ${orderDayKey.split('-').reverse().join('/')} (${expected.toString()}). Dùng "Áp chiết khấu đã thông báo", phần chênh có chủ ý thì ghi vào CKDC.`,
+                detail: {
+                    lineNo: line.lineNo,
+                    productId: line.productId,
+                    discountBaseAmount: line.discountBaseAmount.toString(),
+                    announcedDiscount: expected.toString(),
+                    orderDate: orderDayKey,
+                },
+            })
+        }
+
         const maxDiscountEnv = process.env.SALES_MAX_LINE_DISCOUNT
         if (maxDiscountEnv) {
             const maxDiscount = new Prisma.Decimal(maxDiscountEnv)

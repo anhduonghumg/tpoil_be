@@ -124,6 +124,23 @@ describe('MISA cổng mới: trạng thái, xem hóa đơn, phát hành chưa r�
         return { misa, call }
     }
 
+    it.each([
+        { ok: false, raw: { Success: true, Data: [] } },
+        { ok: true, raw: { Success: false, ErrorCode: 'DENIED', Data: [] } },
+        { ok: true, raw: { Success: true, Data: 'not json' } },
+        { ok: true, raw: { Success: true, Data: [{ RefID: 'OTHER', InvNo: '123' }] } },
+        { ok: true, raw: { Success: true, Data: [{ StatusCode: 1 }] } },
+        { ok: true, raw: { Success: true, Data: [{ StatusCode: 1, InvNo: '123', IsDelete: true }] } },
+    ])('never interprets an inconclusive response as permission to resend', async (response) => {
+        const { misa, call } = client()
+        call.mockResolvedValue(response)
+        await expect(misa.getStatus('HD01')).rejects.toThrow('Chưa xác minh')
+    })
+    it('checks the provider before any status call', async () => {
+        const { misa, call } = client()
+        await expect(misa.getStatus('HD01', 'other-provider')).rejects.toThrow('Cấu hình MISA')
+        expect(call).not.toHaveBeenCalled()
+    })
     it('StatusCode 0 là đang xử lý, chưa coi là đã phát hành', async () => {
         const { misa, call } = client()
         call.mockResolvedValue({ ok: true, raw: { Success: true, Data: [{ RefID: 'HD01', StatusCode: 0, InvNo: null }] } })

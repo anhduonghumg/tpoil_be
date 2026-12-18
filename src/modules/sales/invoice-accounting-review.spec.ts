@@ -55,9 +55,31 @@ describe('Invoice accounting change review is independent from issuance', () => 
         expect(service.buildDraft).not.toHaveBeenCalled()
         await expect(service.createDraft({ salesOrderId: 'source', requestId: 'different' }, { userId: 'accountant' })).rejects.toThrow('đã có hóa đơn')
     })
+    it.each([
+        ['SUCCESS', null, false, false],
+        ['STARTED', null, false, false],
+        ['FAILED', 'HasReplacementInvoice', false, false],
+        ['FAILED', 'AdjustReplaceReasonCode', true, false],
+        ['SUCCESS', null, false, true],
+    ] as const)('retry %s %s processing=%s issued=%s never publishes again', async (status, errorCode, processing, published) => {
+        const { service, prisma } = setup()
+        const provider = { misaEnvironment: 'TEST', misaMock: false, misaProviderKey: 'provider' }
+        service.misa = { publicationContext: jest.fn().mockResolvedValue(provider), maskPayload: (v: unknown) => v, getStatus: jest.fn().mockResolvedValue({processing, published}), publish: jest.fn() }
+        prisma.salesInvoice = { findUnique: jest.fn().mockResolvedValue({ ...provider, id: 'invoice', version: 2, status: 'ISSUE_FAILED', documentType: 'ORIGINAL', invoiceNoInternal: 'HD01' }), updateMany: jest.fn().mockResolvedValue({ count: 1 }) }
+        prisma.salesInvoiceIssuance = { count: jest.fn().mockResolvedValue(1), findMany: jest.fn().mockResolvedValue([{status, errorCode, httpStatus: 200}]), create: jest.fn().mockResolvedValue({id:'log'}), update: jest.fn() }
+        jest.spyOn(service, 'confirmDayTradePurchaseInvoice').mockResolvedValue(undefined)
+        jest.spyOn(service, 'markFailed').mockResolvedValue(undefined)
+        jest.spyOn(service, 'recordIssued').mockResolvedValue('recovered')
+        const result = service.issue('invoice', {userId:'accountant'})
+        if (published) await expect(result).resolves.toBe('recovered')
+        else await expect(result).rejects.toMatchObject({ response: { code: processing ? 'MISA_STILL_PROCESSING' : 'MISA_VERIFY_PREVIOUS' } })
+        expect(service.misa.getStatus).toHaveBeenCalledWith('HD01', 'provider')
+        expect(service.misa.publish).not.toHaveBeenCalled()
+    })
     it('claims issuance atomically to stop concurrent publish requests; review status is never a gate', async () => {
         const { service, prisma } = setup()
         prisma.salesInvoice = { findUnique: jest.fn().mockResolvedValue({ id: 'invoice', version: 1, status: SalesInvoiceStatus.DRAFT, documentType: SalesInvoiceDocumentType.ORIGINAL, invoiceNoInternal: 'HD01' }), updateMany: jest.fn().mockResolvedValue({ count: 0 }) }
+        service.misa.publicationContext = jest.fn().mockResolvedValue({ misaEnvironment: 'TEST', misaMock: false, misaProviderKey: 'test' })
         prisma.salesInvoiceIssuance = { count: jest.fn().mockResolvedValue(0) }
         jest.spyOn(service, 'confirmDayTradePurchaseInvoice').mockResolvedValue(undefined)
         await expect(service.issue('invoice', { userId: 'accountant' })).rejects.toThrow('đang được phát hành')

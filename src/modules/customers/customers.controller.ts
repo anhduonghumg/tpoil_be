@@ -2,6 +2,7 @@ import { Controller, Get, Post, Patch, Delete, Param, Body, Query, Req, UseInter
 import { CustomerListQueryDto } from './dto/customer-list-query.dto'
 import { CreateCustomerDto } from './dto/create-customer.dto'
 import { UpdateCustomerDto } from './dto/update-customer.dto'
+import { BulkUpdateCustomersDto } from './dto/bulk-update-customers.dto'
 import { paged, success } from 'src/common/http/http.response.util'
 import { ModuleName } from 'src/common/decorators/module-name.decorator'
 import { AuditInterceptor } from 'src/audit/audit.interceptor'
@@ -44,6 +45,13 @@ export class CustomersController {
     async create(@Body() dto: CreateCustomerDto, @Req() req: Request) {
         const rs = await this.customersService.create(dto, ((req as any).session?.auth?.userId as string | undefined) ?? null)
         return success(rs, 'Created', 201, getReqId(req))
+    }
+
+    /** Sửa nhiều đối tác: Phân loại thương nhân và Phụ trách & Quản lý. Lỗi một đối tác thì không đối tác nào bị đổi. */
+    @Post('bulk-update')
+    async bulkUpdate(@Body() dto: BulkUpdateCustomersDto, @Req() req: Request) {
+        const rs = await this.customersService.bulkUpdate(dto, ((req as any).session?.auth?.userId as string | undefined) ?? null)
+        return success(rs, 'Updated', 200, getReqId(req))
     }
 
     @Get('select')

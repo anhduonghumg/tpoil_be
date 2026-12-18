@@ -1,4 +1,5 @@
 import {
+    BadRequestException,
     Body,
     Controller,
     Delete,
@@ -12,6 +13,7 @@ import {
     ParseUUIDPipe,
 } from '@nestjs/common'
 import type { Request } from 'express'
+import { pricingMomentOf } from 'src/common/utils/date.utils'
 import { LoggedInGuard } from 'src/modules/auth/guards/logged-in.guard'
 import { PermissionsGuard } from 'src/common/auth/permissions.guard'
 import { RequirePermissions } from 'src/common/auth/permissions.decorator'
@@ -47,11 +49,15 @@ export class SalesDiscountController {
         return this.service.list(query)
     }
     
-    /** Bảng đang áp dụng ngay lúc này — dùng cho màn tạo đơn. */
+    /**
+     * Bảng đang áp dụng — dùng cho màn tạo đơn. Có `onDate` (ngày đơn, YYYY-MM-DD) thì lấy bảng
+     * hiệu lực tại mốc tra của ngày đó (hôm nay = lúc này, ngày khác = 00:00 đầu ngày).
+     */
     @Get('current')
     @RequirePermissions(PERMISSIONS.sales.discountManage, PERMISSIONS.sales.view)
-    async current() {
-        const board = await this.service.effectiveBoardAt()
+    async current(@Query('onDate') onDate?: string) {
+        if (onDate && !/^\d{4}-\d{2}-\d{2}$/.test(onDate)) throw new BadRequestException('onDate phải có dạng YYYY-MM-DD')
+        const board = await this.service.effectiveBoardAt(onDate ? pricingMomentOf(onDate) : new Date())
         return board ? this.service.detail(board.id) : null
     }
 

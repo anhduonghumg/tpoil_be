@@ -1,4 +1,5 @@
-import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common'
+import { assertSourceCurrent } from '../input-invoices/input-source'
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException, Optional } from '@nestjs/common'
 import { SalesOrderWorkflowService } from 'src/modules/sales/sales-order-workflow.service'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import { GoodsReceiptPostingService } from '../../inventory/goods-receipt-posting.service'
@@ -323,53 +324,55 @@ export class SupplierInvoicesService {
     }
 
     async create(dto: CreateSupplierInvoiceDto) {
-        const invoiceId = await this.prisma.$transaction(async (tx) => {
-            const supplier = await tx.party.findUnique({
-                where: { id: dto.supplierCustomerId },
-                select: {
-                    id: true,
-                    roles: { where: { role: PartyRoleType.SUPPLIER, validTo: null }, select: { id: true } },
-                },
-            })
-            if (!supplier) throw new BadRequestException('SUPPLIER_NOT_FOUND')
-            if (!supplier.roles.length) throw new BadRequestException('NOT_SUPPLIER')
+        const invoice = await this.prisma.$transaction(tx => this.createInTransaction(tx, dto, false))
+        return this.detail(invoice.id)
+    }
 
-            const { preparedLines, legalEntityId, totalAmount } = await this.prepareLines(tx, {
-                supplierCustomerId: dto.supplierCustomerId,
-                purchaseOrderId: dto.purchaseOrderId ?? null,
-                lines: dto.lines,
-            })
-            await this.assertNotDuplicate(tx, {
+    async createInTransaction(tx: Prisma.TransactionClient, dto: CreateSupplierInvoiceDto, fromMisa: boolean) {
+        const supplier = await tx.party.findUnique({
+            where: { id: dto.supplierCustomerId },
+            select: {
+                id: true,
+                roles: { where: { role: PartyRoleType.SUPPLIER, validTo: null }, select: { id: true } },
+            },
+        })
+        if (!supplier) throw new BadRequestException('SUPPLIER_NOT_FOUND')
+        if (!supplier.roles.length) throw new BadRequestException('NOT_SUPPLIER')
+
+        const { preparedLines, legalEntityId, totalAmount } = await this.prepareLines(tx, {
+            supplierCustomerId: dto.supplierCustomerId,
+            purchaseOrderId: dto.purchaseOrderId ?? null,
+            lines: dto.lines,
+        })
+        await this.assertNotDuplicate(tx, {
+            legalEntityId,
+            supplierCustomerId: dto.supplierCustomerId,
+            invoiceNo: dto.invoiceNo,
+            invoiceSymbol: dto.invoiceSymbol,
+        })
+
+        const invoice = await tx.supplierInvoice.create({
+            data: {
                 legalEntityId,
                 supplierCustomerId: dto.supplierCustomerId,
-                invoiceNo: dto.invoiceNo,
-                invoiceSymbol: dto.invoiceSymbol,
-            })
-
-            const invoice = await tx.supplierInvoice.create({
-                data: {
-                    legalEntityId,
-                    supplierCustomerId: dto.supplierCustomerId,
-                    purchaseOrderId: dto.purchaseOrderId ?? null,
-                    invoiceNo: dto.invoiceNo.trim(),
-                    invoiceSymbol: dto.invoiceSymbol?.trim() || '',
-                    invoiceTemplate: dto.invoiceTemplate?.trim() || null,
-                    invoiceDate: new Date(dto.invoiceDate),
-                    totalAmount,
-                    note: dto.note?.trim() || null,
-                    sourceFileId: dto.sourceFileId ?? null,
-                    sourceFileUrl: dto.sourceFileUrl ?? null,
-                    sourceFileName: dto.sourceFileName ?? null,
-                    sourceFileChecksum: dto.sourceFileChecksum ?? null,
-                    lines: { create: preparedLines },
-                },
-                include: { lines: true },
-            })
-            // A received lot invoice is immediately visible in business/accounting inventory.
-            await this.postCommercialLotInvoice(tx, invoice)
-            return invoice.id
+                purchaseOrderId: dto.purchaseOrderId ?? null,
+                invoiceNo: dto.invoiceNo.trim(),
+                invoiceSymbol: dto.invoiceSymbol?.trim() || '',
+                invoiceTemplate: dto.invoiceTemplate?.trim() || null,
+                invoiceDate: new Date(dto.invoiceDate),
+                totalAmount,
+                note: dto.note?.trim() || null,
+                sourceFileId: dto.sourceFileId ?? null,
+                sourceFileUrl: dto.sourceFileUrl ?? null,
+                sourceFileName: dto.sourceFileName ?? null,
+                sourceFileChecksum: dto.sourceFileChecksum ?? null,
+                lines: { create: preparedLines },
+            },
+            include: { lines: true },
         })
-        return this.detail(invoiceId)
+        // Imported MISA drafts allocate inventory only on explicit posting.
+        if (!fromMisa) await this.postCommercialLotInvoice(tx, invoice)
+        return invoice
     }
 
     /**
@@ -607,6 +610,7 @@ export class SupplierInvoicesService {
             where: { id },
             include: {
                 supplier: true,
+                inputDraft: { select: { inputId: true } },
                 legalEntity: true,
                 purchaseOrder: true,
                 paymentRequests: { select: { id: true, requestNo: true, status: true } },
@@ -759,12 +763,13 @@ export class SupplierInvoicesService {
         }
     }
 
-    async post(id: string, payload?: { note?: string }, actorId?: string | null) {
+    async post(id: string, payload?: { note?: string }, actorId?: string | null, canPostMisa = false) {
         await this.prisma.$transaction(async (tx) => {
             const inv = await tx.supplierInvoice.findUnique({
                 where: { id },
                 include: {
                     lines: { include: { receiptLine: true } },
+                    inputDraft: true,
                     openItem: true,
                     purchaseOrder: {
                         select: { id: true, orderNo: true, orderType: true, createdById: true },
@@ -775,6 +780,10 @@ export class SupplierInvoicesService {
             if (inv.status === SupplierInvoiceStatus.POSTED && inv.openItem) return
             if (inv.status !== SupplierInvoiceStatus.DRAFT) throw new BadRequestException('INVOICE_NOT_DRAFT')
 
+            if (inv.inputDraft) {
+                if (!canPostMisa) throw new ForbiddenException('Cần quyền cập nhật đơn mua và xem hóa đơn đầu vào để ghi sổ nháp MISA.')
+                await assertSourceCurrent(tx, inv.inputDraft)
+            }
             const now = new Date()
             const updated = await tx.supplierInvoice.updateMany({
                 where: { id, status: SupplierInvoiceStatus.DRAFT, version: inv.version },
@@ -902,6 +911,7 @@ export class SupplierInvoicesService {
             where: { id },
             include: {
                 lines: { include: { commercialLotAllocation: true } },
+                inputDraft: true,
                 openItem: true,
                 paymentRequests: { select: { id: true, requestNo: true, status: true } },
             },
@@ -958,6 +968,7 @@ export class SupplierInvoicesService {
     async update(id: string, dto: UpdateSupplierInvoiceDto) {
         await this.prisma.$transaction(async (tx) => {
             const inv = await this.loadEditable(tx, id)
+            if (inv.inputDraft) throw new BadRequestException('Bản nháp lấy từ MISA được giữ nguyên. Muốn thay đổi, hãy xóa nháp và chọn lại hóa đơn.')
             const released = await this.releaseLotAllocations(tx, inv.lines)
             await tx.supplierInvoiceLine.deleteMany({ where: { invoiceId: id } })
 

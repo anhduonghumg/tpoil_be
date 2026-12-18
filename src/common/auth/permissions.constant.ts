@@ -70,6 +70,8 @@ export const PERMISSIONS = {
         delete: 'banking.delete',
     },
     purchases: {
+        inputView: 'purchases.input.view',
+        inputSync: 'purchases.input.sync',
         view: 'purchases.view',
         create: 'purchases.create',
         update: 'purchases.update',

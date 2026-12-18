@@ -1,3 +1,5 @@
+import { OutputWorkerModule } from './modules/sales/output-invoices/output.module'
+import { InputWorkerModule } from './modules/purchases/input-invoices/input.module'
 import { Module } from '@nestjs/common'
 import { SalesInvoicesWorkerModule } from './modules/sales/sales-invoices.worker.module'
 import { PrismaModule } from './infra/prisma/prisma.module'
@@ -32,6 +34,8 @@ import { BackupsWorkerModule } from './modules/backups/backups.worker.module'
         MailModule,
         ContractsModule,
         SupplierInvoicesWorkerModule,
+        InputWorkerModule,
+        OutputWorkerModule,
 
         BackgroundJobsModule,
         JobArtifactsModule,

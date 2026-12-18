@@ -132,6 +132,19 @@ const detailInclude = Prisma.validator<Prisma.SalesInvoiceInclude>()({
         },
     },
     salesOrderAdjustment: { select: { id: true, adjustmentNo: true, reason: true } },
+    // Bản trên CQT lấy về qua MISA meInvoice Bot (màn Hóa đơn đầu ra), nếu đã khớp.
+    cqt: {
+        select: {
+            id: true,
+            status: true,
+            match: true,
+            attention: true,
+            cqtCode: true,
+            sourceStatus: true,
+            discrepancies: true,
+            matchedAt: true,
+        },
+    },
 })
 
 type InvoiceDraftLine = {
@@ -2391,6 +2404,7 @@ export class SalesInvoicesService {
                         misaInvoiceNo: true,
                         misaTemplateNo: true,
                         misaSerial: true,
+                        misaEnvironment: true, misaMock: true,
                         invoiceDate: true,
                         issuedAt: true,
                     },
@@ -2406,6 +2420,11 @@ export class SalesInvoicesService {
             })
         }
 
+        const provider = await this.misa.publicationContext()
+        if ((dto.expectedProviderFingerprint && dto.expectedProviderFingerprint !== provider.misaProviderKey) ||
+            (invoice.misaProviderKey && invoice.misaProviderKey !== provider.misaProviderKey)) {
+            throw new ConflictException('Tài khoản, môi trường hoặc ký hiệu MISA đã đổi. Chưa gửi hóa đơn. Kiểm tra cấu hình phát hành.')
+        }
         // Kiểm trước khi động vào MISA: đã gửi đi rồi thì không rút lại được nữa.
         let adjustmentReference: MisaAdjustmentReference | undefined
         if (invoice.documentType !== SalesInvoiceDocumentType.ORIGINAL) {
@@ -2415,6 +2434,9 @@ export class SalesInvoicesService {
                     code: 'SALES_INVOICE_ORIGINAL_NOT_ISSUED',
                     message: 'Hóa đơn gốc không còn ở trạng thái đã phát hành — không phát hành điều chỉnh / thay thế được.',
                 })
+            }
+            if (original.misaEnvironment && (original.misaEnvironment !== provider.misaEnvironment || original.misaMock !== provider.misaMock)) {
+                throw new ConflictException('Hóa đơn gốc thuộc môi trường MISA khác. Chưa gửi điều chỉnh hoặc thay thế.')
             }
             if (invoice.adjustmentDirection === 'DECREASE') {
                 await this.assertCreditFits(this.prisma, original.id, invoice.grandTotal)
@@ -2437,12 +2459,16 @@ export class SalesInvoicesService {
             })) + 1
         const transactionKey = invoice.invoiceNoInternal
 
+        const previous = attempt > 1 ? await this.prisma.salesInvoiceIssuance.findMany({
+            where: { salesInvoiceId: invoiceId, action: 'PUBLISH' },
+            select: { status: true, errorCode: true, httpStatus: true },
+        }) : []
         const claim = await this.prisma.salesInvoice.updateMany({
             where: { id: invoiceId, version: invoice.version, OR: [
                 { status: { in: [SalesInvoiceStatus.DRAFT, SalesInvoiceStatus.ISSUE_FAILED] } },
                 { status: SalesInvoiceStatus.PENDING_ISSUE, updatedAt: { lt: new Date(Date.now() - 5 * 60_000) } },
             ] },
-            data: { status: SalesInvoiceStatus.PENDING_ISSUE, version: { increment: 1 } },
+            data: { ...provider, status: SalesInvoiceStatus.PENDING_ISSUE, version: { increment: 1 } },
         })
         if (claim.count !== 1) throw new ConflictException({ code: 'INVOICE_ISSUE_IN_PROGRESS', message: 'Hóa đơn đang được phát hành hoặc đã thay đổi. Tải lại trạng thái trước khi thử tiếp.' })
 
@@ -2459,7 +2485,7 @@ export class SalesInvoicesService {
             })
             let known
             try {
-                known = await this.misa.getStatus(transactionKey)
+                known = await this.misa.getStatus(transactionKey, provider.misaProviderKey)
             } catch (error) {
                 // MISA unreachable: leave the invoice failed and say so, never publish blind.
                 const message = error instanceof Error ? error.message : String(error)
@@ -2485,9 +2511,18 @@ export class SalesInvoicesService {
             if (known.published) {
                 return this.recordIssued(invoiceId, known, actor, 'RECOVERED')
             }
+            // An empty status response cannot disprove an earlier successful or uncertain publication.
+            if (known.processing || !previous.length || previous.some(unresolvedPublish)) {
+                const message = known.processing
+                    ? 'MISA đang xử lý. Chưa gửi lại hóa đơn. Hãy kiểm tra trạng thái sau.'
+                    : 'Lần gửi trước có thể đã phát hành. Hệ thống chỉ tra cứu, không gửi lại. Kiểm tra RefID ' + transactionKey + ' trên meInvoice.'
+                const code = known.processing ? 'MISA_STILL_PROCESSING' : 'MISA_VERIFY_PREVIOUS'
+                await this.markFailed(invoiceId, code, message, actor)
+                throw new ConflictException({ code, message })
+            }
         }
 
-        const request = { ...this.misaRequestFor(invoice), adjustment: adjustmentReference, expectedProviderFingerprint: dto.expectedProviderFingerprint }
+        const request = { ...this.misaRequestFor(invoice), adjustment: adjustmentReference, expectedProviderFingerprint: provider.misaProviderKey }
 
         // Log before the call so a crash mid-flight is visible in the audit trail.
         const log = await this.prisma.salesInvoiceIssuance.create({
@@ -2845,7 +2880,7 @@ export class SalesInvoicesService {
                 select: { invoiceNoInternal: true, version: true, buyerName: true },
             })
             await tx.salesInvoice.update({
-                where: { id: invoiceId },
+                where: { id: invoiceId, status: SalesInvoiceStatus.PENDING_ISSUE },
                 data: { status: SalesInvoiceStatus.ISSUE_FAILED, version: { increment: 1 } },
             })
             await this.events.record(tx, {
@@ -2910,6 +2945,13 @@ export class SalesInvoicesService {
             })
         }
 
+        if (invoice.status === SalesInvoiceStatus.PENDING_ISSUE) throw new ConflictException('Đang phát hành, chưa thể hủy hóa đơn.')
+        if (invoice.status === SalesInvoiceStatus.ISSUE_FAILED) {
+            const attempts = await this.prisma.salesInvoiceIssuance.findMany({
+                where: { salesInvoiceId: invoiceId, action: 'PUBLISH' }, select: { status: true, errorCode: true, httpStatus: true },
+            })
+            if (attempts.some(unresolvedPublish)) throw new ConflictException('Chưa xác định kết quả trên MISA. Kiểm tra lại trước khi hủy.')
+        }
         // Kiểm trước khi gọi MISA hủy — hủy bên MISA rồi mới phát hiện thì không quay lại được.
         const liveCorrection = await this.prisma.salesInvoice.findFirst({
             where: { originalInvoiceId: invoiceId, status: { not: SalesInvoiceStatus.CANCELLED } },
@@ -2935,7 +2977,7 @@ export class SalesInvoicesService {
 
         await this.prisma.$transaction(async (tx) => {
             await tx.salesInvoice.update({
-                where: { id: invoiceId },
+                where: { id: invoiceId, version: invoice.version, status: invoice.status },
                 data: {
                     status: SalesInvoiceStatus.CANCELLED,
                     cancelledAt: new Date(),
@@ -3065,6 +3107,7 @@ export class SalesInvoicesService {
                             salesOrder: { select: { id: true, orderNo: true, orderDate: true } },
                         },
                     },
+                    cqt: { select: { id: true, match: true, attention: true, status: true, cqtCode: true } },
                     lines: {
                         orderBy: { lineNo: 'asc' },
                         // qty/unitPrice để danh sách hiện được cột số lượng và đơn giá
@@ -3453,8 +3496,15 @@ export class SalesInvoicesService {
             include: detailInclude,
         })
         if (!invoice) throw new NotFoundException('SALES_INVOICE_NOT_FOUND')
+        // Đã đồng bộ hóa đơn đầu ra tới đâu: chưa có bản CQT mà đã quá mốc này thì là đáng ngờ.
+        const cqtSync = await this.prisma.inputInvoiceConnection.findFirst({
+            where: { legalEntityId: invoice.legalEntityId, active: true, environment: 'PRODUCTION', fromDate: { lte: invoice.invoiceDate.toISOString().slice(0, 10) } },
+            orderBy: { lastOutSync: { sort: 'desc', nulls: 'last' } },
+            select: { lastOutSync: true },
+        })
         return {
             ...invoice,
+            cqtSyncedAt: invoice.misaEnvironment === 'PRODUCTION' && invoice.misaMock === false ? cqtSync?.lastOutSync ?? null : null,
             accountingChange: await this.accountingChangeHistory(this.prisma, id),
             correction: await this.correctionOptions(invoice),
         }
@@ -3548,4 +3598,12 @@ export class SalesInvoicesService {
             lines: basis,
         }
     }
+}
+
+export function unresolvedPublish(log: { status: string; errorCode: string | null; httpStatus: number | null }) {
+    if (log.status !== 'FAILED' || !log.errorCode) return true
+    if (['MISA_PROVIDER_CHANGED', 'MISA_ADJUSTMENT_NOT_VERIFIED'].includes(log.errorCode)) return false
+    return !log.httpStatus || log.httpStatus >= 500 || log.errorCode.startsWith('HTTP_') ||
+        ['MISA_NO_INVOICE_NUMBER', 'MISA_NOT_PUBLISHED', 'MISA_STILL_PROCESSING', 'InvoiceDuplicated',
+            'DuplicateInvoiceRefID', 'HasReplacementInvoice'].includes(log.errorCode)
 }

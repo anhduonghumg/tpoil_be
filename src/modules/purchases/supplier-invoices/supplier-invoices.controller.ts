@@ -70,7 +70,12 @@ export class SupplierInvoicesController {
 
     @Post(':id/post')
     post(@Param('id', ParseUUIDPipe) id: string, @Body() dto: PostSupplierInvoiceDto, @Req() req: Request) {
-        return this.service.post(id, dto, (req as any).user?.id)
+        const permissions = new Set<string>((req.session as any)?.auth?.permissions ?? [])
+        const canPostMisa = permissions.has(PERMISSIONS.system.rbacAdmin) || (
+            permissions.has(PERMISSIONS.purchases.update) && permissions.has(PERMISSIONS.purchases.view) &&
+            (permissions.has(PERMISSIONS.purchases.inputView) || permissions.has(PERMISSIONS.purchases.inputSync))
+        )
+        return this.service.post(id, dto, (req as any).user?.id, canPostMisa)
     }
 
     /** Bỏ ghi sổ để sửa lại hóa đơn. */

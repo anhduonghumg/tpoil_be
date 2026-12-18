@@ -26,6 +26,7 @@ const ACTIVE_OPTS = { true: 'Đang dùng', false: 'Ngừng dùng' }
 const str = (v: unknown) => (v === null || v === undefined || typeof v === 'object' ? null : String(v))
 
 export const AUDIT_ENTITIES: Record<string, AuditEntityDef> = {
+    INPUT_INVOICE: { label: 'Hóa đơn đầu vào', fields: {} },
     // ---------- Hệ thống ----------
     USER: {
         label: 'Tài khoản',

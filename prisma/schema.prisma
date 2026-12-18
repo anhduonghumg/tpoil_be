@@ -2100,13 +2100,14 @@ model Driver {
 }
 
 model Product {
-  id       String       @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
-  code     String       @unique
-  name     String
-  nameMisa String?
-  uom      QtyUom       @default(LITER)
-  status   MasterStatus @default(ACTIVE)
-  version  Int          @default(1)
+  inputAliases InputProductAlias[]
+  id           String              @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  code         String              @unique
+  name         String
+  nameMisa     String?
+  uom          QtyUom              @default(LITER)
+  status       MasterStatus        @default(ACTIVE)
+  version      Int                 @default(1)
 
   createdAt                     DateTime                        @default(now())
   updatedAt                     DateTime                        @updatedAt
@@ -2172,8 +2173,9 @@ model ProductAlias {
 // PURCHASE
 // ======================================================
 model PurchaseOrder {
-  id            String @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
-  legalEntityId String @db.Uuid
+  inputDrafts   InputInvoiceDraft[]
+  id            String              @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  legalEntityId String              @db.Uuid
   orderNo       String
 
   supplierCustomerId String      @db.Uuid
@@ -3989,7 +3991,11 @@ model SalesQuickEntryLog {
 /// enforced by partial unique indexes. Adjustments and replacements are new rows citing the
 /// original, so the legal document trail is never overwritten.
 model SalesInvoice {
-  id String @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  /// Captured when claiming the first publish. Legacy rows have no verifiable environment.
+  misaEnvironment InvoiceEnvironment?
+  misaMock        Boolean?
+  misaProviderKey String?
+  id              String              @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
 
   /// Created before the first MISA call and reused as the stable transaction key, so a
   /// retry can ask MISA "did this one already go out?" instead of publishing twice.
@@ -4061,6 +4067,8 @@ model SalesInvoice {
   salesOrderAdjustment SalesOrderAdjustment?      @relation(fields: [salesOrderAdjustmentId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   lines                SalesInvoiceLine[]
   issuances            SalesInvoiceIssuance[]
+  /// Bản trên CQT (lấy về qua MISA meInvoice Bot), nếu đã khớp.
+  cqt                  OutputInvoice?
   receivableItems      ReceivableOpenItem[]
 
   @@index([customerPartyId, status, invoiceDate])
@@ -6083,11 +6091,13 @@ model MerchantType {
 }
 
 model LegalEntity {
-  id           String   @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
-  code         String   @unique
-  partyId      String   @unique @db.Uuid
-  baseCurrency String   @db.Char(3)
-  createdAt    DateTime @default(now()) @db.Timestamptz(6)
+  inputAliases            InputProductAlias[]
+  inputInvoiceConnections InputInvoiceConnection[]
+  id                      String                   @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  code                    String                   @unique
+  partyId                 String                   @unique @db.Uuid
+  baseCurrency            String                   @db.Char(3)
+  createdAt               DateTime                 @default(now()) @db.Timestamptz(6)
 
   party               Party                  @relation(fields: [partyId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   warehouses          Warehouse[]
@@ -7148,6 +7158,7 @@ model CostLayerEntry {
 }
 
 model SupplierInvoice {
+  inputDraft         InputInvoiceDraft?
   id                 String                @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
   legalEntityId      String                @db.Uuid
   supplierCustomerId String                @db.Uuid
@@ -7915,21 +7926,21 @@ model CustomerOwnerChange {
 }
 
 model ArchivePlace {
-  id       String @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  id       String          @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
   kind     String
   label    String
-  parentId String? @db.Uuid
-  parent   ArchivePlace? @relation("PlaceTree", fields: [parentId], references: [id], onDelete: Restrict)
-  children ArchivePlace[] @relation("PlaceTree")
+  parentId String?         @db.Uuid
+  parent   ArchivePlace?   @relation("PlaceTree", fields: [parentId], references: [id], onDelete: Restrict)
+  children ArchivePlace[]  @relation("PlaceTree")
   records  ArchiveRecord[]
 
   @@unique([parentId, label])
 }
 
 model ArchiveRecord {
-  id         String @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
-  placeId    String @db.Uuid
-  place      ArchivePlace @relation(fields: [placeId], references: [id], onDelete: Restrict)
+  id         String        @id @default(dbgenerated("uuid_generate_v7()")) @db.Uuid
+  placeId    String        @db.Uuid
+  place      ArchivePlace  @relation(fields: [placeId], references: [id], onDelete: Restrict)
   position   String
   title      String
   department String
@@ -7937,7 +7948,7 @@ model ArchiveRecord {
   year       Int?
   documents  Json
   links      ArchiveLink[]
-  updatedAt  DateTime @updatedAt
+  updatedAt  DateTime      @updatedAt
 
   @@unique([placeId, position])
   @@index([department, category, year])
@@ -7945,10 +7956,186 @@ model ArchiveRecord {
 
 model ArchiveLink {
   source   String
-  sourceId String @db.Uuid
-  recordId String @db.Uuid
+  sourceId String        @db.Uuid
+  recordId String        @db.Uuid
   record   ArchiveRecord @relation(fields: [recordId], references: [id], onDelete: Cascade)
 
   @@id([source, sourceId])
   @@index([recordId])
+}
+
+model InputInvoiceConnection {
+  environment   InvoiceEnvironment
+  active        Boolean            @default(false)
+  id            String             @id @default(uuid()) @db.Uuid
+  legalEntityId String             @db.Uuid
+  entity        LegalEntity        @relation(fields: [legalEntityId], references: [id])
+  taxCode       String
+  clientId      String
+  username      String
+  secureToken   String             @db.Text
+  subscriber    String
+  org           String
+  name          String
+  automatic     Boolean            @default(false)
+  lastSync      DateTime?
+  /// Mốc đồng bộ hóa đơn đầu ra, chạy độc lập với đầu vào.
+  lastOutSync   DateTime?
+  fromDate      String
+  createdAt     DateTime           @default(now())
+  updatedAt     DateTime           @updatedAt
+  invoices      InputInvoice[]
+  outputs       OutputInvoice[]
+  runs          InputInvoiceRun[]
+
+  @@unique([environment, subscriber, org])
+  @@index([legalEntityId, active])
+}
+
+model InputInvoiceRun {
+  id           String                 @id @default(uuid()) @db.Uuid
+  connectionId String                 @db.Uuid
+  connection   InputInvoiceConnection @relation(fields: [connectionId], references: [id])
+  /// IN = hóa đơn đầu vào, OUT = hóa đơn đầu ra.
+  direction    String                 @default("IN")
+  actor        String?
+  state        String                 @default("QUEUED")
+  fromDate     String
+  toDate       String
+  byDate       Boolean
+  count        Int                    @default(0)
+  error        String?
+  createdAt    DateTime               @default(now())
+  updatedAt    DateTime               @updatedAt
+
+  @@index([connectionId, createdAt])
+}
+
+model InputInvoice {
+  reviews      InputInvoiceReview[]
+  draft        InputInvoiceDraft?
+  id           String                 @id @default(uuid()) @db.Uuid
+  connectionId String                 @db.Uuid
+  connection   InputInvoiceConnection @relation(fields: [connectionId], references: [id])
+  externalId   String
+  invoiceNo    String
+  series       String
+  template     String
+  issued       DateTime               @db.Date
+  seller       String
+  sellerTax    String
+  buyerTax     String
+  currency     String
+  net          Decimal                @db.Decimal(28, 6)
+  vat          Decimal                @db.Decimal(28, 6)
+  total        Decimal                @db.Decimal(28, 6)
+  status       String
+  hasXml       Boolean
+  hasPdf       Boolean
+  search       String                 @db.Text
+  payload      Json
+  createdAt    DateTime               @default(now())
+  updatedAt    DateTime               @updatedAt
+
+  @@unique([connectionId, externalId])
+  @@index([connectionId, issued])
+  @@index([connectionId, status])
+}
+
+/// Hóa đơn đầu ra lấy từ CQT qua MISA meInvoice Bot, đối chiếu với hóa đơn hệ thống đã phát hành.
+model OutputInvoice {
+  id             String                  @id @default(uuid()) @db.Uuid
+  /// BOT = lấy từ MISA meInvoice Bot (cần kết nối); ISSUER = tải XML từ meInvoice Phát hành theo
+  /// TransactionID của chính hóa đơn hệ thống đã xuất (không qua Bot, không tốn lượt Bot).
+  source         String                  @default("BOT")
+  connectionId   String?                 @db.Uuid
+  connection     InputInvoiceConnection? @relation(fields: [connectionId], references: [id])
+  externalId     String
+  transId        String?
+  invoiceNo      String
+  series         String
+  template       String
+  issued         DateTime                @db.Date
+  buyer          String
+  buyerTax       String
+  sellerTax      String
+  currency       String
+  net            Decimal                 @db.Decimal(28, 6)
+  vat            Decimal                 @db.Decimal(28, 6)
+  total          Decimal                 @db.Decimal(28, 6)
+  /// Phía CQT: OTHER, CHANGE (thay thế / điều chỉnh), REJECTED, DELETED, SELLER (không phải MST mình).
+  status         String
+  /// StatusInvoice của MISA (1 gốc … 6 đã hủy).
+  sourceStatus   Int?
+  /// Tình trạng xử lý tại CQT (InfoND123.ProcessingStatus).
+  processing     Int?
+  cqtCode        String?
+  hasXml         Boolean
+  hasPdf         Boolean
+  search         String                  @db.Text
+  payload        Json
+  salesInvoiceId String?                 @unique @db.Uuid
+  salesInvoice   SalesInvoice?           @relation(fields: [salesInvoiceId], references: [id], onDelete: SetNull)
+  /// MATCHED, MISMATCH, ONLY_CQT.
+  match          String                  @default("ONLY_CQT")
+  discrepancies  Json                    @default("[]")
+  matchedAt      DateTime?
+  /// Băm của trạng thái + lệch; ghi chú "đã xem" chỉ còn hiệu lực khi băm chưa đổi.
+  hash           String                  @default("")
+  attention      Boolean                 @default(true)
+  reviewNote     String?
+  reviewedBy     String?
+  reviewedAt     DateTime?
+  reviewHash     String?
+  createdAt      DateTime                @default(now())
+  updatedAt      DateTime                @updatedAt
+
+  @@unique([connectionId, externalId])
+  @@index([connectionId, issued])
+  @@index([connectionId, attention])
+}
+
+/// Commercial drafts use SupplierInvoice. TERM stays here until receipt and pricing review.
+model InputInvoiceDraft {
+  inputId           String           @id @db.Uuid
+  input             InputInvoice     @relation(fields: [inputId], references: [id], onDelete: Restrict)
+  orderId           String           @db.Uuid
+  order             PurchaseOrder    @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  supplierInvoiceId String?          @unique @db.Uuid
+  supplierInvoice   SupplierInvoice? @relation(fields: [supplierInvoiceId], references: [id], onDelete: Cascade)
+  identityKey       String           @unique
+  fingerprint       String
+  snapshot          Json
+  createdBy         String
+  createdAt         DateTime         @default(now())
+
+  @@index([orderId])
+}
+
+model InputProductAlias {
+  id            String      @id @default(uuid()) @db.Uuid
+  legalEntityId String      @db.Uuid
+  legalEntity   LegalEntity @relation(fields: [legalEntityId], references: [id], onDelete: Restrict)
+  sellerTax     String
+  itemName      String
+  unit          String
+  productId     String      @db.Uuid
+  product       Product     @relation(fields: [productId], references: [id], onDelete: Restrict)
+  updatedBy     String
+  updatedAt     DateTime    @updatedAt
+
+  @@unique([legalEntityId, sellerTax, itemName, unit])
+}
+
+model InputInvoiceReview {
+  id          String       @id @default(uuid()) @db.Uuid
+  inputId     String       @db.Uuid
+  input       InputInvoice @relation(fields: [inputId], references: [id], onDelete: Restrict)
+  fingerprint String
+  note        String
+  reviewed    Boolean
+  actor       String
+  createdAt   DateTime     @default(now()) @db.Timestamptz(3)
+
+  @@index([inputId, createdAt])
 }

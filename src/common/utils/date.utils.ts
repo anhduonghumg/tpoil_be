@@ -52,3 +52,14 @@ const vnDateFormatter = new Intl.DateTimeFormat('en-CA', {
 export function vnDateKey(date: Date = new Date()): string {
     return vnDateFormatter.format(date)
 }
+
+/**
+ * Mốc tra đơn giá / chiết khấu cho một ngày đơn (YYYY-MM-DD, ngày lịch VN): đơn của hôm nay
+ * tra tại lúc này (bảng phát hành trong ngày đã có hiệu lực), đơn ngày khác tra tại 00:00
+ * đầu ngày đó. Cùng quy tắc với tra giá theo bảng giá, để giá và chiết khấu của một đơn
+ * luôn lấy cùng một mốc.
+ */
+export function pricingMomentOf(dayKey: string, now: Date = new Date()): Date {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dayKey)) throw new Error(`Invalid day key: ${dayKey}`)
+    return dayKey === vnDateKey(now) ? now : new Date(`${dayKey}T00:00:00+07:00`)
+}

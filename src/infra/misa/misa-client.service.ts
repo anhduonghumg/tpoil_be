@@ -831,7 +831,12 @@ export class MisaClientService {
         return createHash('sha256').update(JSON.stringify([cfg.environment, cfg.baseUrl, cfg.clientId, cfg.taxCode, cfg.username, cfg.templateNo, cfg.serial, cfg.signType, cfg.mock])).digest('hex')
     }
 
-    async providerFingerprint() { return this.fingerprint(await this.config(true)) }
+    async publicationContext() {
+        const cfg = await this.config(true)
+        return { misaEnvironment: cfg.environment, misaMock: cfg.mock, misaProviderKey: this.fingerprint(cfg) }
+    }
+
+    async providerFingerprint() { return (await this.publicationContext()).misaProviderKey }
 
     async publish(request: MisaPublishRequest): Promise<MisaPublishResult> {
         const cfg = await this.config(!!request.expectedProviderFingerprint)
@@ -882,7 +887,7 @@ export class MisaClientService {
                 PublishInvoiceData: null,
             })
             const result = this.readInvoiceResult(cfg, response, request.transactionId, 'publish')
-            return this.settleUncertain(result, request.transactionId)
+            return this.settleUncertain(result, request.transactionId, this.fingerprint(cfg))
         }
         if (this.serial) {
             const key = createHash('sha256').update(`${cfg.baseUrl}|${cfg.taxCode}|${cfg.templateNo}|${cfg.serial}`).digest('hex')
@@ -897,13 +902,13 @@ export class MisaClientService {
      * (lần gửi trước đã tới nơi). Hỏi lại trạng thái theo RefID tối đa 3 lần, cách 4 giây,
      * như tài liệu khuyến nghị. Đã ra thì ghi nhận; còn đang xử lý thì báo để Thử lại sau.
      */
-    private async settleUncertain(result: MisaPublishResult, transactionKey: string): Promise<MisaPublishResult> {
-        const uncertain = ['MISA_NO_INVOICE_NUMBER', 'MISA_NOT_PUBLISHED', 'InvoiceDuplicated', 'DuplicateInvoiceRefID']
+    private async settleUncertain(result: MisaPublishResult, transactionKey: string, expectedProvider?: string): Promise<MisaPublishResult> {
+        const uncertain = ['MISA_NO_INVOICE_NUMBER', 'MISA_NOT_PUBLISHED', 'InvoiceDuplicated', 'DuplicateInvoiceRefID', 'HasReplacementInvoice']
         if (result.ok || !result.errorCode || !uncertain.includes(result.errorCode)) return result
         let processing = false
         for (let attempt = 0; attempt < 3; attempt++) {
             await new Promise((resolve) => setTimeout(resolve, Number(process.env.MISA_STATUS_POLL_MS ?? 4000)))
-            const status = await this.getStatus(transactionKey).catch(() => null)
+            const status = await this.getStatus(transactionKey, expectedProvider).catch(() => null)
             if (status?.published) {
                 return {
                     ok: true,
@@ -1013,8 +1018,11 @@ export class MisaClientService {
      * `POST /invoice/status?inputType=2` nhận MẢNG RefID; `invoiceWithCode` phải khớp loại ký
      * hiệu, sai là MISA trả mảng rỗng. StatusCode: 1 = xong, 0 = đang xử lý, -1 = lỗi.
      */
-    async getStatus(transactionKey: string): Promise<MisaStatusResult> {
-        const cfg = await this.config()
+    async getStatus(transactionKey: string, expectedProvider?: string): Promise<MisaStatusResult> {
+        const cfg = await this.config(!!expectedProvider)
+        if (expectedProvider && this.fingerprint(cfg) !== expectedProvider) {
+            throw new BadRequestException('Cấu hình MISA đã thay đổi. Chưa tra cứu hoặc gửi lại hóa đơn.')
+        }
         if (cfg.mock) {
             return this.mockPublished.get(transactionKey) ?? { published: false }
         }
@@ -1025,12 +1033,22 @@ export class MisaClientService {
             `/invoice/status?inputType=2&invoiceWithCode=${kind.withCode}&invoiceCalcu=${kind.cashRegister}`,
             [this.refIdFor(cfg, transactionKey)],
         )
-        const record = asList(envelope(raw).data)[0]
-        if (!ok || !record) return { published: false, raw }
+        const body = envelope(raw)
+        const data = parseEmbedded<unknown>(body.data)
+        const unavailable = () => new ServiceUnavailableException('Chưa xác minh được trạng thái hóa đơn trên MISA. Không gửi lại, hãy kiểm tra trên meInvoice.')
+        if (!ok || body.success !== true || body.errorCode || !data || typeof data !== 'object') throw unavailable()
+        if (Array.isArray(data) && data.length === 0) return { published: false, raw }
+        const records = asList(data)
+        const record = records[0]
+        const ref = pick<string>(record, 'RefID')
+        if (records.length !== 1 || !record || (ref != null && ref !== this.refIdFor(cfg, transactionKey))) throw unavailable()
         const statusCode = pick<number | string>(record, 'StatusCode')
         const code = statusCode == null ? null : Number(statusCode)
         const invoiceNo = pick<string>(record, 'InvNo')
         const deleted = pick<boolean>(record, 'IsDelete') === true
+        if (deleted || pick(record, 'ErrorCode') || (code !== 0 && code !== -1 && !((code === 1 || code === null) && invoiceNo))) {
+            throw unavailable()
+        }
         return {
             published: !!invoiceNo && !deleted && (code == null || code === 1),
             processing: code === 0,

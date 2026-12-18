@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { CustomerListQueryDto } from './dto/customer-list-query.dto'
 import { CreateCustomerDto } from './dto/create-customer.dto'
 import { UpdateCustomerDto } from './dto/update-customer.dto'
+import { BulkUpdateCustomersDto } from './dto/bulk-update-customers.dto'
 import { OperationalPartyRole, PartyRoleType, Prisma } from '@prisma/client'
 import { PrismaService } from 'src/infra/prisma/prisma.service'
 import dayjs from 'dayjs'
@@ -590,6 +591,55 @@ export class CustomersService {
     // Update
     async update(id: string, dto: UpdateCustomerDto, changedById?: string | null) {
         return this.prisma.$transaction(tx => this.updateInTransaction(id, dto, tx, changedById), { timeout: 15_000 })
+    }
+
+    /**
+     * Sửa nhiều: Phân loại thương nhân và Phụ trách & Quản lý. Mỗi đối tác đi qua đúng đường của form sửa
+     * (kỳ phân loại, lịch sử người phụ trách), trong một transaction: một đối tác lỗi thì không đối tác nào bị đổi.
+     */
+    async bulkUpdate(dto: BulkUpdateCustomersDto, changedById?: string | null) {
+        const add = dto.addPartnerRoles ?? []
+        const remove = new Set(dto.removePartnerRoles ?? [])
+        if (add.some((role) => remove.has(role))) throw new BadRequestException('Một vai trò không thể vừa thêm vừa bỏ.')
+        const patch: UpdateCustomerDto = {
+            ...(dto.merchantRole !== undefined && { merchantRole: dto.merchantRole, merchantEffectiveFrom: dto.merchantEffectiveFrom }),
+            ...(dto.salesOwnerEmpId && { salesOwnerEmpId: dto.salesOwnerEmpId }),
+            ...(dto.accountingOwnerEmpId && { accountingOwnerEmpId: dto.accountingOwnerEmpId }),
+            ...(dto.legalOwnerEmpId && { legalOwnerEmpId: dto.legalOwnerEmpId }),
+            ...(dto.documentOwnerEmpId !== undefined && { documentOwnerEmpId: dto.documentOwnerEmpId }),
+            ...(dto.managerOwnerEmpId !== undefined && { managerOwnerEmpId: dto.managerOwnerEmpId }),
+            ...(dto.ownerEffectiveDates && { ownerEffectiveDates: dto.ownerEffectiveDates }),
+        }
+        const changesRoles = add.length > 0 || remove.size > 0
+        if (!changesRoles && Object.keys(patch).every((key) => key === 'ownerEffectiveDates' || key === 'merchantEffectiveFrom')) {
+            throw new BadRequestException('Chưa chọn thông tin nào để cập nhật.')
+        }
+
+        return this.prisma.$transaction(async (tx) => {
+            const parties = await tx.party.findMany({
+                where: { id: { in: dto.ids }, deletedAt: null },
+                select: { id: true, code: true, roles: { where: { validTo: null }, select: { role: true } } },
+            })
+            const missing = dto.ids.length - parties.length
+            if (missing > 0) throw new NotFoundException(`Có ${missing} đối tác không còn tồn tại, hãy tải lại danh sách.`)
+            for (const party of parties) {
+                let partnerRoles: PartyRoleType[] | undefined
+                if (changesRoles) {
+                    const current = party.roles
+                        .map((item) => this.toOperationalRole(item.role))
+                        .filter((role): role is OperationalPartyRole => role != null) as unknown as PartyRoleType[]
+                    partnerRoles = [...new Set([...current, ...add])].filter((role) => !remove.has(role))
+                }
+                try {
+                    await this.updateInTransaction(party.id, { ...patch, ...(partnerRoles && { partnerRoles }) }, tx, changedById)
+                } catch (error) {
+                    const message = error instanceof Error ? error.message : String(error)
+                    if (error instanceof NotFoundException) throw new NotFoundException(`${party.code}: ${message}`)
+                    throw new BadRequestException(`${party.code}: ${message}`)
+                }
+            }
+            return { updated: parties.length }
+        }, { timeout: Math.max(15_000, dto.ids.length * 500) })
     }
 
     /** Dùng chung cho form sửa và nhập Excel (cập nhật hồ sơ đã có). */

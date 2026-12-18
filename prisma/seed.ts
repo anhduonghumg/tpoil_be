@@ -68,6 +68,8 @@ const permissionNames: Record<string, string> = {
     'banking.update': 'Lập kế hoạch và thực hiện chi',
     'banking.delete': 'Xóa, hủy chứng từ ngân hàng',
     'purchases.view': 'Xem phân hệ mua hàng',
+    'purchases.input.view': 'Xem hóa đơn đầu vào mọi pháp nhân',
+    'purchases.input.sync': 'Đồng bộ hóa đơn đầu vào mọi pháp nhân',
     'purchases.create': 'Tạo đơn mua, đề nghị thanh toán',
     'purchases.update': 'Sửa đơn mua',
     'purchases.cancel': 'Hủy đơn mua',
